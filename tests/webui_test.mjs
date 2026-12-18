@@ -1,0 +1,417 @@
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+import { maskPaths, restorePaths } from "./ui_mask.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DOCS = path.join(ROOT, "docs");
+// 浏览器路径只做探测，不写死；可用 TAKEAPART_BROWSER 指定
+function resolveBrowser() {
+  const env = process.env;
+  const candidates = [
+    env.TAKEAPART_BROWSER,
+    env["ProgramFiles(x86)"] && path.join(env["ProgramFiles(x86)"], "Microsoft/Edge/Application/msedge.exe"),
+    env.ProgramFiles && path.join(env.ProgramFiles, "Microsoft/Edge/Application/msedge.exe"),
+    env.ProgramFiles && path.join(env.ProgramFiles, "Google/Chrome/Application/chrome.exe"),
+    env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, "Google/Chrome/Application/chrome.exe"),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return "msedge.exe";
+}
+const EDGE = resolveBrowser();
+const PORT = 9231;
+const URL = "http://127.0.0.1:8721/?v=" + Date.now();
+const SAMPLE = path.join(ROOT, "samples", "keygenme.exe");
+const FW_PKG = path.join(ROOT, "data", "fw_test_pkg.bin");
+// 每次运行用独立 profile：固定 profile 会让 Edge 复用旧实例，截到陈旧合成帧
+const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), "takeapart_edge_"));
+const STDIN = path.join(PROFILE, "stdin.txt");
+// 截图会进入公开的 README：拍之前把本机路径换成相对写法（见 ui_mask.mjs）
+const SHOT_MASKS = [[ROOT, "TakeApart"], [path.dirname(ROOT), ".."], [PROFILE, "temp"]];
+
+fs.mkdirSync(DOCS, { recursive: true });
+fs.writeFileSync(STDIN, "takeapart\n");
+
+if (!fs.existsSync(FW_PKG)) {
+  fs.mkdirSync(path.dirname(FW_PKG), { recursive: true });
+  fs.writeFileSync(FW_PKG, Buffer.concat([
+    Buffer.alloc(0x100),
+    zlib.gzipSync(fs.readFileSync(SAMPLE)),
+    Buffer.alloc(0x80),
+    Buffer.from("hsqs"),
+    Buffer.alloc(0x100),
+  ]));
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const edge = spawn(EDGE, [
+  "--headless=new",
+  `--remote-debugging-port=${PORT}`,
+  `--user-data-dir=${PROFILE}`,
+  "--window-size=1600,1000",
+  "--disable-features=CalculateNativeWinOcclusion",
+  "--disable-backgrounding-occluded-windows",
+  "--no-first-run",
+  "--no-default-browser-check",
+  "about:blank",
+], { stdio: "ignore" });
+
+let ws, msgId = 0;
+const pending = new Map();
+const errors = [];
+
+function send(method, params = {}) {
+  return new Promise((resolve, reject) => {
+    const id = ++msgId;
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+}
+
+async function evaluate(expr) {
+  const r = await send("Runtime.evaluate", {
+    expression: expr, awaitPromise: true, returnByValue: true,
+  });
+  if (r.exceptionDetails) throw new Error("JS exception: " + JSON.stringify(r.exceptionDetails).slice(0, 500));
+  return r.result?.value;
+}
+
+async function waitFor(expr, timeout = 60000, label = expr) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeout) {
+    try { if (await evaluate(expr)) return true; } catch { /* retry */ }
+    await sleep(300);
+  }
+  throw new Error("timeout waiting: " + label);
+}
+
+async function shot(name) {
+  await maskPaths(evaluate, SHOT_MASKS);
+  const r = await send("Page.captureScreenshot", { format: "png" });
+  await restorePaths(evaluate);
+  const file = path.join(DOCS, name);
+  fs.writeFileSync(file, Buffer.from(r.data, "base64"));
+  console.log("screenshot:", file);
+}
+
+async function main() {
+  let list;
+  for (let i = 0; i < 50; i++) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${PORT}/json/list`);
+      list = await res.json();
+      if (list.some((t) => t.type === "page")) break;
+    } catch { /* not up yet */ }
+    await sleep(300);
+  }
+  const target = list.find((t) => t.type === "page");
+  if (!target) throw new Error("edge CDP target not found");
+
+  ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
+    } else if (msg.method === "Runtime.exceptionThrown") {
+      errors.push("exception: " + (msg.params?.exceptionDetails?.text || "?"));
+    } else if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
+      errors.push("console.error: " + msg.params.args.map((a) => a.value ?? a.description).join(" "));
+    } else if (msg.method === "Log.entryAdded" && msg.params?.entry?.level === "error") {
+      errors.push("log: " + msg.params.entry.text);
+    } else if (msg.method === "Network.responseReceived" && (msg.params?.response?.status || 0) >= 400) {
+      const r = msg.params.response;
+      errors.push(`http ${r.status}: ${r.url}`);
+    }
+  };
+
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Log.enable");
+  await send("Network.enable");
+  await send("Network.setCacheDisabled", { cacheDisabled: true });
+  await send("Emulation.setDeviceMetricsOverride", {
+    width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false,
+  });
+
+  // 干净起步：上一轮测试可能让服务端保留已打开文件，刷新后会自动恢复静态视图
+  await fetch("http://127.0.0.1:8721/api/static/close", { method: "POST" }).catch(() => {});
+  await send("Page.navigate", { url: URL });
+  await sleep(1500);
+  await waitFor(`document.querySelector('#filePath') !== null`, 20000, "index loaded");
+  await shot("ui_welcome.png");
+  console.log("[1] welcome page ok, title:", await evaluate("document.title"));
+
+  console.log("[2] open sample");
+  await evaluate(`(() => {
+    const el = document.querySelector('#filePath');
+    el.value = ${JSON.stringify(SAMPLE)};
+    document.querySelector('#btnOpen').click();
+    return true;
+  })()`);
+  await waitFor(`document.querySelector('#btnOpen').textContent.includes('分析中')`, 10000, "analysis started");
+  await waitFor(`document.querySelector('#btnOpen').textContent.trim() === '打开' && !document.querySelector('#btnOpen').disabled`, 120000, "analysis done");
+  await waitFor(`document.querySelectorAll('#funcList .item').length > 10`, 30000, "function list");
+  await sleep(600);
+  const nfn = await evaluate("document.querySelectorAll('#funcList .item').length");
+  console.log("    functions rendered:", nfn);
+  console.log("    status:", await evaluate("document.querySelector('#statusMsg').textContent"));
+  await shot("ui_static.png");
+  const hash = (n) => crypto.createHash("md5").update(fs.readFileSync(path.join(DOCS, n))).digest("hex");
+  if (hash("ui_welcome.png") === hash("ui_static.png")) throw new Error("stale screenshot: welcome == static");
+
+  console.log("[3] open verify function");
+  const clicked = await evaluate(`(() => {
+    const items = [...document.querySelectorAll('#funcList .item')];
+    const t = items.find((e) => e.textContent.trim().startsWith('verify') || /\\bverify\\b/.test(e.textContent));
+    if (!t) return '';
+    t.click();
+    return t.textContent.trim().slice(0, 40);
+  })()`);
+  console.log("    clicked:", clicked);
+  await waitFor(`document.querySelectorAll('#disasm .line').length > 3`, 30000, "disasm lines");
+  const firstLine = await evaluate("document.querySelector('#disasm .line .txt')?.textContent || ''");
+  console.log("    first insn:", firstLine);
+
+  console.log("[4] decompile");
+  await evaluate("document.querySelector('#btnDecompSel').click()");
+  await sleep(2500);
+  const dtext = await evaluate("document.querySelector('#decomp').textContent || ''");
+  console.log("    decomp preview:", JSON.stringify(dtext.slice(0, 120)));
+  await waitFor(`(document.querySelector('#decomp').textContent || '').includes('verify')`, 30000, "decompile text");
+  const decLen = await evaluate("document.querySelector('#decomp').textContent.length");
+  console.log("    decompile chars:", decLen);
+  await shot("ui_decomp.png");
+
+  console.log("[4a] pseudo-C tab");
+  await evaluate(`document.querySelector('#viewTabs button[data-view="pseudo"]').click()`);
+  await waitFor(`document.querySelector('#panePseudo').classList.contains('active')`, 5000, "pseudo pane");
+  await waitFor(`/(?:int|void) verify\\(/.test(document.querySelector('#pseudo').textContent || '')`, 30000, "pseudo text");
+  const ptext = await evaluate("document.querySelector('#pseudo').textContent || ''");
+  if (!/goto loc_|if \(/.test(ptext)) throw new Error("pseudo-C missing control flow");
+  console.log("    pseudo chars:", ptext.length, "preview:", JSON.stringify(ptext.slice(0, 100)));
+  await shot("ui_pseudo.png");
+
+  console.log("[4a2] export all decompiled C");
+  await evaluate("document.querySelector('#btnExportC').click()");
+  await waitFor(`(document.querySelector('#statusMsg').textContent || '').includes('反编译导出')`, 240000, "export C status");
+  const cfile = path.join(ROOT, "data", "exports", "keygenme_decompiled.c");
+  if (!fs.existsSync(cfile)) throw new Error("exported C file missing: " + cfile);
+  const csrc = fs.readFileSync(cfile, "utf-8");
+  if (!csrc.includes("verify") || !csrc.includes("[Ghidra]")) throw new Error("exported C content unexpected");
+  console.log("    exported C:", csrc.length, "chars");
+
+  console.log("[4b] names filter / bookmarks / relations");
+  await evaluate("document.querySelector('#leftTabs button[data-tab=\"names\"]').click()");
+  await waitFor(`document.querySelectorAll('#nameList .item').length > 50`, 30000, "names pane");
+  const names = await evaluate("document.querySelectorAll('#nameList .item').length");
+  await evaluate(`(() => {
+    const el = document.querySelector('#nameFilter');
+    el.value = 'verify';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await waitFor(`document.querySelectorAll('#nameList .item').length < ${names} && [...document.querySelectorAll('#nameList .item')].some((e) => e.textContent.includes('verify'))`, 10000, "name filter");
+  const filtered = await evaluate("document.querySelectorAll('#nameList .item').length");
+  await evaluate("[...document.querySelectorAll('#nameList .item')].find((e) => e.textContent.includes('verify')).click()");
+  await sleep(1200);
+  await evaluate("document.querySelector('#btnRel').click()");
+  await waitFor(`!document.querySelector('#relModal').classList.contains('hidden') && document.querySelectorAll('#relCallers .xrefrow').length > 0`, 20000, "relations modal");
+  const rel = await evaluate(`({
+    summary: document.querySelector('#relSummary').textContent.trim(),
+    callers: document.querySelectorAll('#relCallers .xrefrow').length,
+    callees: document.querySelectorAll('#relCallees .xrefrow').length
+  })`);
+  console.log("    names:", names, "filtered:", filtered, "rel:", JSON.stringify(rel));
+  await shot("ui_relations.png");
+  await evaluate("document.querySelector('#relModal [data-close]').click()");
+  // 书签会跨运行保留：当前地址已有书签时，再点一次开关是“移除”，先清掉再加，保证结果是“已加入”
+  if (await evaluate("S.bookmarks.some((x) => Number(x.ea) === S.curEA)")) {
+    await evaluate("document.querySelector('#btnBmToggle').click()");
+    await sleep(300);
+  }
+  await evaluate("document.querySelector('#btnBmToggle').click()");
+  await sleep(600);
+  await evaluate("document.querySelector('#leftTabs button[data-tab=\"bookmarks\"]').click()");
+  await waitFor(`document.querySelectorAll('#bmList .item').length > 0`, 10000, "bookmark saved");
+  console.log("    bookmarks:", await evaluate("document.querySelectorAll('#bmList .item').length"));
+
+  console.log("[5] debug workspace + run with stdin");
+  await evaluate("document.querySelector('#wsbar button[data-ws=\"debug\"]').click()");
+  await waitFor(`document.querySelector('#wsDebug').classList.contains('active')`, 5000, "debug workspace");
+  await evaluate("document.querySelector('#btnDbgLoad').click()");
+  await waitFor(`!document.querySelector('#dbgStatus').textContent.includes('未连接')`, 30000, "debug loaded");
+  // 载入刚完成时，一次较早发出的状态轮询可能把“运行”短暂刷成禁用，等它恢复可点再点
+  await waitFor(`!document.querySelector('#btnDbgRun').disabled`, 30000, "run button enabled");
+  await evaluate(`(() => {
+    document.querySelector('#dbgStdin').value = ${JSON.stringify(STDIN)};
+    document.querySelector('#btnDbgRun').click();
+    return true;
+  })()`);
+  await waitFor(`document.querySelectorAll('#regTable .regrow, #regTable tr').length > 4`, 45000, "registers after main stop");
+  await sleep(800);
+  const dbg = await evaluate(`({
+    chip: document.querySelector('#dbgStatus').textContent.trim(),
+    pc: document.querySelector('#dbgPc').textContent.trim(),
+    regs: document.querySelectorAll('#regTable .regrow, #regTable tr').length,
+    frames: document.querySelectorAll('#frameList .frame').length,
+    consoleChars: (document.querySelector('#console')?.textContent || '').length,
+    ws: [...document.querySelectorAll('#wsbar button.active')].map((b) => b.dataset.ws)
+  })`);
+  console.log("    debug state:", JSON.stringify(dbg));
+  await evaluate(`(() => {
+    document.querySelector('#bpInput').value = 'verify';
+    document.querySelector('#btnBpAdd').click();
+    document.querySelector('#watchInput').value = '*(int*)$rsp';
+    document.querySelector('#btnWatchAdd').click();
+    return true;
+  })()`);
+  await waitFor(`document.querySelectorAll('#bpList .bpitem').length > 0 && document.querySelectorAll('#bpList .bpitem .bpkind').length > 0`, 20000, "breakpoint + watchpoint rows");
+  console.log("    bps:", await evaluate(`[...document.querySelectorAll('#bpList .bpitem')].map((e) => e.textContent.replace(/\\s+/g, ' ').trim().slice(0, 60))`));
+  await shot("ui_debug.png");
+
+  console.log("[5b] condition editor survives debug polling");
+  const editOpen = await evaluate(`(() => {
+    const item = [...document.querySelectorAll('#bpList .bpitem')].find((e) => e.textContent.includes('verify') && !e.textContent.includes('观察'));
+    if (!item) return false;
+    item.querySelector('[data-edit]').click();
+    const box = item.querySelector('.bpedit');
+    const inp = box.querySelector('[data-cond]');
+    inp.value = '1==1';
+    inp.focus();
+    return !box.classList.contains('hidden');
+  })()`);
+  if (!editOpen) throw new Error("breakpoint condition editor did not open");
+  await sleep(1500);
+  const editKept = await evaluate(`(() => {
+    const item = [...document.querySelectorAll('#bpList .bpitem')].find((e) => e.textContent.includes('verify') && !e.textContent.includes('观察'));
+    const box = item && item.querySelector('.bpedit');
+    return !!box && !box.classList.contains('hidden') && box.querySelector('[data-cond]').value === '1==1';
+  })()`);
+  if (!editKept) throw new Error("polling wiped breakpoint condition editor");
+  await evaluate(`(() => {
+    const item = [...document.querySelectorAll('#bpList .bpitem')].find((e) => e.textContent.includes('verify') && !e.textContent.includes('观察'));
+    item.querySelector('[data-apply]').click();
+    return true;
+  })()`);
+  await waitFor(`[...document.querySelectorAll('#bpList .bpitem')].some((e) => e.textContent.includes('条件 1==1'))`, 10000, "breakpoint condition applied");
+  console.log("    condition edit kept across poll and applied");
+
+  console.log("[6] follow PC (switch to static workspace)");
+  const followVisible = await evaluate(`!document.querySelector('#btnFollowPc').classList.contains('hidden')`);
+  if (followVisible) {
+    await evaluate("document.querySelector('#btnFollowPc').click()");
+    await sleep(1200);
+    const sync = await evaluate(`({
+      ws: [...document.querySelectorAll('#wsbar button.active')].map((b) => b.dataset.ws),
+      addr: document.querySelector('#gotoAddr')?.value || ''
+    })`);
+    console.log("    synced:", JSON.stringify(sync));
+    if (sync.ws[0] !== "static") throw new Error("follow-pc did not switch to static workspace");
+  } else {
+    console.log("    follow-pc not visible");
+  }
+
+  console.log("[7] firmware workspace scan");
+  await evaluate("document.querySelector('#btnFwScan').click()");
+  await waitFor(`document.querySelector('#wsFirmware').classList.contains('active')`, 5000, "fw workspace");
+  await evaluate(`(() => {
+    document.querySelector('#fwPath').value = ${JSON.stringify(FW_PKG)};
+    document.querySelector('#btnFwGo').click();
+    return true;
+  })()`);
+  await waitFor(`document.querySelectorAll('#fwResults button[data-fw]').length > 0`, 60000, "fw scan hits");
+  const fw = await evaluate(`({
+    summary: document.querySelector('#fwSummary').textContent.trim(),
+    btns: document.querySelectorAll('#fwResults button[data-fw]').length,
+    text: (document.querySelector('#fwResults').textContent || '').replace(/\\s+/g, ' ').slice(0, 160)
+  })`);
+  console.log("    fw:", JSON.stringify(fw));
+  await shot("ui_firmware.png");
+
+  console.log("[7a] agent workspace quick analysis");
+  await evaluate("document.querySelector('#wsbar button[data-ws=\"agent\"]').click()");
+  await waitFor(`document.querySelector('#wsAgent').classList.contains('active')`, 5000, "agent workspace");
+  await waitFor(`(document.querySelector('#agToolCount').textContent || '').includes('个')`, 15000, "agent tools loaded");
+  const agTools = await evaluate("document.querySelectorAll('#agTools .agtoolrow').length");
+  const agBrain = await evaluate("document.querySelector('#agBrain').textContent.trim()");
+  console.log("    tools:", agTools, "| brain:", agBrain);
+  if (agTools < 10) throw new Error("agent tool list not rendered");
+  await evaluate("document.querySelector('#btnAgQuick').click()");
+  await waitFor(`document.querySelectorAll('#agChat .agmsg.assistant .agbubble').length > 0`, 120000, "quick overview bubble");
+  await waitFor(`document.querySelector('#btnAgQuick').textContent.trim() === '快速剖析'`, 60000, "quick overview finished");
+  const agText = await evaluate("document.querySelector('#agChat .agmsg.assistant .agbubble').textContent || ''");
+  if (!agText.includes("保护属性")) throw new Error("quick overview content unexpected: " + agText.slice(0, 120));
+  const agPendHidden = await evaluate("document.querySelector('#agPendCard').classList.contains('hidden')");
+  if (!agPendHidden) throw new Error("unexpected pending approval card");
+  const agCountTxt = await evaluate("document.querySelector('#agToolCount').textContent || ''");
+  if (!agCountTxt.includes("写操作")) throw new Error("agent tool count missing write info: " + agCountTxt);
+  await sleep(500);
+  await shot("ui_agent.png");
+  console.log("    quick overview chars:", agText.length, "|", agCountTxt.trim());
+
+  console.log("[7b] agent settings: connection test (mock selected in form, not saved)");
+  await evaluate("document.querySelector('#btnAgSettings').click()");
+  await waitFor(`!document.querySelector('#agentModal').classList.contains('hidden')`, 5000, "agent modal");
+  const localPanel = await evaluate(`(() => {
+    const s = document.querySelector('#agProvider');
+    s.value = 'local';
+    s.dispatchEvent(new Event('change'));
+    return {
+      hidden: document.querySelector('#agLocalFields').classList.contains('hidden'),
+      text: (document.querySelector('#agLocalState').textContent || '').trim(),
+      btn: (document.querySelector('#btnAgLocalPrep').textContent || '').trim(),
+    };
+  })()`);
+  if (localPanel.hidden || !localPanel.text) throw new Error("local model panel missing: " + JSON.stringify(localPanel));
+  console.log("    local model panel:", localPanel.btn, "|", localPanel.text.slice(0, 50));
+  await evaluate(`(() => {
+    const s = document.querySelector('#agProvider');
+    s.value = 'mock';
+    s.dispatchEvent(new Event('change'));
+    document.querySelector('#btnAgTest').click();
+    return true;
+  })()`);
+  await waitFor(`(document.querySelector('#agTestMsg').textContent || '').includes('模拟后端可用')`, 15000, "brain test result");
+  const testCls = await evaluate("document.querySelector('#agTestMsg').className");
+  if (!String(testCls).includes("agtestok")) throw new Error("brain test status class: " + testCls);
+  console.log("    connection test ok");
+  await evaluate("document.querySelector('[data-close=\"agentModal\"]').click()");
+
+  console.log("[7c] agent helper rendering");
+  const pdesc = await evaluate("agPendingDesc('patch_bytes', {ea:'0x140001000', bytes:'90 90'})");
+  if (!String(pdesc).includes("0x140001000") || !String(pdesc).includes("<code>")) {
+    throw new Error("pending summary unexpected: " + pdesc);
+  }
+  const plabel = await evaluate("agToolLabel('decompile')");
+  if (plabel !== "反编译") throw new Error("tool label unexpected: " + plabel);
+  await evaluate("renderAgentThinking({running:true, steps:3, pending:null})");
+  await waitFor(`(() => {
+    const t = document.querySelector('#agThink');
+    return !!t && t.textContent.includes('第 3 步');
+  })()`, 5000, "thinking indicator");
+  await evaluate("renderAgentThinking({running:false})");
+  const thinkGone = await evaluate("!document.querySelector('#agThink')");
+  if (!thinkGone) throw new Error("thinking indicator not removed when idle");
+  console.log("    human summary / tool label / step animation ok");
+
+  console.log("[8] errors:", errors.length ? errors : "none");
+  if (errors.length) throw new Error("page errors detected");
+  console.log("WEBUI TEST: PASS");
+}
+
+main().catch((e) => { console.error("WEBUI TEST FAILED:", e.message); process.exitCode = 1; })
+  .finally(async () => {
+    try { ws?.close(); } catch {}
+    edge.kill();
+    await sleep(300);
+  });

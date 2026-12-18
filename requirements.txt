@@ -1,0 +1,9 @@
+# 运行时依赖已全部内置于 vendor/python（无需 pip install，也无需本机安装 Ghidra/JDK/GDB）。
+# 这里的列表只用于开发环境（用系统 Python 跑测试时），版本与 vendor 内保持一致。
+fastapi==0.165.2
+uvicorn
+capstone
+pywebview
+pythonnet
+# 静态分析内核：Ghidra + PyGhidra 由 scripts\fetch-ghidra.ps1 首次下载安装
+# （Ghidra 12.2 / JDK 25 / pyghidra / jpype1 / packaging 解包进 vendor\python）。

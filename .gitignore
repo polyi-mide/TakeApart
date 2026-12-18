@@ -1,0 +1,7 @@
+# 运行时二进制与构建产物（体积大，不入库）
+vendor/
+dist/
+data/
+__pycache__/
+*.pyc
+*.log

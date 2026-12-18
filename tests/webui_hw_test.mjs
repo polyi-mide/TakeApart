@@ -1,0 +1,280 @@
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { maskPaths, restorePaths } from "./ui_mask.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DOCS = path.join(ROOT, "docs");
+// 浏览器路径只做探测，不写死；可用 TAKEAPART_BROWSER 指定
+function resolveBrowser() {
+  const env = process.env;
+  const candidates = [
+    env.TAKEAPART_BROWSER,
+    env["ProgramFiles(x86)"] && path.join(env["ProgramFiles(x86)"], "Microsoft/Edge/Application/msedge.exe"),
+    env.ProgramFiles && path.join(env.ProgramFiles, "Microsoft/Edge/Application/msedge.exe"),
+    env.ProgramFiles && path.join(env.ProgramFiles, "Google/Chrome/Application/chrome.exe"),
+    env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, "Google/Chrome/Application/chrome.exe"),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return "msedge.exe";
+}
+const EDGE = resolveBrowser();
+const PORT = 9232;
+const URL = "http://127.0.0.1:8721/?v=" + Date.now();
+// Altium 样本目录：默认探 %TEMP%\altium2kicad\Tests，可用 TAKEAPART_HW_SAMPLES 指定
+const HW_DIR = process.env.TAKEAPART_HW_SAMPLES
+  || path.join(os.tmpdir(), "altium2kicad", "Tests");
+const PCB = path.join(HW_DIR, "via2.PcbDoc");
+const SCH = path.join(HW_DIR, "vias.SchDoc");
+if (!fs.existsSync(PCB) || !fs.existsSync(SCH)) {
+  console.log(`[skip] 未找到 Altium 样本：${HW_DIR}（可用 TAKEAPART_HW_SAMPLES 指定）`);
+  process.exit(0);
+}
+const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), "takeapart_hw_edge_"));
+// 截图会进入公开的 README：拍之前把本机路径换成相对写法（见 ui_mask.mjs）
+const SHOT_MASKS = [[ROOT, "TakeApart"], [path.dirname(ROOT), ".."], [HW_DIR, "samples\\hw"]];
+
+fs.mkdirSync(DOCS, { recursive: true });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const edge = spawn(EDGE, [
+  "--headless=new",
+  `--remote-debugging-port=${PORT}`,
+  `--user-data-dir=${PROFILE}`,
+  "--window-size=1600,1000",
+  "--disable-features=CalculateNativeWinOcclusion",
+  "--disable-backgrounding-occluded-windows",
+  "--no-first-run",
+  "--no-default-browser-check",
+  "about:blank",
+], { stdio: "ignore" });
+
+let ws, msgId = 0;
+const pending = new Map();
+const errors = [];
+
+function send(method, params = {}) {
+  return new Promise((resolve, reject) => {
+    const id = ++msgId;
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+}
+async function evaluate(expr) {
+  const r = await send("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true });
+  if (r.exceptionDetails) throw new Error("JS exception: " + JSON.stringify(r.exceptionDetails).slice(0, 600));
+  return r.result?.value;
+}
+async function waitFor(expr, timeout = 30000, label = expr) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeout) {
+    try { if (await evaluate(expr)) return true; } catch { /* retry */ }
+    await sleep(250);
+  }
+  throw new Error("timeout waiting: " + label);
+}
+async function shot(name) {
+  await maskPaths(evaluate, SHOT_MASKS);
+  const r = await send("Page.captureScreenshot", { format: "png" });
+  await restorePaths(evaluate);
+  const file = path.join(DOCS, name);
+  fs.writeFileSync(file, Buffer.from(r.data, "base64"));
+  console.log("screenshot:", file);
+}
+
+async function main() {
+  let list;
+  for (let i = 0; i < 50; i++) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${PORT}/json/list`);
+      list = await res.json();
+      if (list.some((t) => t.type === "page")) break;
+    } catch { /* not up */ }
+    await sleep(300);
+  }
+  const target = list.find((t) => t.type === "page");
+  if (!target) throw new Error("edge CDP target not found");
+
+  ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej; });
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
+    } else if (msg.method === "Runtime.exceptionThrown") {
+      errors.push("exception: " + (msg.params?.exceptionDetails?.text || "?"));
+    } else if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
+      errors.push("console.error: " + msg.params.args.map((a) => a.value ?? a.description).join(" "));
+    } else if (msg.method === "Log.entryAdded" && msg.params?.entry?.level === "error") {
+      errors.push("log: " + msg.params.entry.text);
+    }
+  };
+
+  await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Log.enable");
+  await send("Network.enable");
+  await send("Network.setCacheDisabled", { cacheDisabled: true });
+  await send("Emulation.setDeviceMetricsOverride", { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
+
+  // 清空服务端硬件状态，保证从初始态进入
+  await fetch("http://127.0.0.1:8721/api/hw/close", { method: "POST" }).catch(() => {});
+  await send("Page.navigate", { url: URL });
+  await sleep(1200);
+  await waitFor(`document.querySelector('#wsHardware') !== null`, 20000, "index loaded");
+  console.log("[1] index loaded; nav:", await evaluate(`[...document.querySelectorAll('#wsbar button')].map(b => b.textContent.trim()).join(' / ')`));
+
+  console.log("[2] top open routes PcbDoc to hardware workspace");
+  await evaluate(`(() => {
+    const el = document.querySelector('#filePath');
+    el.value = ${JSON.stringify(PCB)};
+    document.querySelector('#btnOpen').click();
+    return true;
+  })()`);
+  await waitFor(`document.querySelector('#wsHardware').classList.contains('active')`, 20000, "hardware workspace active");
+  await waitFor(`(document.querySelector('#hwKindChip').textContent || '').includes('PCB')`, 30000, "pcb parsed");
+  await waitFor(`document.querySelector('#hwViewport svg') !== null`, 30000, "pcb svg");
+  const pcb = await evaluate(`({
+    chip: document.querySelector('#hwKindChip').textContent.trim(),
+    summary: document.querySelector('#hwSummary').textContent.trim(),
+    layers: document.querySelectorAll('#hwLayers .hwlayerrow').length,
+    comps: document.querySelectorAll('#hwComps .hwitem').length,
+    nets: document.querySelectorAll('#hwNets .hwitem').length,
+    stats: (document.querySelector('#hwStats').textContent || '').replace(/\\s+/g, ' ').trim(),
+    svgPaths: document.querySelectorAll('#hwViewport svg path').length,
+    svgPads: document.querySelectorAll('#hwViewport svg [data-comp]').length,
+    zoom: document.querySelector('#btnHwZoomReset').textContent.trim()
+  })`);
+  console.log("    pcb:", JSON.stringify(pcb));
+  if (pcb.layers < 3 || pcb.comps < 1 || pcb.nets < 1) throw new Error("pcb sidebar data incomplete");
+  if (!pcb.svgPaths) throw new Error("pcb svg has no paths");
+  if (!pcb.summary.includes("mm") && !pcb.summary.includes("板框")) throw new Error("pcb summary unexpected: " + pcb.summary);
+  await shot("ui_hw_pcb.png");
+
+  console.log("[3] layer toggle / zoom");
+  const layerId = await evaluate(`(() => {
+    const row = [...document.querySelectorAll('#hwLayers .hwlayerrow')].find(r => Number(r.querySelector('.lcount').textContent) > 0);
+    if (!row) return null;
+    const id = row.dataset.hwLayer;
+    row.querySelector('input[type=checkbox]').click();
+    return id;
+  })()`);
+  if (layerId == null) throw new Error("no non-empty layer row");
+  const hidden = await evaluate(`(() => {
+    const g = document.querySelector('#hwViewport svg g[data-layer="${layerId}"]');
+    return g ? g.style.display : 'missing';
+  })()`);
+  if (hidden !== "none") throw new Error("layer toggle did not hide layer " + layerId + " => " + hidden);
+  await evaluate(`document.querySelector('#hwLayers .hwlayerrow[data-hw-layer="${layerId}"] input[type=checkbox]').click()`);
+  await evaluate(`document.querySelector('#btnHwZoomIn').click()`);
+  const zoomed = await evaluate(`document.querySelector('#hwViewport').style.width`);
+  if (zoomed !== "125%") throw new Error("zoom in unexpected width: " + zoomed);
+  await evaluate(`document.querySelector('#btnHwFit').click()`);
+  console.log("    layer hidden/restored:", layerId, "| zoom width:", zoomed);
+
+  console.log("[4] component + net highlight");
+  const compName = await evaluate(`(() => {
+    const row = document.querySelector('#hwComps .hwitem');
+    if (!row) return null;
+    row.click();
+    return row.dataset.hwComp;
+  })()`);
+  if (!compName) throw new Error("no component row to click");
+  await sleep(300);
+  const compHl = await evaluate(`({
+    sel: (document.querySelector('#hwSelection').textContent || '').replace(/\\s+/g, ' ').trim(),
+    hl: document.querySelectorAll('#hwViewport svg .hwhl').length,
+    dim: document.querySelector('#hwViewport svg').classList.contains('hwdim')
+  })`);
+  if (!compHl.hl || !compHl.dim || !compHl.sel.includes(compName)) throw new Error("component highlight failed: " + JSON.stringify(compHl));
+  console.log("    comp:", compName, "|", compHl.sel.slice(0, 80), "| hl:", compHl.hl);
+
+  const netName = await evaluate(`(() => {
+    const row = document.querySelector('#hwNets .hwitem');
+    if (!row) return null;
+    row.click();
+    return row.dataset.hwNet;
+  })()`);
+  if (!netName) throw new Error("no net row to click");
+  await sleep(300);
+  const netHl = await evaluate(`({
+    sel: (document.querySelector('#hwSelection').textContent || '').replace(/\\s+/g, ' ').trim(),
+    hl: document.querySelectorAll('#hwViewport svg .hwhl').length
+  })`);
+  if (!netHl.hl || !netHl.sel.includes(netName)) throw new Error("net highlight failed: " + JSON.stringify(netHl));
+  console.log("    net:", netName, "|", netHl.sel.slice(0, 80), "| hl:", netHl.hl);
+  await shot("ui_hw_pcb_net.png");
+
+  console.log("[5] open SchDoc via hardware workspace");
+  await evaluate(`(() => {
+    document.querySelector('#hwPath').value = ${JSON.stringify(SCH)};
+    document.querySelector('#btnHwOpen').click();
+    return true;
+  })()`);
+  await waitFor(`(document.querySelector('#hwKindChip').textContent || '').includes('原理图')`, 30000, "sch parsed");
+  await waitFor(`document.querySelector('#hwViewport svg') !== null`, 30000, "sch svg");
+  const sch = await evaluate(`({
+    chip: document.querySelector('#hwKindChip').textContent.trim(),
+    summary: document.querySelector('#hwSummary').textContent.trim(),
+    comps: document.querySelectorAll('#hwComps .hwitem').length,
+    text: (document.querySelector('#hwViewport svg').textContent || '').replace(/\\s+/g, ' ').trim(),
+    paths: document.querySelectorAll('#hwViewport svg path').length
+  })`);
+  console.log("    sch:", JSON.stringify(sch));
+  if (sch.comps < 5) throw new Error("sch component rows incomplete");
+  for (const q of ["Q1", "Q2", "Q3", "Q4", "Q5"]) if (!sch.text.includes(q)) throw new Error("sch svg missing " + q);
+  await evaluate(`document.querySelector('#hwTabs button[data-hwtab="comps"]').click()`);
+  await evaluate(`(() => {
+    const row = [...document.querySelectorAll('#hwComps .hwitem')].find(r => r.dataset.hwComp === 'Q3');
+    if (row) row.click();
+  })()`);
+  await sleep(300);
+  const schHl = await evaluate(`({
+    sel: (document.querySelector('#hwSelection').textContent || '').replace(/\\s+/g, ' ').trim(),
+    hl: document.querySelectorAll('#hwViewport svg .hwhl').length
+  })`);
+  if (!schHl.sel.includes("Q3") || !schHl.hl) throw new Error("sch component highlight failed: " + JSON.stringify(schHl));
+  console.log("    Q3:", schHl.sel.slice(0, 120), "| hl:", schHl.hl);
+  await shot("ui_hw_sch.png");
+
+  console.log("[6] stats tab + MCP/REA card");
+  await evaluate(`document.querySelector('#hwTabs button[data-hwtab="stats"]').click()`);
+  await waitFor(`document.querySelector('#hwPaneStats').classList.contains('active') && document.querySelectorAll('#hwStats .hsrow').length > 3`, 5000, "stats rows");
+  const statsN = await evaluate(`document.querySelectorAll('#hwStats .hsrow').length`);
+  console.log("    stats rows:", statsN);
+
+  await evaluate(`document.querySelector('#wsbar button[data-ws="agent"]').click()`);
+  await waitFor(`document.querySelector('#wsAgent').classList.contains('active')`, 5000, "agent workspace");
+  await waitFor(`document.querySelectorAll('#agMcp .mcprow').length >= 2`, 15000, "mcp rows");
+  const mcp = await evaluate(`({
+    count: document.querySelector('#agMcpCount').textContent.trim(),
+    rows: [...document.querySelectorAll('#agMcp .mcprow')].map(r => r.textContent.replace(/\\s+/g, ' ').trim().slice(0, 180)),
+    hint: (document.querySelector('#agMcp .mcperr')?.textContent || '').trim()
+  })`);
+  console.log("    mcp:", JSON.stringify(mcp));
+  if (!mcp.count.includes("2 个服务")) throw new Error("mcp count unexpected: " + mcp.count);
+  // 本机是否已编译 REA 因人而异：没编译时给出“尚未构建”提示，已编译时不报错即可
+  if (mcp.hint && !mcp.hint.includes("尚未构建")) throw new Error("local REA hint unexpected: " + mcp.hint);
+  await evaluate(`document.querySelector('#btnMcpReload').click()`);
+  await sleep(800);
+  await shot("ui_hw_agent_mcp.png");
+
+  console.log("[7] errors:", errors.length ? errors : "none");
+  if (errors.length) throw new Error("page errors detected");
+  await fetch("http://127.0.0.1:8721/api/hw/close", { method: "POST" }).catch(() => {});
+  console.log("HARDWARE WEBUI TEST: PASS");
+}
+
+main().catch((e) => { console.error("HARDWARE WEBUI TEST FAILED:", e.message); process.exitCode = 1; })
+  .finally(async () => {
+    try { ws?.close(); } catch {}
+    edge.kill();
+    await sleep(300);
+  });

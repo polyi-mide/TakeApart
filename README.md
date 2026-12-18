@@ -1,0 +1,266 @@
+# TakeApart · 逆向工作台
+
+Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**，**桌面程序**（原生窗口，不是浏览器网页），面向逆向工程、软件安全测试与 CTF 逆向 / pwn 的本地工具。
+
+**完全自包含 + 全开源**：Ghidra、JDK、GDB、Python、全部依赖都在项目内 `vendor/`，双击根目录的 **`TakeApart.exe`**（或 `start.bat`）直接弹出程序窗口。不依赖本机安装的 Ghidra / JDK / GDB / Python，项目目录整体挪到任何位置（含中文路径）都能直接跑。
+
+- 界面形态：**原生 Windows 窗口**（pywebview + WebView2 外壳，窗口标题栏 = 程序本身，无地址栏/标签页），经典逆向工具的三栏布局，**所有菜单与选项均为中文**
+- **六个顶层工作区**（窗口顶部切换）：`静态分析` / `动态调试` / `固件分析` / `硬件分析` / `模型分析` / `分析助手`，各自独立布局，互不挤占
+- 静态引擎：**Ghidra 12.2 + PyGhidra**，用 Ghidra 自带反编译器，**全架构反编译随包携带**（x86/x64、ARM/ARM64、MIPS、PowerPC、RISC-V，以及 Ghidra 支持的其他处理器）；Ghidra 与 JDK 在首次运行前由脚本从官方源下载
+- 动态引擎：内置 **GDB/MI**（MinGW-w64 gdb 调试 PE；WSL/远程 gdbserver 调试 ELF）
+- 固件引擎：多格式特征扫描与提取、raw 镜像按架构载入、Cortex-M 向量表自动取入口；裸 MIPS/PPC/RISC-V 直接按 Ghidra 语言描述符载入（位宽/端序由语言确定）后即可反编译
+- 硬件引擎：离线解析 Altium `.SchDoc` / `.PcbDoc` / `.PcbLib` / `.PrjPcb`（自带 OLE 复合文档与记录流解析，不需要安装 Altium Designer），输出图层 / 网络 / 元件 / 图元统计与 SVG 视图
+- 模型引擎：离线解析 GGUF/GGML、safetensors、ONNX、PyTorch/pickle、TFLite、RKNN、ncnn、HDF5、NPY/NPZ、Paddle、CoreML，含张量清单、危险 pickle 审计、字符串与十六进制查看
+- 运行时：内置嵌入式 Python 3.12 + FastAPI / uvicorn / capstone + pywebview / pythonnet，零 pip 安装
+- 只监听 `127.0.0.1`，本机使用；关闭窗口即退出并清理调试子进程
+
+## 截图
+
+程序界面（由下方无头浏览器实测自动生成；桌面版在原生窗口中承载，没有浏览器地址栏和标签页）：
+
+| 欢迎页（工作区入口） | 静态反汇编 |
+|---|---|
+| ![welcome](docs/ui_welcome.png) | ![static](docs/ui_static.png) |
+
+| 反编译 | 伪 C（启发式） |
+|---|---|
+| ![decomp](docs/ui_decomp.png) | ![pseudo](docs/ui_pseudo.png) |
+
+| 动态调试（停在 main，寄存器/栈就绪） | 固件扫描 |
+|---|---|
+| ![debug](docs/ui_debug.png) | ![firmware](docs/ui_firmware.png) |
+
+| 分析助手（工具调用 + 证据 + 写操作确认） | 调用关系 |
+|---|---|
+| ![agent](docs/ui_agent.png) | ![relations](docs/ui_relations.png) |
+
+| 硬件分析（PCB） | 原理图 |
+|---|---|
+| ![hw](docs/ui_hw_pcb.png) | ![sch](docs/ui_hw_sch.png) |
+
+| 模型分析（编辑后自动自检） | 编辑 / 另存为新文件（原文件不动） |
+|---|---|
+| ![model](docs/ui_model.png) | ![model edit](docs/ui_model_edit.png) |
+
+硬件截图里的示例工程是开源项目 [altium2kicad](https://github.com/thesourcerer8/altium2kicad)（GPL-2.0）的测试样例，只用于本地测试与截图，不随包分发。
+
+## 功能
+
+**静态**
+- 打开 PE / ELF / 固件镜像，自动完成 Ghidra 分析（103 个函数的样本约 10 秒，首次含 JVM 启动）
+- 左侧五个数据页：函数列表与过滤、**名称总览**、字符串、导入、段；另有**书签**页可标记地址并一键回跳
+- 反汇编（带交叉引用跳转 chip）、Ghidra 反编译、**伪 C** 视图、十六进制视图、字节模式搜索（`??` 通配）
+- **多架构反编译**：架构由文件格式（PE/ELF）或固件工作区选择决定，反编译直接由 Ghidra 反编译器完成——x86/x64、ARM32/ARM64、MIPS32（LE/BE）、PPC32/PPC64、RISC-V 均可用
+- **伪 C**：不依赖反编译器的启发式反汇编→伪 C 转换（栈/局部变量与 DWARF 参数命名、比较+跳转折叠成 `if`、按调用约定重建函数实参、字符串字面量还原、返回值折叠、内存位宽与符号扩展标注），适合快速读懂结构；任意函数、任意代码片段、裸固件均可用。反编译失败时会自动回退到伪 C
+- 选中地址后可看**交叉引用**、**调用关系**（调用者 / 被调用函数树）
+- 重命名函数、写注释、保存为 Ghidra 工程包（`.gzf`，在 `data/db/` 下）
+- **字节补丁**：改内存字节写入分析数据库，或保留原文件生成同名 `.patched` 副本（自动回读校验）
+- **导出**：当前反汇编 / 反编译 / 伪 C / 十六进制一键导出文本到 `data/exports/`；**「导出 C」把全部函数一次性反编译成单个 `.c` 文件**（Ghidra 反编译优先，失败函数回落启发式伪 C，跳过库/跳板函数）
+
+**动态**
+- 加载 → 运行（有 `main` 自动断下；**无符号程序自动停在程序入口点**）→ 暂停 / 单步 / 步过 / 跳出 / 结束
+- 寄存器（双击改值）、调用栈、栈内存 dump、断点增删、内存读写、表达式求值、线程、模块、控制台
+- **断点管理**：条件、忽略次数、启用/禁用；**观察点**（读/写/读写）；断点列表直接显示命中次数
+- **附加到已运行进程**：枚举进程列表 → 附加 → 同一套断点 / 栈 / 寄存器操作
+- **内存反汇编**、运行到光标、栈帧与线程切换
+- **静态↔运行时地址偏移（DELTA）自动计算**：反汇编里选中一行按“断点”/F9，自动换算运行时地址；`同步指令` 把当前 PC 跳回静态视图
+- **stdin 文件重定向**：交互式程序（如 `samples/keygenme.exe`）也能喂输入
+- 远程调试：`target remote host:port`（pwn / gdbserver / WSL 场景）
+
+**固件 / IoT**
+- 顶栏「固件扫描」：对 `.bin/.img/升级包` 一键扫描，识别 gzip / xz / bzip2 / zstd / lz4 / SquashFS / cramfs / JFFS2 / UBI / cpio / tar / ext / FAT / uImage / DTB / Android boot / TRX / ELF / PE，并给出偏移、大小、熵
+- 扫描结果逐条可操作：**提取**内嵌镜像、查看 **uImage 头部**（加载/入口/CRC 校验）、**解析设备树（DTB）** 为文本、把识别出的 ELF / PE **载入**静态分析
+- **提取字符串**（ASCII / UTF-16LE，可调最小长度），详情区可导出为文本到 `data/exports/`
+- 欢迎页「固件载入」：raw 镜像按架构载入（`ARM:ARMv7-M`、`ARM:ARMv7`、`ARM:ARMv8-A`、`mipsl/mipsb`、`ppc/ppc64`、`riscv`（RV64）、`XTENSA`、`8051`、`AVR`、`msp430`、`TRICORE`…），指定载入基址（如 `0x08000000`）
+- **MIPS / PPC / RISC-V 裸镜像**：直接用对应 Ghidra 语言描述符（如 `MIPS:LE:32:default`、`PowerPC:BE:32:default`、`RISCV:LE:64:RV64GC`）载入，位宽与端序由语言确定，不会再出现“裸镜像被当成 64 位分析”的问题；原始 `.bin` 不会被改动
+- 入口留空时自动按 **Cortex-M 向量表** 取复位入口（基址+4 的 PC 值 `& ~1`），也可手填
+- 常规 raw 镜像按指定的 `base` 平移镜像基址（`Program.setImageBase`）；分析工程建在项目内 `data/db/projects/`，**不在原目录留下任何文件**
+
+**模型分析**
+- 离线解析 GGUF / GGML、safetensors、ONNX、PyTorch / pickle、TFLite、RKNN、ncnn、HDF5、NPY / NPZ、Paddle、CoreML：张量清单、元数据、安全审计（pickle 危险全局引用）、字符串、十六进制
+- **自检**：重新解析当前文件，检查结构解析、格式一致性、同名张量抽样 SHA-256（大张量优先，最多 300 个）与元数据差异
+- **编辑 / 另存**：GGUF 与 safetensors 支持改元数据（增、改、删）、张量改名 / 删除，其他格式用字节补丁。一律**另存为新文件，原文件不会被改动**；未改动的数据按原始字节流式拷贝，大文件不会整体载入内存。保存后自动重新解析新文件并显示「编辑结果自检」
+- **试跑（默认关闭）**：填入本机已有的推理运行器命令（必须含 `{model}`，另支持 `{prompt}` `{input}` `{max_tokens}` `{ctx}` `{threads}`），只有勾选启用并点「运行」才会启动本地进程；不下载、不捆绑任何运行器，超时自动结束进程。非 LLM 模型可用 `{input}` 把图片 / 音频文件交给运行器
+
+**分析助手（自研 agent，不是套壳）**
+- **自建工具循环**：模型先规划 → 调工具 → 读结果 → 再规划，直到给出结论或达到步数上限（默认 16，可调 1–40）；系统提示要求每条结论附地址/数据证据，禁止编造
+- **42 个工具直连现有引擎**：`recon` 总体侦察、函数列表（可过滤）、Ghidra 反编译、反汇编、伪 C、交叉引用、调用关系、字符串搜索、导入/段、十六进制读取、字节搜索、**ROP gadget 扫描**（x86/x64/ARM/ARM64/MIPS/RISC-V/PPC，按可执行段字节模式，返回静态地址）；调试侧：状态、表达式求值、读内存、断点、运行、继续、单步、写内存；编辑侧：重命名、注释、字节补丁、保存报告
+- **写操作二次确认**（Claude Code 风格）：补丁 / 内存写 / 断点 / 运行 / 重命名默认进入右侧“待确认操作”卡片；卡片用中文说明“将要做什么”（例如“在 0x140001000 写入字节 90 90”），原始参数折叠可查，允许或拒绝后助手才继续，拒绝会留一条“已拒绝”工具记录；可在设置里关闭确认
+- **大脑可切换**：默认 OpenAI 兼容 API（预填 DeepSeek：`https://api.deepseek.com/v1` + `deepseek-chat`，只需粘贴 key）；也可选**本地内置小模型**（llama.cpp + Qwen2.5-0.5B-Instruct，约 0.5GB，纯 CPU、离线，常驻内存约 0.7GB）；大脑设置里可先点「测试连接」用表单当前配置做一次最小请求（不保存、不回显 key）；也支持命令行大脑（把提示通过 stdin 交给 Codex/Claude CLI，按 `{"thought","tool","args"}` JSON 协议解析）；mock 仅用于测试
+- **不配模型也能用**：右上「快速剖析」跑确定性流程，生成"架构 / 保护属性 / 候选校验函数 / 危险导入 / 关注字符串 / 反编译预览 / 下一步建议"中文报告到 `data/reports/`，不联网
+- **上下文自动注入**：当前目标路径/架构/基址/入口、调试器 PC/函数/delta、界面选中地址与函数，都会随消息带给模型
+- **pwn 向分析**：PE/ELF 保护属性（ASLR/DEP/CFG/SEH/Canary；PIE/NX/RELRO/Canary）、危险导入识别（strcpy/system/gets/scanf…）、gadget 扫描、可疑校验函数排序
+- **交互细节**：输入框 `Enter` 发送、`Shift+Enter` 换行；执行中显示“第 N 步”呼吸点动画，等待确认时提示已暂停；工具卡显示中文名 + 原始工具名 + 耗时 + 成功/失败/已拒绝
+- API Key 只写本机 `data/config.json`，接口只返回掩码（`…末4位`）；报告文件可长期留存，对话可一键清空
+
+**快捷键**：`Ctrl+G` 跳转地址/函数 · `F5` 运行 · `F9` 断点 · `F10` 步过 · `F11` 单步 · 助手输入框 `Enter` 发送 / `Shift+Enter` 换行
+
+## 快速开始
+
+前置：Windows x64。**没有其他前置**（不需要装 Ghidra / JDK / GDB / Python）。
+
+0. 首次使用前，先执行一次 Ghidra 内核下载（约 600 MB，只需一次；也可离线准备后整体复制）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\fetch-ghidra.ps1
+```
+
+   脚本会把 Ghidra 12.2、Eclipse Temurin JDK 25 装到 `vendor\ghidra`、`vendor\jdk`，并把 PyGhidra / JPype1 解包进 `vendor\python`；完成后 `data\ghidra.json` 记录状态。
+
+   本地小模型**不需要预装**：到「分析助手 → 大脑设置 → 本地模型」点「下载并启动」即可（llama.cpp 运行时 + Qwen2.5-0.5B，约 0.5GB，只需一次）。也可用命令行准备：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\fetch-llm.ps1
+```
+
+1. 双击根目录 **`TakeApart.exe`**（原生启动器），直接弹出 TakeApart 程序窗口（原生窗口，无浏览器界面）。关闭窗口即完全退出。`TakeApart.exe` 只是启动器（源码在 `launcher\TakeApart.c`，可用 gcc 重编），实际仍拉起项目内 `vendor\python\pythonw.exe takeapart\desktop.py`；`start.bat` 是等价的备用入口。
+   也可以用浏览器模式调试界面：`vendor\python\python.exe run.py`（自动打开浏览器，适合开发/排错）。
+   服务默认端口 8721，被占用时自动向后探测 30 个端口（仅在程序内部使用，正常操作不需要关心）。
+2. 在地址栏填 `samples\keygenme.exe` → `打开` → 左侧点 `verify`；
+   窗口顶部切到 `动态调试` → `加载` → stdin 框选一个内容为 `takeapart` 的文本文件 → `运行`。
+3. 试固件：顶部切到 `固件分析`（或点顶栏「固件扫描」）→ 选一个固件/升级包 → `扫描`。
+4. 试助手：顶部切到 `分析助手`，先点右上「快速剖析」（**不需要任何模型/Key**）；想自由对话就点「大脑设置」→ 后端选 API → 粘贴 DeepSeek key（`https://api.deepseek.com/v1`、`deepseek-chat` 已预填）→ 保存。不想用云端就选「本地内置小模型」→ 下载并启动（约 0.5GB，仅首次），之后纯离线。
+
+首次启动会在 `%LOCALAPPDATA%\TakeApart\ascii-root` 建一个指向本项目的 ASCII 目录联接（junction）。原因见下文「中文路径」；每次启动自动校验，项目整体搬移后会自动重建。
+
+> **关于 GitHub 仓库**：仓库只收录源码、脚本、测试与截图；`vendor/` 运行时（Python/GDB/Node/Ghidra/JDK 等）、`dist/` 构建产物与 `data/` 本机数据不入库（见 `.gitignore`）。要直接使用请拿便携分发包，或在本地准备好 `vendor/` 后运行（`scripts/fetch-ghidra.ps1`、`scripts/fetch-llm.ps1` 可下载 Ghidra/JDK 与本地小模型）。
+
+## 自包含架构（重要）
+
+```
+vendor/
+├─ ghidra/         Ghidra 12.2（静态分析内核，首次运行脚本下载）
+├─ jdk/            Eclipse Temurin JDK 25（Ghidra 12.2 要求，随脚本下载）
+├─ python/         嵌入式 CPython 3.12.10 + site-packages（fastapi、uvicorn、capstone、pydantic、pyghidra、jpype1、pywebview、pythonnet）
+├─ llm/            可选：llama.cpp 运行时 + Qwen2.5-0.5B GGUF（首次使用时下载，约 0.5GB）
+├─ gdb/            MinGW-w64 GDB 17.2（gdb.exe + 15 个 DLL）
+├─ node/           Node.js 24（前端 UI 测试 / MCP 子进程）
+└─ lib/python3.9/  GDB 内嵌 Python 标准库（GDB 链接 libpython3.9 所需）
+```
+
+- 所有路径均相对项目根解析；挪动整个 `TakeApart` 目录后直接双击 `TakeApart.exe`（或 `start.bat`）继续用。
+- GDB 检测顺序：`vendor/gdb/gdb.exe`（优先）→ 设置里保存的 `gdb_cmd`。设置页可改，也可填远程 `target remote`。
+- **许可证**：TakeApart 自身代码为 MIT（见根目录 `LICENSE`）；Ghidra 为 Apache-2.0、JDK 为 GPLv2+CE、GDB 为 GPLv3+，完整清单与源码获取说明见 `THIRD-PARTY-NOTICES.md`，许可证全文在 `LICENSES/`。包内不含 IDA Pro / Hex-Rays 任何组件，整包可公开分发。
+- 中文路径：JVM 的 classpath 不允许非 ASCII 字符（Ghidra 会设置 `-Djava.system.class.loader`），所以程序启动时会在 `%LOCALAPPDATA%\TakeApart\ascii-root` 建立指向项目根的目录联接，并以 ASCII 路径启动静态分析 worker；JPype 的 `org.jpype.jar` 也会复制到 `%LOCALAPPDATA%\TakeApart\jpype-support`。这些目录仅本机存在，删除项目后可用 `rmdir` 清理。
+
+## stdin 重定向是怎么做的（重要）
+
+Windows 版 GDB 没有 `startup-with-shell`，`run < file` 的输入重定向不可用（实测 GDB 17.2 MinGW 构建中该参数不存在）。TakeApart 采用**挂起启动 + 附加**方案：
+
+1. 本工具用 `CreateProcess(CREATE_SUSPENDED)` 启动目标：stdin 指向你选择的文件，stdout/stderr 指向临时文件；
+2. GDB 用 `-target-attach <pid>` 接上，工具恢复主线程挂起计数后 `continue`；
+3. 附加后第一次 `continue` 会触发 Windows 装载器初始 `SIGTRAP`（停在 ntdll、函数显示 `??`），工具会**自动跳过**它；
+4. 目标 stdout 由后台线程转发到“控制台”页。
+
+注意：目标进程通常以**块缓冲**写 stdout，没有换行/未 flush 的输出可能延迟到退出时才出现——这是目标程序自身的 stdio 行为，不是工具问题。远程调试模式下 stdin 文件会被忽略。
+
+## 调试配置
+
+- **PE（本地 CrackMe 等）**：内置 MinGW-w64 gdb，全程本地。
+- **无符号 / 无 `main` 的程序**：MinGW 发布版常剥掉符号。点「运行」时工具发现没有 `main` 符号，会自动 `starti` 后停在**程序入口点**；DELTA 用系统模块基址（Toolhelp 枚举）与静态基址换算，之后的地址断点、观察点、单步、寄存器/栈照常可用。stdin 附加路径同样会在入口点断下。
+- **ELF / pwn**：在 WSL 或 Linux 里 `gdbserver :1234 ./pwn`，界面“远程 target”填 `127.0.0.1:1234`（WSL2 用其 IP），先“加载”再“运行”。
+- **中文路径**：gdb 不认非 ANSI 路径。工具会依次尝试 8.3 短路径 → 在 `%TEMP%` 建目录 junction → 复制到临时目录，调试目标的工作目录也会自动切到 ASCII 目录，保证工程放在中文路径下也能调。
+- **数值断点与参数显示**：在函数首字节（如经 DELTA 换算的地址）下断时，DWARF 参数位置尚未生效，`input` 可能先显示 `0x0`，单步一条指令后即可看到真实参数；直接按函数名下断点会自动跳过 prologue。
+- **固件调试**：内置 GDB 是 x86_64 构建，不支持 ARM/MIPS 目标；固件目前走**静态分析 + 提取**路线。需要动态跑固件时，可在外部 QEMU/OpenOCD 起 `gdbserver`，用远程模式接入。
+
+## 目录结构
+
+```
+TakeApart/
+├─ TakeApart.exe           # 双击启动 → 原生程序窗口（原生启动器）
+├─ launcher/TakeApart.c    # 启动器源码（gcc 可重编：见文件头注释）
+├─ start.bat              # 备用启动（同样拉起 pythonw + desktop.py）
+├─ run.py                 # 浏览器模式启动器（开发/排错用）
+├─ vendor/                # 全部运行时（见上：ghidra / jdk / python / gdb / node / lib）
+├─ takeapart/
+│  ├─ desktop.py          # 桌面入口：WebView2 原生窗口 + 后台服务生命周期
+│  ├─ server.py           # FastAPI 路由（静态 / 调试 / 固件 / 文件浏览 / 设置）
+│  ├─ ghidra_worker.py    # 子进程内用 PyGhidra 驱动 Ghidra，JSON-line TCP 协议；固件语言/入口/基址
+│  ├─ static_engine.py    # worker 生命周期、ASCII 联接引导、任务状态
+│  ├─ gdb_engine.py       # GDB/MI 客户端（解析、断点、快照、stdin-attach）
+│  ├─ agent.py            # 分析助手：工具循环、多后端大脑、写操作审批、快速剖析、PE/ELF 缓解解析
+│  ├─ local_llm.py        # 本地小模型：llama.cpp 下载/启动/推理 + 进度状态（纯标准库）
+│  ├─ pseudoc.py          # 反汇编→伪 C 启发式转换器（不依赖反编译器）
+│  ├─ hardware.py         # Altium 离线解析：SchDoc/PcbDoc/PcbLib/PrjPcb → 图层/网络/元件/SVG
+│  ├─ modelfmt.py         # AI 模型结构解析与安全审计（GGUF/safetensors/ONNX/pickle…）
+│  ├─ mcp_client.py       # MCP 客户端（REA 等外部逆向桥，路径全部相对化）
+│  └─ firmware.py         # 固件特征扫描 / 提取（纯标准库）
+├─ web/                   # 原生 JS 单页 UI
+├─ samples/               # keygenme.exe（XOR 校验，正确输入 takeapart）、sleepy.exe
+├─ tests/                 # 冒烟测试（静态 / 调试 / API / 固件 / 硬件 / MCP / 助手 / 浏览器 UI）
+├─ build.ps1              # 便携构建：自检 → 编译启动器 → 清理 → 打包 → 校验
+├─ scripts/fetch-ghidra.ps1  # 首次使用前：下载 Ghidra + JDK + PyGhidra
+├─ scripts/fetch-llm.ps1     # 可选：下载 llama.cpp + Qwen2.5-0.5B 本地小模型
+├─ scripts/fetch-rea.ps1  # 可选：拉取并编译 REA（MCP 逆向桥）
+├─ THIRD-PARTY-NOTICES.md # 第三方组件与许可证说明
+└─ docs/                  # 截图
+```
+
+## 便携分发
+
+```powershell
+# 生成 dist\TakeApart-portable（Ghidra 由使用者首次运行脚本下载）
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+
+# 附带 zip、冒烟测试，并先清理本机运行产物
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Clean -Smoke -Zip
+
+# 离线包：把 vendor\ghidra 与 vendor\jdk 一起打进去（体积 +1.5 GB 左右，对方无需联网）
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -BundleGhidra
+
+# 连本地小模型一起打包（体积 +约 0.5GB，对方无需联网下载）
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -BundleLLM
+```
+
+- 打包前会自检 `vendor` 组件、重编译 `TakeApart.exe`（gcc 自动探测，也可用 `TAKEAPART_GCC` 指定）；
+- 分发包的 `data\` 只保留配置模板，不含数据库、解包文件、日志、报告；
+- 配置只写相对路径（`vendor\gdb\gdb.exe`、`../rea`），整个目录可随意复制/改名/移动；
+- 构建后自动扫描包内文本文件，发现本机盘符绝对路径会给出警告；
+- 分发前请阅读 `THIRD-PARTY-NOTICES.md`（Ghidra/JDK/GDB 等组件的许可证说明）。
+
+## 测试
+
+全部测试用内置 Python（需要 Node 的只有浏览器 UI 测试）：
+
+```bat
+vendor\python\python.exe tests\smoke_static.py   :: Ghidra 打开、反汇编、反编译、搜索、改名、存库
+vendor\python\python.exe tests\smoke_debug.py    :: 内置 GDB：stdin 附加、断点、单步、内存、暂停、退出
+vendor\python\python.exe tests\smoke_firmware.py :: 自起服务：ARM/Cortex-M/MIPS(LE/BE)/ARM64/PPC 载入+反编译、扫描、gzip 提取
+vendor\python\python.exe tests\smoke_hw.py       :: Altium SchDoc/PcbDoc/PcbLib 离线解析与 SVG 渲染（需 Altium 样本，缺失时自动跳过）
+vendor\python\python.exe tests\smoke_mcp.py      :: MCP 客户端：mock 服务启动/工具列举/调用/停止
+vendor\python\python.exe tests\smoke_api.py      :: 先启动服务；覆盖静态/调试/固件 HTTP 接口
+vendor\python\python.exe tests\smoke_agent.py    :: 先启动服务；mock 大脑跑工具循环、写审批、快速剖析（不联网）
+node tests\webui_test.mjs                        :: 先启动服务；Edge headless + CDP 实测 UI，截图到 docs/
+node tests\webui_hw_test.mjs                     :: 先启动服务；硬件工作区 UI（需 Altium 样本，可用 TAKEAPART_HW_SAMPLES 指定）
+node tests\webui_model_test.mjs                  :: 先启动服务；模型工作区 UI：自检 / 编辑另存 / 字节补丁 / 试跑开关（样例由脚本临时生成）
+```
+
+界面测试会把截图写到 `docs\`（即 README 里的截图）；截图前会自动把页面中的本机绝对路径换成相对写法，不会把用户名或个人目录名拍进去。
+
+## 许可证
+
+- **TakeApart 自身代码**：MIT，全文见根目录 `LICENSE`。
+- **第三方组件**：完整清单、版权人、许可证与再分发说明见 `THIRD-PARTY-NOTICES.md`；GPLv3、LGPLv3、LGPL-2.1、Apache-2.0、MIT、BSD、PSF、zlib、ncurses、GCC Runtime Exception 等许可证全文在 `LICENSES/`。
+- **GDB 17.2（GPLv3+）**：许可证文本 `vendor/gdb/COPYING`，对应源码获取地址与同目录 DLL 清单见 `vendor/gdb/README-LICENSE.md`。
+- **Temurin JDK 25（GPLv2+CE）**：许可证与第三方声明在 `vendor/jdk/legal/`、`vendor/jdk/NOTICE`；源码见 Adoptium / OpenJDK。
+- **本地小模型**：llama.cpp（MIT）+ Qwen2.5-0.5B-Instruct（Apache-2.0），许可文件分别在 `vendor/llm/LICENSE-llama.cpp`、`vendor/llm/models/`；下载后分别按 GitHub 发布页与官方仓库记录的 SHA-256 校验。
+- **WebView2 SDK**（窗口内嵌控件，BSD-3-Clause）：微软的许可证与声明全文见 `LICENSES\WebView2-NOTICE.txt`。
+- 包内**不包含** IDA Pro、Hex-Rays 反编译器或任何需要本机商业授权的文件；发布前请勿把个人授权目录（如 `vendor/ida`）重新放进项目。
+
+## 安全与边界
+
+- 服务只绑定 `127.0.0.1` 且**无鉴权**，仅限本机使用，不要暴露到公网。
+- 本工具是通用的逆向分析工具，只应用于你拥有所有权或已取得合法授权的软件、固件与硬件文件；分析第三方目标前请自行确认授权，并遵守所在地法律法规。
+- 本工具按设计会启动并调试任意程序，等同于你的用户权限执行该程序；只对自有或已授权的目标使用。
+- 静态分析使用 Ghidra（Apache-2.0）、JDK（GPLv2+CE）与 GDB（GPLv3），全部开源可再分发，详见 `THIRD-PARTY-NOTICES.md`。
+- 分析助手只在你**主动发消息**时调用你配置的模型后端，会把当前工具结果（反汇编、反编译、字符串等）发给该提供方；选「本地内置小模型」时推理全部在本机完成，不产生任何网络请求（首次下载除外）。不配模型时「快速剖析」完全离线。API Key 以明文保存在本机 `data/config.json`，不要把这个文件分享出去。
+
+## 关于复用（含为什么没接 Altium Designer）
+
+- **静态内核从 IDA 换成 Ghidra（为什么）**：IDA 的无头能力依赖本机授权，`vendor/ida` 不能随包分发，别人拿到也用不了。Ghidra 是 NSA 开源的完整逆向框架（Apache-2.0），自带反汇编、反编译器（x86/x64/ARM/ARM64/MIPS/PPC/RISC-V 等全架构）、PCode 分析、符号与类型系统，且可以用 PyGhidra 在无头进程里驱动（`ghidra_worker.py`），因此整体替换：`vendor/ida` 已从发布目录移除，静态分析、调试期反编译、助手工具全部改走 Ghidra，功能不减、可自由分发。代价是首次要下载约 600 MB 的 Ghidra + JDK（脚本自动完成），分析速度比 IDA 略慢，但换来的是“任何人都能直接用”。
+- **GDB / Python / FastAPI**：同样是优质开源组件，连同其运行依赖一起 vendoring，保证零外部安装。
+- **Altium Designer**：AD 是闭源商业 EDA，没有可独立调用的分析内核或 SDK（脚本系统只能在 AD 界面内跑）。因此 `hardware.py` 没有调用 AD，而是**离线解析** AD 的复合文档与记录流（`.SchDoc` / `.PcbDoc` / `.PcbLib` / `.PrjPcb`），不需要安装 AD、也不占用 AD 许可证。
+- **硬件 / IoT 安全真正落地的是固件分析**：已内置固件特征扫描、提取与多架构 raw 载入（ARM / MIPS / PPC / RISC-V / Xtensa / 8051 / AVR / MSP430 / TriCore），其中 ARM / MIPS / PPC / RISC-V 可直接 Ghidra 反编译，这覆盖了路由器、摄像头、IoT 设备升级包的大多数静态分析场景。
+- **分析助手（为什么自己搓而不是套壳）**：现成的 AI 编程助手多以图形界面或交互式终端为主，不适合作为可被程序反复调用的分析后端。因此助手按“取各家之长”的思路自研：工具循环（规划 → 调工具 → 读结果 → 再规划）、写操作确认、中文任务面板与上下文注入，工具全部绑定项目内已有的 Ghidra/GDB 引擎，且提供完全离线的「快速剖析」兜底。OpenAI 兼容后端默认预填 DeepSeek，也可换成任意兼容接口或本地小模型。
+- **本地小模型（为什么是 0.5B）**：内置推理走 llama.cpp（MIT）+ Qwen2.5-0.5B-Instruct Q4_K_M（Apache-2.0），模型约 0.5GB、常驻内存约 0.7GB，纯 CPU、无显卡要求，首次由界面或脚本下载，之后完全离线。0.5B 的能力边界很明确：适合解释短反编译片段、总结工具结果、回答“这个函数大概在干什么”，不擅长长链推理；复杂分析请切回云端 API（默认 DeepSeek）。选它而不是 1.5B/3B，是为了不把内存和启动时间压到普通办公本上。
+- 未采用为内置引擎：`rea` 仓库是 MCP agent 桥（驱动 Ghidra/IDA/Cutter/Hopper），不含自己的反汇编/反编译核心。现在以**可选 MCP 服务**方式接入：跑 `scripts\fetch-rea.ps1` 拉到同级目录后，在“分析助手 → MCP 服务”里启动即可，280+ 工具随取随用；不安装也不影响其余功能。

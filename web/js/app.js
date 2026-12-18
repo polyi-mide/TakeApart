@@ -1,0 +1,3384 @@
+"use strict";
+
+/* ============================ state ============================ */
+const S = {
+  meta: null,
+  funcs: [],
+  funcsTruncated: false,
+  funcMap: new Map(),
+  symMap: new Map(),
+  imports: [],
+  ws: "static",
+  curEA: 0,
+  curFuncEA: 0,
+  curFuncName: "",
+  view: "disasm",
+  disasmCtx: null,          // {ea, any, max}
+  debug: { active: false },
+  delta: null,
+  settings: {},
+  stringsLoaded: false,
+  importsLoaded: false,
+  segmentsLoaded: false,
+  namesLoaded: false,
+  names: [],
+  bookmarks: [],
+  watches: [],
+  dbgCur: 0,
+  runToBp: null,
+  watchSeq: -1,
+  dbgDisasmSig: "",
+  dbgDetailSig: "",
+  dbgView: "asm",
+  dbgPseudoSig: "",
+  dbgPseudoSeq: 0,
+  fwText: "",
+  fwPath: "",
+  fwHits: [],
+  fwHitsPath: "",
+  fwBusy: false,
+  hw: {
+    state: null, busy: false, zoom: 1, mode: "vector",
+    hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
+  },
+  openBusy: false,
+  polling: false,
+  lastConsoleSeq: -1,
+  lastDebugStop: -1,
+  agent: {
+    since: 0, running: false, pending: null, polling: false,
+    cfg: null, brain: null, toolSig: "",
+    approving: false, quickBusy: false, mcp: null, mcpBusy: false,
+  },
+};
+
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => Array.from(document.querySelectorAll(s));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ============================ helpers ============================ */
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+function hx(n) { return "0x" + Number(n).toString(16); }
+function basename(p) { return String(p || "").split(/[\\/]/).pop() || ""; }
+function fmtSize(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+function status(msg, isErr) {
+  const el = $("#statusMsg");
+  el.textContent = msg;
+  el.className = isErr ? "err" : "";
+}
+function toast(msg, type = "", ms = 3800) {
+  const box = $("#toasts");
+  const div = document.createElement("div");
+  div.className = "toast " + type;
+  div.textContent = msg;
+  box.appendChild(div);
+  setTimeout(() => { div.style.opacity = "0"; div.style.transition = "opacity .3s"; }, ms - 320);
+  setTimeout(() => div.remove(), ms);
+}
+function debounce(fn, ms = 140) {
+  let timer = 0;
+  return function (...args) {
+    clearTimeout(timer);
+    timer = setTimeout(() => fn.apply(this, args), ms);
+  };
+}
+
+async function api(path, opts = {}) {
+  const init = { method: opts.method || "GET", headers: {} };
+  if (opts.body !== undefined) {
+    init.headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(opts.body);
+  }
+  const r = await fetch(path, init);
+  let data = null;
+  try { data = await r.json(); } catch (e) { data = null; }
+  if (!r.ok) {
+    const detail = data && (data.detail || data.error) ? (data.detail || data.error) : `HTTP ${r.status}`;
+    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+  }
+  return data;
+}
+
+/* ============================ syntax coloring ============================ */
+const ASM_RE = new RegExp(
+  "(;[^\\n]*)" +                                                   // 1 comment
+  "|(\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*')" +            // 2 string
+  "|(0x[0-9a-fA-F]+|\\b\\d+\\b)" +                                 // 3 number
+  "|\\b(call|jmp|j[a-z]{1,3}|loop[a-z]*|ret[fn]?|leave|enter|push|pop[a-z]*|" +
+  "mov[a-z]*|lea|add|adc|sub|sbb|mul|imul|div|idiv|and|or|xor|not|neg|" +
+  "shl|shr|sar|sal|rol|ror|rcl|rcr|inc|dec|cmp|test|nop|int3?|syscall|sysenter|hlt|" +
+  "ud2|xchg|cmpxchg|set[a-z]{1,3}|cmov[a-z]{1,3}|endbr64|endbr32|align|db|dw|dd|dq|" +
+  "ptr|offset|short|near|far|large|extrn|public|assume|byte|word|dword|qword|tbyte|" +
+  "xmmword|ymmword|real4|real8|real10|code|data|proc|endp|struct|ends|union|enum|" +
+  "segment|equ|org|include|model|stack|low|high)\\b" +             // 4 keyword
+  "|\\b(r(?:ax|bx|cx|dx|si|di|bp|sp|ip|[89]|1[0-5])[dwb]?|" +
+  "e(?:ax|bx|cx|dx|si|di|bp|sp|ip|flags)|[abcd][lh]|al|ah|bl|bh|cl|ch|dl|dh|" +
+  "sil|dil|spl|bpl|xmm\\d+|ymm\\d+|zmm\\d+|st\\d*|cs|ds|es|fs|gs|ss)\\b" +  // 5 register
+  "|([A-Za-z_$?@][A-Za-z0-9_$?@]*)",                               // 6 identifier
+  "gi"
+);
+
+function colorAsm(text, links) {
+  text = text || "";
+  let out = "", last = 0, m;
+  ASM_RE.lastIndex = 0;
+  while ((m = ASM_RE.exec(text)) !== null) {
+    out += esc(text.slice(last, m.index));
+    let cls = "num";
+    if (m[1]) cls = "cmt";
+    else if (m[2]) cls = "str";
+    else if (m[3]) cls = "num";
+    else if (m[4]) cls = "kw";
+    else if (m[5]) cls = "reg";
+    else if (m[6]) {
+      const name = m[6];
+      const glued = m.index > 0 && /[0-9A-Za-z_$?@]/.test(text[m.index - 1]);
+      if (links && !glued) {
+        const ea = (S.symMap && S.symMap.get(name)) || 0;
+        out += `<span class="sym" data-sym="${esc(name)}"${ea ? ` data-ea="${ea}"` : ""} title="跳转到 ${esc(name)}">${esc(name)}</span>`;
+      } else {
+        out += esc(name);
+      }
+      last = m.index + m[0].length;
+      continue;
+    }
+    out += `<span class="${cls}">${esc(m[0])}</span>`;
+    last = m.index + m[0].length;
+    if (m[0].length === 0) { ASM_RE.lastIndex++; }
+  }
+  return out + esc(text.slice(last));
+}
+
+const C_RE = new RegExp(
+  "(\\/\\*[\\s\\S]*?\\*\\/|\\/\\/[^\\n]*)" +                        // 1 comment
+  "|(\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*')" +             // 2 string
+  "|(0x[0-9a-fA-F]+|\\b\\d+\\b)" +                                  // 3 number
+  "|\\b(if|else|for|while|do|return|break|continue|switch|case|default|goto|" +
+  "sizeof|typedef|struct|union|enum|static|const|extern|volatile|register|inline|" +
+  "__fastcall|__thiscall|__cdecl|__stdcall|void|int|char|short|long|float|double|" +
+  "unsigned|signed|__int64|__int32|__int16|__int8|_QWORD|_DWORD|_WORD|_BYTE|_BOOL|" +
+  "bool|true|false|NULL|nullptr)\\b" +                              // 4 keyword
+  "|([A-Za-z_$][A-Za-z0-9_$]*)",                                   // 5 identifier
+  "g"
+);
+
+const AUTO_NAME_RE = /^(?:j_)?(?:sub|loc|locret|byte|word|dword|qword|xmmword|ymmword|off|unk|stru|asc|algn|flt|dbl|nullsub|unknown_libname|def)_[0-9a-f]+$/i;
+
+function cSymInfo(name) {
+  if (!name) return null;
+  const ea = S.symMap && S.symMap.get(name);
+  if (ea) return { ea };
+  if (AUTO_NAME_RE.test(name)) return { ea: 0 };
+  return null;
+}
+
+function colorC(text, links) {
+  text = text || "";
+  let out = "", last = 0, m;
+  C_RE.lastIndex = 0;
+  while ((m = C_RE.exec(text)) !== null) {
+    out += esc(text.slice(last, m.index));
+    let cls = "num";
+    if (m[1]) cls = "cmt";
+    else if (m[2]) cls = "str";
+    else if (m[3]) cls = "num";
+    else if (m[4]) cls = "kw";
+    else if (m[5]) {
+      const name = m[5];
+      const glued = m.index > 0 && /[0-9A-Za-z_$]/.test(text[m.index - 1]);
+      const sym = links && !glued ? cSymInfo(name) : null;
+      if (sym) {
+        out += `<span class="sym" data-sym="${esc(name)}"${sym.ea ? ` data-ea="${sym.ea}"` : ""} title="跳转到 ${esc(name)}">${esc(name)}</span>`;
+      } else {
+        out += esc(name);
+      }
+      last = m.index + m[0].length;
+      continue;
+    }
+    out += `<span class="${cls}">${esc(m[0])}</span>`;
+    last = m.index + m[0].length;
+    if (m[0].length === 0) { C_RE.lastIndex++; }
+  }
+  return out + esc(text.slice(last));
+}
+
+/* ============================ file open ============================ */
+const HW_EXT = /\.(schdoc|pcbdoc|pcblib|schlib|prjpcb)$/i;
+function hwIsFile(path) { return HW_EXT.test(String(path || "").trim()); }
+const MODEL_EXT = /\.(gguf|ggml|safetensors|onnx|pt|pth|ckpt|pkl|pickle|joblib|pdmodel|pdparams|rknn|tflite|mlmodel|h5|hdf5|npz|npy|ncnn|param)$/i;
+function mdlIsFile(path) { return MODEL_EXT.test(String(path || "").trim()); }
+
+function setOpenBusy(busy) {
+  S.openBusy = busy;
+  const btn = $("#btnOpen");
+  btn.disabled = busy;
+  btn.textContent = busy ? "分析中…" : "打开";
+  if (!busy) { $("#jobChip").classList.add("hidden"); }
+}
+
+async function openFile(path) {
+  if (S.openBusy) return;
+  path = (path || "").trim().replace(/^"|"$/g, "");
+  if (!path) { toast("请输入文件路径", "error"); return; }
+  if (hwIsFile(path)) {
+    $("#hwPath").value = path;
+    setWorkspace("hardware");
+    await openHardware(path);
+    return;
+  }
+  if (mdlIsFile(path) && window.mdlOpen) {
+    $("#mdlPath").value = path;
+    setWorkspace("model");
+    await window.mdlOpen(path);
+    return;
+  }
+  setOpenBusy(true);
+  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
+  try {
+    const body = { path };
+    const proc = ($("#fwArch") && $("#fwArch").value || "").trim();
+    const base = ($("#fwBase") && $("#fwBase").value || "").trim();
+    const entry = ($("#fwEntry") && $("#fwEntry").value || "").trim();
+    if (proc) body.proc = proc;
+    if (base) body.base = base;
+    if (entry) body.entry = entry;
+    await api("/api/static/open", { method: "POST", body });
+    await pollOpenJob();
+    setWorkspace("static");
+  } catch (e) {
+    setOpenBusy(false);
+    status(e.message, true);
+    toast(e.message, "error", 6000);
+    $("#jobChip").classList.add("hidden");
+  }
+}
+
+function uploadDroppedFile(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/upload?name=${encodeURIComponent(file.name || "drop.bin")}`);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
+    };
+    xhr.onload = () => {
+      let d = null;
+      try { d = JSON.parse(xhr.responseText || "null"); } catch (e) { d = null; }
+      if (xhr.status >= 200 && xhr.status < 300 && d && d.path) resolve(d);
+      else reject(new Error((d && (d.detail || d.error)) || `HTTP ${xhr.status}`));
+    };
+    xhr.onerror = () => reject(new Error("上传失败：本地服务不可达"));
+    xhr.send(file);
+  });
+}
+
+async function dropOpenFile(file) {
+  if ((S.ws === "static" && S.openBusy) || (S.ws === "firmware" && S.fwBusy) ||
+      (S.ws === "hardware" && S.hw.busy) ||
+      (S.ws === "model" && window.mdlIsBusy && window.mdlIsBusy())) {
+    toast("当前任务还没结束，稍后再拖入文件", "error", 3500);
+    return;
+  }
+  const ov = $("#dropOverlay");
+  const msg = ov.querySelector(".dropmsg");
+  const bar = ov.querySelector(".dropbar span");
+  ov.classList.remove("hidden");
+  ov.classList.add("busy");
+  bar.style.width = "0%";
+  msg.textContent = `正在接收 ${file.name}（0%）`;
+  try {
+    const r = await uploadDroppedFile(file, (p) => {
+      const pct = Math.round(p * 100);
+      msg.textContent = `正在接收 ${file.name}（${pct}%）`;
+      bar.style.width = pct + "%";
+    });
+    ov.classList.add("hidden");
+    ov.classList.remove("busy");
+    toast(`已接收 ${r.name} · ${fmtSize(r.size)}`, "ok", 2600);
+    if (S.ws === "firmware") {
+      $("#fwPath").value = r.path;
+      setWorkspace("firmware");
+      await runFwScan();
+      return;
+    }
+    if (S.ws === "hardware" || hwIsFile(r.path)) {
+      $("#hwPath").value = r.path;
+      setWorkspace("hardware");
+      await openHardware(r.path);
+      return;
+    }
+    if ((r.hint || mdlIsFile(r.path)) && window.mdlOpen) {
+      $("#mdlPath").value = r.path;
+      setWorkspace("model");
+      await window.mdlOpen(r.path);
+      return;
+    }
+    $("#filePath").value = r.path;
+    setWorkspace("static");
+    await openFile(r.path);
+  } catch (e) {
+    ov.classList.add("hidden");
+    ov.classList.remove("busy");
+    status(e.message, true);
+    toast(e.message, "error", 6000);
+  }
+}
+
+function wireDrop() {
+  const ov = $("#dropOverlay");
+  if (!ov) return;
+  let depth = 0;
+  const hasFiles = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files"));
+  const show = () => ov.classList.remove("hidden");
+  window.addEventListener("dragenter", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    depth++;
+    show();
+  });
+  window.addEventListener("dragover", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    show();
+  });
+  window.addEventListener("dragleave", (e) => {
+    if (!hasFiles(e)) return;
+    depth = Math.max(0, depth - 1);
+    if (!depth) ov.classList.add("hidden");
+  });
+  window.addEventListener("drop", async (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    depth = 0;
+    const files = Array.from(e.dataTransfer.files || []);
+    ov.classList.add("hidden");
+    if (!files.length) return;
+    if (files.length > 1) toast("一次只打开一个文件，已取第一个", "", 3000);
+    await dropOpenFile(files[0]);
+  });
+}
+
+async function pollOpenJob() {
+  const chip = $("#jobChip");
+  chip.classList.remove("hidden");
+  for (;;) {
+    const st = await api("/api/static/status");
+    const job = st.job || {};
+    if (job.state === "running") {
+      chip.className = "chip busy";
+      chip.textContent = `Ghidra 分析中… ${job.elapsed || 0}s`;
+      await sleep(500);
+      continue;
+    }
+    if (job.state === "error") {
+      chip.className = "chip err";
+      chip.textContent = "分析失败";
+      throw new Error(job.error || "静态分析失败");
+    }
+    if (job.state === "done" && job.meta) {
+      chip.classList.add("hidden");
+      await onOpened(job.meta);
+      return;
+    }
+    chip.classList.add("hidden");
+    return;
+  }
+}
+
+function cnFormat(f) {
+  if (!f) return "未知格式";
+  return f
+    .replace(/^Portable executable for (.+?) \(PE\)$/i, "PE 可执行文件（$1）")
+    .replace(/^Executable file \(ELF\)$/i, "ELF 可执行文件")
+    .replace(/^ELF(\d+) for (.+)$/i, "ELF$1（$2）")
+    .replace(/^Binary file$/i, "原始二进制")
+    .replace(/^PE64$/, "PE32+ 可执行文件").replace(/^PE32$/, "PE32 可执行文件")
+    .replace(/^ELF64$/, "ELF64 可执行文件").replace(/^ELF32$/, "ELF32 可执行文件")
+    .replace(/^RAW$/, "原始二进制（裸镜像）")
+    .replace(/^Mach-O/i, "Mach-O 可执行文件")
+    .replace(/^MS-DOS executable$/i, "DOS 可执行文件");
+}
+
+async function onOpened(meta) {
+  S.meta = meta;
+  const chip = $("#fileChip");
+  chip.className = "chip ok";
+  chip.textContent = `${basename(meta.path)} · ${cnFormat(meta.format)} · ${meta.bits} 位`;
+  chip.title = meta.path;
+  $("#statusRight").textContent = `${cnFormat(meta.format)} | ${meta.proc || ""} | ${meta.func_count} 个函数`;
+  status(`已打开 ${meta.path}（${meta.func_count} 个函数）`);
+  $("#welcome").classList.add("hidden");
+  $("#disasm").classList.remove("hidden");
+  S.funcs = [];
+  S.imports = [];
+  S.names = [];
+  S.funcMap = new Map();
+  S.symMap = new Map();
+  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
+  S.namesLoaded = false;
+  S.dbgCur = 0;
+  $("#nameList").innerHTML = "";
+  $("#nameCount").textContent = "";
+  S.curEA = 0; S.curFuncEA = 0; S.curFuncName = "";
+  loadBookmarks();
+  await loadFunctions();
+  loadImports();
+  loadNames();
+  let start = 0;
+  if (meta.entry) {
+    const hit = S.funcs.find((f) => f.ea === meta.entry);
+    start = hit ? hit.ea : meta.entry;
+  }
+  if (!start && S.funcs.length) start = S.funcs[0].ea;
+  if (start) {
+    const f = S.funcs.find((x) => x.ea === start);
+    if (f) await openFunction(start, f.name);
+    else await gotoEA(start);
+  }
+  try {
+    S.settings.last_path = meta.path;
+    await api("/api/settings", { method: "POST", body: { gdb_cmd: S.settings.gdb_cmd || "", remote: S.settings.remote || "", last_path: meta.path } });
+  } catch (e) { /* ignore */ }
+  setOpenBusy(false);
+}
+
+function rebuildSymMap() {
+  const funcs = new Map();
+  for (const f of S.funcs || []) {
+    if (f.name) funcs.set(f.name, f.ea);
+  }
+  const syms = new Map(funcs);
+  for (const im of S.imports || []) {
+    if (im.name && im.ea) syms.set(im.name, im.ea);
+  }
+  for (const x of S.names || []) {
+    if (x.name && x.ea) syms.set(x.name, x.ea);
+  }
+  S.funcMap = funcs;
+  S.symMap = syms;
+}
+
+async function loadFunctions() {
+  try {
+    const data = await api("/api/static/functions?max=60000");
+    S.funcs = data.functions || [];
+    S.funcsTruncated = !!data.truncated;
+    rebuildSymMap();
+    renderFunctions("");
+  } catch (e) {
+    toast("读取函数列表失败: " + e.message, "error");
+  }
+}
+
+function renderFunctions(filter) {
+  filter = (filter || "").toLowerCase().trim();
+  const list = $("#funcList");
+  let arr = S.funcs;
+  if (filter) {
+    arr = arr.filter((f) =>
+      (f.name || "").toLowerCase().includes(filter) ||
+      hx(f.ea).includes(filter) ||
+      String(f.ea).includes(filter));
+  }
+  const CAP = 4000;
+  const shown = arr.slice(0, CAP);
+  const rows = shown.map((f) => {
+    const cls = ["item"];
+    if (f.ea === S.curFuncEA) cls.push("active");
+    if (f.lib) cls.push("lib");
+    return `<div class="${cls.join(" ")}" data-ea="${f.ea}">
+      <span class="fname" title="${esc(f.name)}">${esc(f.name || "sub_" + Number(f.ea).toString(16))}</span>
+      ${f.thunk ? '<span class="badge">thunk</span>' : ""}
+      <span class="faddr">${hx(f.ea)}</span>
+    </div>`;
+  });
+  list.innerHTML = rows.join("") || `<div class="panehint">${S.meta ? "没有匹配的函数" : "先打开一个文件"}</div>`;
+  const count = $("#funcCount");
+  count.textContent = S.meta
+    ? `共 ${S.funcs.length} 个函数${S.funcsTruncated ? "（已截断）" : ""}${arr.length > CAP ? `，显示前 ${CAP}` : filter ? `，匹配 ${arr.length}` : ""}`
+    : "";
+}
+
+function markActiveFunc() {
+  $$("#funcList .item").forEach((el) => {
+    el.classList.toggle("active", Number(el.dataset.ea) === S.curFuncEA);
+  });
+}
+
+/* ============================ disassembly ============================ */
+async function openFunction(ea, name) {
+  S.curFuncEA = ea;
+  S.curFuncName = name || "";
+  await loadDisasmCtx({ ea, any: 0, max: 4000 }, { select: ea, scroll: true });
+  markActiveFunc();
+  if (S.view === "decomp") loadDecomp(ea);
+  if (S.view === "pseudo") loadPseudo(ea);
+}
+
+async function gotoEA(ea) {
+  await loadDisasmCtx({ ea, any: 1, max: 300 }, { select: ea, scroll: true });
+  showView("disasm");
+}
+
+async function loadDisasmCtx(ctx, opts = {}) {
+  const url = `/api/static/disasm?ea=${ctx.ea}&any=${ctx.any}&max=${ctx.max}`;
+  status("读取反汇编…");
+  try {
+    const data = await api(url);
+    S.disasmCtx = ctx;
+    if (ctx.any === 0) { S.curFuncEA = data.start; if (!S.curFuncName) S.curFuncName = data.name || ""; }
+    else { S.curFuncEA = 0; S.curFuncName = data.name || ""; }
+    renderDisasm(data.lines || [], opts.select ?? ctx.ea, ctx);
+    S.curEA = opts.select ?? ctx.ea;
+    syncEditbar();
+    updateCurLoc(data.name, data.start);
+    $("#gotoAddr").value = hx(S.curEA);
+    status(`已载入 ${data.name || hx(ctx.ea)}（${(data.lines || []).length} 行）`);
+  } catch (e) {
+    status(e.message, true);
+    toast(e.message, "error", 5000);
+  }
+}
+
+function renderDisasm(lines, selectEA, ctx) {
+  const pcStatic = (S.debug && S.debug.stopped && !S.debug.exited && S.delta != null && S.debug.pc != null)
+    ? S.debug.pc - S.delta : null;
+  const html = lines.map((l) => {
+    const cls = ["line"];
+    if (l.ea === selectEA) cls.push("selected");
+    if (pcStatic != null && l.ea === pcStatic) cls.push("pc");
+    const ref = (l.ref != null)
+      ? `<span class="refchip" data-ref="${l.ref}" title="跳转到 ${hx(l.ref)}">→ ${esc(l.ref_name || hx(l.ref))}</span>`
+      : "";
+    const cmt = l.cmt ? `<span class="cmt">  ; ${esc(l.cmt)}</span>` : "";
+    return `<div class="${cls.join(" ")}" data-ea="${l.ea}" data-cmt="${esc(l.cmt || "")}">
+      <span class="addr">${hx(l.ea)}</span>
+      <span class="bytes">${esc(l.bytes)}</span>
+      <span class="txt">${colorAsm(l.text, true)}${ref}${cmt}</span>
+    </div>`;
+  });
+  const box = $("#disasm");
+  $("#welcome").classList.add("hidden");
+  box.classList.remove("hidden");
+  box.innerHTML = html.join("") || `<div class="panehint">此处没有可反汇编的内容</div>`;
+  if (selectEA) {
+    const row = box.querySelector(`.line[data-ea="${selectEA}"]`);
+    if (row) row.scrollIntoView({ block: "center" });
+  }
+}
+
+function selectLine(row) {
+  if (!row) return;
+  S.curEA = Number(row.dataset.ea);
+  $$("#disasm .line.selected").forEach((el) => el.classList.remove("selected"));
+  row.classList.add("selected");
+  $("#gotoAddr").value = hx(S.curEA);
+  syncEditbar();
+  updateCurLoc(S.curFuncName, S.curFuncEA || S.curEA);
+}
+
+function syncEditbar() {
+  $("#editbar").classList.remove("hidden");
+  $("#selAddr").textContent = hx(S.curEA);
+  const row = $(`#disasm .line[data-ea="${S.curEA}"]`);
+  $("#commentInput").value = row ? (row.dataset.cmt || "") : "";
+  $("#renameInput").value = (S.curFuncEA && S.curEA === S.curFuncEA) ? (S.curFuncName || "") : "";
+  syncBmBtn();
+}
+
+function updateCurLoc(name, start) {
+  const parts = [];
+  if (name) parts.push(name);
+  if (start) parts.push("@" + hx(start));
+  $("#curLoc").textContent = parts.join(" ");
+}
+
+function syncPcRow() {
+  const pcStatic = (S.debug && S.debug.stopped && !S.debug.exited && S.delta != null && S.debug.pc != null)
+    ? S.debug.pc - S.delta : null;
+  $$("#disasm .line").forEach((el) => {
+    el.classList.toggle("pc", pcStatic != null && Number(el.dataset.ea) === pcStatic);
+  });
+}
+
+/* ============================ decompile ============================ */
+async function loadDecomp(ea) {
+  if (!S.meta) { toast("先打开文件", "error"); return; }
+  if (!ea) ea = S.curEA;
+  if (!ea) return;
+  $("#decomp").innerHTML = `<pre class="dim">反编译中…</pre>`;
+  try {
+    const data = await api(`/api/static/decompile?ea=${ea}`);
+    $("#decomp").innerHTML = `<pre>${colorC(data.text, true)}</pre>`;
+    $("#decomp").dataset.ea = data.ea;
+    updateCurLoc(data.name, data.ea);
+  } catch (e) {
+    try {
+      const p = await api(`/api/static/pseudo?ea=${ea}`);
+      $("#decomp").innerHTML =
+        `<pre><span class="cmt">// 反编译器未生成函数级 C（${esc(e.message)}）。以下为反汇编启发式伪 C，仅供阅读；可切到“伪C”页签单独查看。</span></pre>` +
+        `<pre>${colorC(p.text, true)}</pre>`;
+      $("#decomp").dataset.ea = p.ea;
+      updateCurLoc(p.name, p.ea);
+    } catch (e2) {
+      $("#decomp").innerHTML = `<pre><span class="cmt">// ${esc(e.message)}</span></pre>`;
+    }
+  }
+}
+
+async function loadPseudo(ea) {
+  if (!S.meta) { toast("先打开文件", "error"); return; }
+  if (!ea) ea = S.curEA;
+  if (!ea) return;
+  $("#pseudo").innerHTML = `<pre class="dim">生成伪 C…</pre>`;
+  try {
+    const data = await api(`/api/static/pseudo?ea=${ea}`);
+    $("#pseudo").innerHTML = `<pre>${colorC(data.text, true)}</pre>`;
+    $("#pseudo").dataset.ea = data.ea;
+    updateCurLoc(data.name, data.ea);
+  } catch (e) {
+    $("#pseudo").innerHTML = `<pre><span class="cmt">// ${esc(e.message)}</span></pre>`;
+  }
+}
+
+/* ============================ hex view ============================ */
+async function readHex(ea, size) {
+  if (!S.meta) { toast("先打开文件", "error"); return; }
+  ea = Number(ea);
+  if (!ea) ea = S.curEA;
+  size = Number(size) || 512;
+  size = Math.max(16, Math.min(size, 65536));
+  try {
+    const data = await api(`/api/static/hex?ea=${ea}&size=${size}`);
+    $("#hexAddr").value = hx(data.ea);
+    $("#hexLen").value = size;
+    $("#patchAddr").value = hx(data.ea);
+    $("#hex").innerHTML = (data.lines || []).map((l) => {
+      const hex = esc(l.hex);
+      const ascii = esc(l.ascii).replace(/\./g, '<span class="hz">.</span>');
+      return `<div class="hexline"><span class="ha">${hx(l.addr)}</span><span class="hb">${hex}</span><span class="hc">${ascii}</span></div>`;
+    }).join("") || `<div class="panehint">无法读取</div>`;
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+/* ============================ xrefs ============================ */
+async function toggleXrefs() {
+  const box = $("#xrefBox");
+  if (!S.curEA) { toast("先选中一个地址", "error"); return; }
+  if (!box.classList.contains("hidden") && Number(box.dataset.ea) === S.curEA) {
+    box.classList.add("hidden");
+    return;
+  }
+  const ea = S.curEA;
+  box.dataset.ea = ea;
+  box.classList.remove("hidden");
+  box.innerHTML = `<div class="xrefempty">查询引用…</div>`;
+  try {
+    const [to, from] = await Promise.all([
+      api(`/api/static/xrefs?ea=${ea}&dir=to`),
+      api(`/api/static/xrefs?ea=${ea}&dir=from`),
+    ]);
+    const sec = (title, items) => {
+      if (!items.length) return `<div class="xrefsec">${title}</div><div class="xrefempty">无</div>`;
+      return `<div class="xrefsec">${title}（${items.length}）</div>` + items.map((x) =>
+        `<div class="xrefrow" data-ea="${x.ea}" title="跳转到 ${hx(x.ea)}">
+          <span class="xa">${hx(x.ea)}</span>
+          <span class="xf">${esc(x.func || "")}</span>
+          <span class="xt">${esc(x.text || "")}</span>
+        </div>`).join("");
+    };
+    box.innerHTML = sec(`← 引用到此 ${hx(ea)}`, to.items || []) + sec(`由此引用`, from.items || []);
+  } catch (e) {
+    box.innerHTML = `<div class="xrefempty">${esc(e.message)}</div>`;
+  }
+}
+
+/* ============================ rename / comment ============================ */
+async function doRename() {
+  if (!S.curEA) return;
+  const name = $("#renameInput").value.trim();
+  if (!name) { toast("请输入新名称", "error"); return; }
+  try {
+    const r = await api("/api/static/rename", { method: "POST", body: { ea: S.curEA, name } });
+    toast(`已重命名为 ${r.name}`, "ok");
+    if (S.curFuncEA && r.ea === S.curFuncEA) S.curFuncName = r.name;
+    await loadFunctions();
+    if (S.disasmCtx) await loadDisasmCtx(S.disasmCtx, { select: S.curEA, scroll: false });
+    if (S.view === "decomp") loadDecomp(S.curFuncEA || S.curEA);
+    if (S.view === "pseudo") loadPseudo(S.curFuncEA || S.curEA);
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function doComment() {
+  if (!S.curEA) return;
+  const text = $("#commentInput").value;
+  try {
+    await api("/api/static/comment", { method: "POST", body: { ea: S.curEA, text } });
+    toast("注释已写入", "ok", 1800);
+    if (S.disasmCtx) await loadDisasmCtx(S.disasmCtx, { select: S.curEA, scroll: false });
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function saveDb() {
+  if (!S.meta) { toast("先打开文件", "error"); return; }
+  try {
+    const r = await api("/api/static/save", { method: "POST", body: {} });
+    toast("数据库已保存: " + r.path, "ok", 6000);
+    status("数据库已保存: " + r.path);
+  } catch (e) {
+    toast(e.message, "error", 6000);
+  }
+}
+
+/* ============================ goto ============================ */
+async function doGoto(q) {
+  q = (q || "").trim();
+  if (!q) return;
+  if (/^0x[0-9a-f]+$/i.test(q)) return gotoAddress(parseInt(q, 16));
+  if (/^\d+$/.test(q)) return gotoAddress(parseInt(q, 10));
+  try {
+    const r = await api(`/api/static/lookup?name=${encodeURIComponent(q)}`);
+    if (r.exact) {
+      await openFunction(r.ea, r.name);
+    } else {
+      toast(`匹配到 ${r.name} @ ${hx(r.ea)}`, "", 2500);
+      await openFunction(r.ea, r.name);
+    }
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+async function gotoAddress(ea) {
+  const f = S.funcs.find((x) => x.ea === ea);
+  if (f) return openFunction(ea, f.name);
+  const inside = S.funcs.find((x) => x.ea <= ea && ea < x.end);
+  if (inside) {
+    await openFunction(inside.ea, inside.name);
+    const row = $(`#disasm .line[data-ea="${ea}"]`);
+    if (row) selectLine(row);
+    else await gotoEA(ea);
+    return;
+  }
+  await gotoEA(ea);
+}
+
+async function jumpToSymbol(name, eaHint) {
+  name = String(name || "").trim();
+  if (!name) return;
+  let ea = Number(eaHint) || 0;
+  if (!ea && S.funcMap) ea = S.funcMap.get(name) || 0;
+  if (!ea && S.symMap) ea = S.symMap.get(name) || 0;
+  if (ea) {
+    const fn = S.funcs.find((x) => x.ea === ea);
+    if (fn) return openFunction(ea, fn.name || name);
+    return gotoAddress(ea);
+  }
+  try {
+    const r = await api(`/api/static/lookup?name=${encodeURIComponent(name)}`);
+    const target = Number(r.ea) || 0;
+    if (!target) throw new Error("无地址");
+    const fn = S.funcs.find((x) => x.ea === target);
+    if (fn) await openFunction(target, fn.name || r.name || name);
+    else await gotoAddress(target);
+    status(`跳转 ${r.name || name} @ ${hx(target)}`);
+  } catch (e) {
+    toast(`找不到符号：${name}`, "error", 3000);
+  }
+}
+
+/* ============================ views & tabs ============================ */
+function showView(v) {
+  S.view = v;
+  $$("#viewTabs button").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
+  $$(".viewpane").forEach((p) => p.classList.remove("active"));
+  const map = { disasm: "#paneDisasm", decomp: "#paneDecomp", pseudo: "#panePseudo", hex: "#paneHex" };
+  $(map[v]).classList.add("active");
+  if (v === "decomp" && S.meta && (S.curFuncEA || S.curEA)) loadDecomp(S.curFuncEA || S.curEA);
+  if (v === "pseudo" && S.meta && (S.curFuncEA || S.curEA)) loadPseudo(S.curFuncEA || S.curEA);
+  if (v === "hex" && S.meta) readHex($("#hexAddr").value || S.curEA, $("#hexLen").value);
+}
+
+function wireTabs() {
+  $("#leftTabs").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    $$("#leftTabs button").forEach((x) => x.classList.toggle("active", x === b));
+    const id = b.dataset.tab;
+    $$(".tabbody .pane").forEach((p) => p.classList.remove("active"));
+    $("#pane" + id[0].toUpperCase() + id.slice(1)).classList.add("active");
+    if (id === "names") loadNames();
+    if (id === "strings") loadStrings();
+    if (id === "imports") loadImports();
+    if (id === "segments") loadSegments();
+    if (id === "bookmarks") renderBookmarks();
+  });
+  $("#viewTabs").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    showView(b.dataset.view);
+  });
+  $("#dbgTabs").addEventListener("click", (e) => {
+    const b = e.target.closest("button"); if (!b) return;
+    $$("#dbgTabs button").forEach((x) => x.classList.toggle("active", x === b));
+    const id = b.dataset.dtab;
+    $$(".dbgbody .dpane").forEach((p) => p.classList.remove("active"));
+    const map = { regs: "#dpRegs", threads: "#dpThreads", console: "#dpConsole" };
+    if (map[id]) $(map[id]).classList.add("active");
+  });
+}
+
+function setWorkspace(name) {
+  const map = {
+    static: "wsStatic", debug: "wsDebug",
+    firmware: "wsFirmware", hardware: "wsHardware",
+    model: "wsModel", agent: "wsAgent",
+  };
+  if (!map[name]) return;
+  S.ws = name;
+  $$("#wsbar button").forEach((b) => b.classList.toggle("active", b.dataset.ws === name));
+  $$(".workspace").forEach((w) => w.classList.toggle("active", w.id === map[name]));
+  if (name === "debug") refreshDebug(true);
+  if (name === "firmware") setTimeout(() => $("#fwPath").focus(), 30);
+  if (name === "hardware") {
+    hwSyncState();
+    setTimeout(() => $("#hwPath").focus(), 30);
+  }
+  if (name === "model") {
+    setTimeout(() => $("#mdlPath").focus(), 30);
+  }
+  if (name === "agent") {
+    setTimeout(() => $("#agInput").focus(), 30);
+    agentPoll();
+    agMcpRefresh();
+  }
+}
+
+/* ============================ left data panes ============================ */
+async function loadStrings() {
+  if (S.stringsLoaded || !S.meta) return;
+  S.stringsLoaded = true;
+  $("#strList").innerHTML = `<div class="panehint">读取中…</div>`;
+  try {
+    const data = await api("/api/static/strings?min_len=4&max=20000");
+    const items = data.strings || [];
+    $("#strList").innerHTML = items.slice(0, 8000).map((s) =>
+      `<div class="sitem" data-ea="${s.ea}" title="${esc(s.text)}">
+        <span class="sa">${hx(s.ea)}</span>${esc(s.text).replace(/\n/g, "\\n").replace(/\r/g, "\\r")}
+      </div>`).join("") || `<div class="panehint">没有字符串</div>`;
+    if (data.truncated) toast("字符串列表已截断", "");
+  } catch (e) {
+    S.stringsLoaded = false;
+    toast(e.message, "error");
+  }
+}
+
+async function loadImports() {
+  if (S.importsLoaded || !S.meta) return;
+  S.importsLoaded = true;
+  const path = S.meta.path;
+  $("#impList").innerHTML = `<div class="panehint">读取中…</div>`;
+  try {
+    const data = await api("/api/static/imports");
+    if (!S.meta || S.meta.path !== path) return;
+    S.imports = data.imports || [];
+    rebuildSymMap();
+    const groups = new Map();
+    for (const im of data.imports || []) {
+      const mod = im.module || "(unknown)";
+      if (!groups.has(mod)) groups.set(mod, []);
+      groups.get(mod).push(im);
+    }
+    const parts = [];
+    for (const [mod, arr] of groups) {
+      parts.push(`<div class="sgroup">${esc(mod)} · ${arr.length}</div>`);
+      for (const im of arr) {
+        parts.push(`<div class="sitem" data-ea="${im.ea}" title="${esc(im.name)}">
+          <span class="sa">${im.ea ? hx(im.ea) : "ord"}</span>${esc(im.name)}
+        </div>`);
+      }
+    }
+    $("#impList").innerHTML = parts.join("") || `<div class="panehint">没有导入表</div>`;
+  } catch (e) {
+    S.importsLoaded = false;
+    toast(e.message, "error");
+  }
+}
+
+async function loadSegments() {
+  if (S.segmentsLoaded || !S.meta) return;
+  S.segmentsLoaded = true;
+  try {
+    const data = await api("/api/static/segments");
+    $("#segList").innerHTML = (data.segments || []).map((s) =>
+      `<div class="sitem" data-ea="${s.start}" title="${esc(s.name)}">
+        <span class="sa">${hx(s.start)}</span>${esc(s.name)} <span class="sa">${hx(s.end - s.start)}</span>
+      </div>`).join("") || `<div class="panehint">没有段信息</div>`;
+  } catch (e) {
+    S.segmentsLoaded = false;
+    toast(e.message, "error");
+  }
+}
+
+/* ============================ names window ============================ */
+async function loadNames() {
+  if (!S.meta) return;
+  if (S.namesLoaded) { renderNames($("#nameFilter").value); return; }
+  const path = S.meta.path;
+  $("#nameList").innerHTML = `<div class="panehint">读取名称…</div>`;
+  try {
+    const data = await api("/api/static/names?max=60000");
+    if (!S.meta || S.meta.path !== path) return;
+    S.names = data.names || [];
+    S.namesLoaded = true;
+    S.namesTruncated = !!data.truncated;
+    rebuildSymMap();
+    renderNames($("#nameFilter").value);
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
+function renderNames(filter) {
+  filter = (filter || "").toLowerCase().trim();
+  let arr = S.names;
+  if (filter) {
+    arr = arr.filter((x) => (x.name || "").toLowerCase().includes(filter) || hx(x.ea).includes(filter));
+  }
+  const CAP = 5000;
+  $("#nameList").innerHTML = arr.slice(0, CAP).map((x) => `
+    <div class="item${x.func ? "" : " lib"}" data-ea="${x.ea}" title="${esc(x.name)} @ ${hx(x.ea)}">
+      <span class="fname">${esc(x.name)}</span>
+      ${x.func ? '<span class="badge">函数</span>' : ""}
+      <span class="faddr">${hx(x.ea)}</span>
+    </div>`).join("") || `<div class="panehint">${S.meta ? "没有匹配的名称" : "先打开一个文件"}</div>`;
+  $("#nameCount").textContent = S.meta
+    ? `共 ${S.names.length} 个名称${S.namesTruncated ? "（已截断）" : ""}${arr.length > CAP ? `，显示前 ${CAP}` : filter ? `，匹配 ${arr.length}` : ""}`
+    : "";
+}
+
+/* ============================ bookmarks ============================ */
+function bmKey() { return "takeapart.bm:" + (S.meta ? S.meta.path : ""); }
+function loadBookmarks() {
+  S.bookmarks = [];
+  if (!S.meta) { renderBookmarks(); return; }
+  try {
+    const arr = JSON.parse(localStorage.getItem(bmKey()) || "[]");
+    if (Array.isArray(arr)) S.bookmarks = arr.filter((x) => x && Number.isFinite(Number(x.ea)));
+  } catch (e) { /* ignore */ }
+  renderBookmarks();
+  syncBmBtn();
+}
+function saveBookmarks() {
+  if (!S.meta) return;
+  try { localStorage.setItem(bmKey(), JSON.stringify(S.bookmarks)); } catch (e) { /* ignore */ }
+  renderBookmarks();
+  syncBmBtn();
+}
+function toggleBookmark() {
+  if (!S.meta) { toast("先打开文件", "error"); return; }
+  if (!S.curEA) { toast("先在反汇编里选中一行", "error"); return; }
+  const idx = S.bookmarks.findIndex((x) => Number(x.ea) === S.curEA);
+  if (idx >= 0) {
+    S.bookmarks.splice(idx, 1);
+    toast("已移除书签", "", 1600);
+  } else {
+    const fn = S.curFuncName || "";
+    const label = S.curEA === S.curFuncEA ? (fn || hx(S.curEA))
+      : (fn ? `${fn}+${hx(S.curEA - S.curFuncEA)}` : hx(S.curEA));
+    S.bookmarks.push({ ea: S.curEA, name: label, ts: Date.now() });
+    toast("已加入书签", "ok", 1600);
+  }
+  saveBookmarks();
+}
+function renderBookmarks() {
+  const list = $("#bmList");
+  if (!list) return;
+  const rows = S.bookmarks.slice().sort((a, b) => a.ea - b.ea).map((b) => `
+    <div class="item" data-bm="${b.ea}" title="${hx(b.ea)}">
+      <span class="fname">${esc(b.name || hx(b.ea))}</span>
+      <span class="faddr">${hx(b.ea)}</span>
+      <button class="ghost small danger" data-bmdel="${b.ea}">×</button>
+    </div>`);
+  list.innerHTML = rows.join("") || `<div class="panehint">${S.meta ? "还没有书签；选中地址后点“☆ 书签”" : "先打开一个文件"}</div>`;
+}
+function syncBmBtn() {
+  const btn = $("#btnBmToggle");
+  if (!btn) return;
+  const has = S.curEA && S.bookmarks.some((x) => Number(x.ea) === S.curEA);
+  btn.textContent = has ? "★ 已书签" : "☆ 书签";
+  btn.classList.toggle("active", !!has);
+}
+
+/* ============================ call relations ============================ */
+async function showRelations() {
+  if (!S.meta) { toast("先打开文件", "error"); return; }
+  const ea = S.curFuncEA || S.curEA;
+  if (!ea) { toast("先选中函数或地址", "error"); return; }
+  openModal("relModal");
+  $("#relSummary").textContent = "查询中…";
+  $("#relCallers").innerHTML = "";
+  $("#relCallees").innerHTML = "";
+  try {
+    const r = await api(`/api/static/rel?ea=${ea}`);
+    $("#relSummary").textContent = `${r.func.name} @ ${hx(r.func.ea)} · 调用者 ${r.callers.length} · 被调用 ${r.callees.length}`;
+    const rows = (items) => items.map((x) => `
+      <div class="xrefrow" data-rel="${x.ea}" title="跳转到 ${hx(x.ea)}">
+        <span class="xa">${hx(x.ea)}</span><span class="xf">${esc(x.name)}</span>
+      </div>`).join("") || `<div class="xrefempty">无</div>`;
+    $("#relCallers").innerHTML = rows(r.callers || []);
+    $("#relCallees").innerHTML = rows(r.callees || []);
+  } catch (e) {
+    $("#relSummary").textContent = e.message;
+  }
+}
+
+/* ============================ export / patch ============================ */
+async function exportCurrent() {
+  if (!S.meta) { toast("先打开文件", "error"); return; }
+  const fn = (S.curFuncName || "function").replace(/[^\w.@$-]/g, "_");
+  let name, text = "";
+  if (S.view === "decomp") {
+    const pre = $("#decomp pre");
+    text = pre ? pre.textContent : "";
+    name = fn + ".c";
+  } else if (S.view === "pseudo") {
+    const pre = $("#pseudo pre");
+    text = pre ? pre.textContent : "";
+    name = fn + ".pseudo.c";
+  } else if (S.view === "hex") {
+    text = $("#hex").innerText;
+    name = fn + "_hex.txt";
+  } else {
+    const lines = $$("#disasm .line").map((row) => {
+      const addr = row.querySelector(".addr")?.textContent || "";
+      const bytes = row.querySelector(".bytes")?.textContent || "";
+      const txt = row.querySelector(".txt")?.textContent || "";
+      return `${addr}  ${bytes}  ${txt}`;
+    });
+    text = lines.join("\n");
+    name = fn + ".asm";
+  }
+  if (!text.trim()) { toast("当前视图没有可导出的内容", "error"); return; }
+  try {
+    const r = await api("/api/export", { method: "POST", body: { name, text } });
+    toast(`已导出 → ${r.path}`, "ok", 7000);
+    status(`已导出 ${r.path}`);
+  } catch (e) { toast(e.message, "error"); }
+}
+
+async function exportDecompiledC() {
+  if (!S.meta) { toast("先打开文件", "error"); return; }
+  const btn = $("#btnExportC");
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "导出中…";
+  status("正在反编译全部函数…（大程序可能需要一些时间）");
+  try {
+    const r = await api("/api/static/export_c", { method: "POST" });
+    const extra = r.fallback ? `，${r.fallback} 个用启发式兜底` : "";
+    const cut = r.truncated ? "（已达上限，其余未导出）" : "";
+    toast(`已导出 ${r.count} 个函数的 C${extra}${cut} → ${r.path}`, "ok", 9000);
+    status(`反编译导出：${r.count} 个函数${extra}${cut} → ${r.path}`);
+  } catch (e) {
+    toast(e.message, "error", 6000);
+    status(e.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
+async function doPatch(toFile) {
+  if (!S.meta) { toast("先打开文件", "error"); return; }
+  const ea = parseInt($("#patchAddr").value, 16);
+  const bytes = $("#patchBytes").value.trim();
+  if (!ea || !bytes) { toast("填写补丁地址与十六进制字节", "error"); return; }
+  try {
+    const r = await api("/api/static/patch", { method: "POST", body: { ea, bytes, file: !!toFile } });
+    toast(`补丁已写入数据库（${r.size} 字节）` + (r.file ? `；副本：${r.file}` : ""), "ok", 7000);
+    status(`补丁 @ ${hx(r.ea)} · ${r.size} 字节${r.file ? " · " + r.file : ""}`);
+    if (r.file && r.offset != null) $("#patchAddr").value = hx(ea);
+    const hexEA = parseInt($("#hexAddr").value, 16) || ea;
+    if (S.view === "hex") await readHex(hexEA, parseInt($("#hexLen").value, 10));
+    if (S.disasmCtx) await loadDisasmCtx(S.disasmCtx, { select: S.curEA, scroll: false });
+  } catch (e) { toast(e.message, "error", 6000); }
+}
+
+/* ============================ debug UI ============================ */
+function updateGdbLabel() {
+  $("#gdbPath").textContent = S.settings.gdb_cmd || "未配置";
+  $("#gdbPath").title = S.settings.gdb_cmd || "";
+}
+
+const REASON_CN = {
+  "breakpoint-hit": "断点命中",
+  "end-stepping-range": "单步完成",
+  "function-finished": "函数返回",
+  "signal-received": "收到信号",
+  "watchpoint-trigger": "观察点触发",
+  "location-reached": "到达指定位置",
+  "exited-normally": "正常退出",
+  "exited-signalled": "异常终止",
+};
+
+function cnReason(r) {
+  return REASON_CN[r] || r;
+}
+
+function renderDebug(st, force) {
+  if (!st) return;
+  const prevStop = S.debug && S.debug.stop_seq;
+  const prevFile = S.debug && S.debug.file;
+  S.debug = st;
+  if (prevFile !== st.file) {
+    S.dbgCur = 0;
+    S.dbgPseudoSig = "";
+    S.dbgDisasmSig = "";
+  }
+  S.delta = (st.delta != null) ? st.delta : null;
+  const statusEl = $("#dbgStatus");
+  let cls = "chip gray", text = "未连接";
+  if (st.active) {
+    if (st.running) { cls = "chip busy"; text = "运行中"; }
+    else if (st.exited) { cls = "chip err"; text = "已退出"; }
+    else if (st.stopped) { cls = "chip ok"; text = st.reason ? `已暂停 · ${cnReason(st.reason)}` : "已暂停"; }
+    else { cls = "chip"; text = "已加载"; }
+  }
+  statusEl.className = cls;
+  statusEl.textContent = text;
+
+  const pcEl = $("#dbgPc");
+  if (st.stopped && st.pc != null) {
+    const f = (st.frames && st.frames[0]) ? st.frames[0].func : "";
+    pcEl.textContent = `PC ${hx(st.pc)}${f ? " · " + f : ""}`;
+  } else if (st.active) {
+    pcEl.textContent = basename(st.file || "");
+  } else {
+    pcEl.textContent = "";
+  }
+
+  const canMap = st.stopped && !st.exited && S.delta != null && st.pc != null;
+  $("#btnFollowPc").classList.toggle("hidden", !canMap);
+
+  $("#btnDbgRun").disabled = !st.active || st.running;
+  $("#btnDbgPause").disabled = !st.running;
+  $("#btnDbgStepIn").disabled = !st.stopped || st.exited;
+  $("#btnDbgStepOver").disabled = !st.stopped || st.exited;
+  $("#btnDbgStepOut").disabled = !st.stopped || st.exited;
+  $("#btnDbgStop").disabled = !st.active;
+  $("#btnAttach").disabled = !st.active;
+  $("#btnRunTo").disabled = !st.stopped || st.exited;
+
+  // 轮询时只有状态签名变化才重建明细，避免打断断点条件编辑和文本选择
+  const detailSig = [
+    st.active, st.running, st.stopped, st.exited, st.pid,
+    st.stop_seq, st.frame_level, st.thread,
+    JSON.stringify(st.breakpoints || []),
+  ].join("|");
+  if (force || detailSig !== S.dbgDetailSig) {
+    S.dbgDetailSig = detailSig;
+    if (st.stopped && !st.exited) {
+      renderRegs(st);
+      renderFrames(st);
+      renderThreads(st);
+    } else {
+      if (!st.active) {
+        $("#regTable").innerHTML = `<div class="panehint">未连接调试器</div>`;
+        $("#frameList").innerHTML = "";
+        $("#stackHex").textContent = "";
+        $("#threadList").innerHTML = "";
+        $("#modList").innerHTML = "";
+      } else if (st.running) {
+        $("#regTable").innerHTML = `<div class="panehint">运行中…</div>`;
+      } else if (st.exited) {
+        $("#regTable").innerHTML = `<div class="panehint">程序已退出</div>`;
+      }
+    }
+    renderBreakpoints(st);
+  }
+  renderConsole(st);
+  renderDbgDisasm(st, force);
+  if (st.stopped && !st.exited) refreshWatches(false);
+  else if (!st.active) { S.watchSeq = -1; renderWatchList({}); }
+  if (S.runToBp != null && st.stopped && prevStop !== st.stop_seq) {
+    const num = S.runToBp;
+    S.runToBp = null;
+    api(`/api/debug/break/${num}`, { method: "DELETE" }).catch(() => {});
+  }
+  if (prevStop !== st.stop_seq) syncPcRow();
+}
+
+function setDbgView(view) {
+  S.dbgView = view === "pseudo" ? "pseudo" : "asm";
+  $$("#dbgViewTabs button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.dview === S.dbgView);
+  });
+  const asm = S.dbgView === "asm";
+  $("#dbgDisasm").classList.toggle("hidden", !asm);
+  $("#dbgPseudo").classList.toggle("hidden", asm);
+  if (asm) {
+    S.dbgDisasmSig = "";
+    renderDbgDisasm(S.debug, true);
+  } else {
+    S.dbgPseudoSig = "";
+    renderDbgPseudo(S.debug, true);
+  }
+}
+
+function renderDbgPseudo(st, force) {
+  const box = $("#dbgPseudo");
+  if (!box) return;
+  if (!st || !st.active) { box.innerHTML = `<div class="panehint">未连接调试器</div>`; return; }
+  if (st.exited) { box.innerHTML = `<div class="panehint">程序已退出</div>`; return; }
+  if (st.running) { box.innerHTML = `<div class="panehint">运行中…（暂停后生成伪 C）</div>`; return; }
+  const target = S.dbgCur || st.pc;
+  if (!target) { box.innerHTML = `<div class="panehint">没有可反编译的地址</div>`; return; }
+  const sig = `${st.stop_seq}|${target}`;
+  if (!force && sig === S.dbgPseudoSig) return;
+  S.dbgPseudoSig = sig;
+  const seq = ++S.dbgPseudoSeq;
+  box.innerHTML = `<div class="panehint">正在反编译 ${hx(target)}…（首次会载入内置 Ghidra 分析）</div>`;
+  api("/api/debug/decompile", { method: "POST", body: { addr: hx(target) } })
+    .then((r) => {
+      if (seq !== S.dbgPseudoSeq) return;
+      const meta = [];
+      meta.push(r.method === "decompiler" ? "Ghidra 反编译" :
+        (r.method === "static-pseudo" ? "静态启发式伪 C" : "动态反汇编启发式伪 C"));
+      if (r.name) meta.push(`函数 ${r.name}`);
+      if (r.addr != null) meta.push(`运行时 ${hx(r.addr)}`);
+      if (r.mapped_to != null) meta.push(`静态 ${hx(r.mapped_to)}`);
+      const note = r.note ? `<span class="cmt">// ${esc(r.note)}</span>\n` : "";
+      box.innerHTML = `<pre><span class="cmt">// ${esc(meta.join(" · "))}</span>\n${note}${colorC(r.text || "")}</pre>`;
+    })
+    .catch((e) => {
+      if (seq !== S.dbgPseudoSeq) return;
+      box.innerHTML = `<pre><span class="cmt">// ${esc(e.message)}</span></pre>`;
+    });
+}
+
+function renderDbgDisasm(st, force) {
+  if (S.dbgView === "pseudo") { renderDbgPseudo(st, force); return; }
+  const box = $("#dbgDisasm");
+  if (!box) return;
+  const sig = `${st.active}|${st.stopped}|${st.exited}|${st.stop_seq}|${S.dbgCur}`;
+  if (!force && sig === S.dbgDisasmSig) return;
+  S.dbgDisasmSig = sig;
+  if (!st.active) { box.innerHTML = `<div class="panehint">未连接调试器</div>`; return; }
+  if (st.exited) { box.innerHTML = `<div class="panehint">程序已退出</div>`; return; }
+  if (st.running) { box.innerHTML = `<div class="panehint">运行中…（暂停后显示指令）</div>`; return; }
+  const lines = st.disasm || [];
+  if (!lines.length) { box.innerHTML = `<div class="panehint">没有可反汇编的内存（尝试“刷新”或单步）</div>`; return; }
+  box.innerHTML = lines.map((l) => {
+    const cls = ["line"];
+    if (l.ea === st.pc) cls.push("pc");
+    if (l.ea === S.dbgCur) cls.push("selected");
+    return `<div class="${cls.join(" ")}" data-dbg-ea="${l.ea}">
+      <span class="addr">${hx(l.ea)}</span>
+      <span class="bytes">${esc(l.bytes)}</span>
+      <span class="txt">${colorAsm(l.text)}</span>
+    </div>`;
+  }).join("");
+}
+
+async function refreshWatches(force) {
+  const st = S.debug;
+  if (!st || !st.stopped || st.exited) { renderWatchList({}); return; }
+  if (!force && S.watchSeq === st.stop_seq) return;
+  S.watchSeq = st.stop_seq;
+  if (!S.watches.length) { renderWatchList({}); return; }
+  const results = {};
+  await Promise.all(S.watches.map(async (expr) => {
+    try {
+      const r = await api("/api/debug/eval", { method: "POST", body: { expr } });
+      results[expr] = { value: r.value };
+    } catch (e) {
+      results[expr] = { error: e.message };
+    }
+  }));
+  renderWatchList(results);
+}
+
+function renderWatchList(results) {
+  const list = $("#watchList");
+  if (!list) return;
+  if (!S.watches.length) {
+    list.innerHTML = `<div class="panehint">添加表达式后，每次暂停自动求值</div>`;
+    return;
+  }
+  list.innerHTML = S.watches.map((expr) => {
+    const r = results[expr] || {};
+    const val = r.error
+      ? `<span class="werr" title="${esc(r.error)}">${esc(r.error)}</span>`
+      : `<span class="wval" title="${esc(r.value || "")}">${esc(r.value != null ? r.value : "—")}</span>`;
+    return `<div class="watchrow"><span class="wexpr" title="${esc(expr)}">${esc(expr)}</span>${val}
+      <button class="ghost small danger" data-wdel="${esc(expr)}">×</button></div>`;
+  }).join("");
+}
+
+function renderRegs(st) {
+  const regs = st.regs || [];
+  $("#regTable").innerHTML = regs.map((r) => {
+    const isPc = (r.name === "rip" || r.name === "pc" || r.name === "eip");
+    return `<div class="regrow${isPc ? " pc" : ""}" data-name="${esc(r.name)}" data-val="${esc(r.value)}">
+      <span class="rn">${esc(r.name)}</span><span class="rv">${esc(r.value)}</span>
+    </div>`;
+  }).join("") || `<div class="panehint">无寄存器数据</div>`;
+  const sp = (st.regs || []).find((r) => ["rsp", "sp", "esp"].includes(r.name));
+  if (sp && ($("#memAddr").value === "0x0" || !$("#memAddr").value)) $("#memAddr").value = sp.value;
+}
+
+function renderFrames(st) {
+  const frames = st.frames || [];
+  const sel = Number(st.frame_level || 0);
+  $("#frameList").innerHTML = frames.map((f) => {
+    const cls = ["frame"];
+    if (f.level === sel) cls.push("sel");
+    if (f.level === 0) cls.push("cur");
+    return `<div class="${cls.join(" ")}" data-level="${f.level}">
+      <span class="fl">#${f.level}</span><span class="fa">${esc(f.addr)}</span>
+      <span class="ff">${esc(f.func)}</span>
+      <span class="fs">${esc(f.file || "")}${f.line ? ":" + esc(f.line) : ""}</span>
+    </div>`;
+  }).join("") || `<div class="panehint">无调用栈</div>`;
+  $("#stackHex").textContent = (st.stack || []).join("\n");
+}
+
+function renderThreads(st) {
+  const cur = String(st.thread || "");
+  $("#threadList").innerHTML = (st.threads || []).map((t) => `
+    <div class="item${String(t.id) === cur ? " sel" : ""}" data-tid="${esc(t.id)}">
+      <span class="fname">线程 ${esc(t.id)} · ${esc(t.state)}</span>
+      <span class="faddr">${esc(t.func || "")}</span></div>`).join("") || `<div class="panehint">无线程信息</div>`;
+  $("#modList").innerHTML = (st.modules || []).slice(0, 200).map((m) => `
+    <div class="item"><span class="fname" title="${esc(m.name)}">${esc(basename(m.name))}</span>
+      <span class="faddr">${m.from ? hx(m.from) : ""}</span></div>`).join("") || "";
+}
+
+function findBp(num) {
+  const arr = (S.debug && S.debug.breakpoints) || [];
+  return arr.find((b) => String(b.number) === String(num));
+}
+
+function renderBreakpoints(st) {
+  const list = $("#bpList");
+  const bps = st.breakpoints || [];
+  list.innerHTML = bps.map((b) => {
+    const cond = b.cond ? ` · 条件 ${esc(b.cond)}` : "";
+    const ign = b.ignore && String(b.ignore) !== "0" ? ` · 忽略前 ${esc(b.ignore)} 次` : "";
+    const kind = b.kind === "watch" ? '<span class="bpkind">观察</span>' : "";
+    const tmp = b.temp ? '<span class="bpkind">临时</span>' : "";
+    const loc = `${esc(b.addr || "?")}${b.func ? " in " + esc(b.func) : ""}${b.file ? " (" + esc(b.file) + ":" + esc(b.line) + ")" : ""}`;
+    return `<div class="bpitem${b.enabled ? "" : " disabled"}" data-num="${esc(b.number)}">
+      <div class="bpline">
+        <button class="ghost small" data-toggle="${esc(b.number)}" title="${b.enabled ? "停用" : "启用"}">${b.enabled ? "●" : "○"}</button>
+        <span class="bpdesc" title="${loc}${cond}${ign}">#${esc(b.number)} ${loc}${cond}${ign}</span>
+        ${kind}${tmp}
+        <span class="bphits">命中 ${esc(b.hits || "0")}</span>
+        <button class="ghost small" data-edit="${esc(b.number)}">条件</button>
+        <button class="ghost small danger" data-del="${esc(b.number)}">删除</button>
+      </div>
+      <div class="bpedit hidden" data-editbox="${esc(b.number)}">
+        <input data-cond spellcheck="false" placeholder="条件表达式（空=清除），如 i==3" value="${esc(b.cond || "")}">
+        <input data-ignore spellcheck="false" placeholder="忽略次数" value="${esc(b.ignore || "")}">
+        <button class="ghost small" data-apply="${esc(b.number)}">应用</button>
+      </div>
+    </div>`;
+  }).join("") || `<div class="panehint">没有断点。可在上方添加，或在静态页选中地址后点“断点”。</div>`;
+}
+
+function renderConsole(st) {
+  if (st.console_seq === S.lastConsoleSeq) return;
+  S.lastConsoleSeq = st.console_seq;
+  const box = $("#console");
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+  box.textContent = (st.console || []).join("\n");
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+async function refreshDebug(force) {
+  try {
+    const st = await api(`/api/debug/state${force ? "?force=1" : ""}`);
+    renderDebug(st, force);
+  } catch (e) {
+    /* polling must stay silent */
+  }
+}
+
+async function dbgAction(fn, okMsg) {
+  try {
+    const r = await fn();
+    if (okMsg) status(okMsg);
+    await refreshDebug(true);
+    return r;
+  } catch (e) {
+    toast(e.message, "error", 5000);
+    status(e.message, true);
+    await refreshDebug(false);
+  }
+}
+
+/* ============================ attach events ============================ */
+function wireEvents() {
+  $("#btnOpen").addEventListener("click", () => openFile($("#filePath").value));
+  $("#filePath").addEventListener("keydown", (e) => { if (e.key === "Enter") openFile($("#filePath").value); });
+  wireDrop();
+  $("#btnSaveDb").addEventListener("click", saveDb);
+  $("#btnBrowse").addEventListener("click", openBrowse);
+  $("#btnGoto").addEventListener("click", () => doGoto($("#gotoAddr").value));
+  $("#gotoAddr").addEventListener("keydown", (e) => { if (e.key === "Enter") doGoto($("#gotoAddr").value); });
+  $("#btnXrefs").addEventListener("click", toggleXrefs);
+  $("#btnDecompSel").addEventListener("click", () => { showView("decomp"); });
+  $("#btnBpSel").addEventListener("click", setBreakpointAtSelection);
+  $("#btnRename").addEventListener("click", doRename);
+  $("#btnComment").addEventListener("click", doComment);
+  $("#btnHexRead").addEventListener("click", () => readHex(parseInt($("#hexAddr").value, 16) || S.curEA, parseInt($("#hexLen").value, 10)));
+
+  $("#funcFilter").addEventListener("input", debounce((e) => renderFunctions(e.target.value)));
+  $("#funcList").addEventListener("click", (e) => {
+    const item = e.target.closest(".item"); if (!item) return;
+    const ea = Number(item.dataset.ea);
+    const name = item.querySelector(".fname").textContent;
+    openFunction(ea, name);
+  });
+  $("#disasm").addEventListener("click", (e) => {
+    const sym = e.target.closest(".sym");
+    if (sym) { e.stopPropagation(); jumpToSymbol(sym.dataset.sym, sym.dataset.ea); return; }
+    const ref = e.target.closest(".refchip");
+    if (ref) { e.stopPropagation(); gotoEA(Number(ref.dataset.ref)); return; }
+    const row = e.target.closest(".line");
+    if (row) selectLine(row);
+  });
+  $("#decomp").addEventListener("click", (e) => {
+    const sym = e.target.closest(".sym");
+    if (sym) { e.stopPropagation(); jumpToSymbol(sym.dataset.sym, sym.dataset.ea); }
+  });
+  $("#pseudo").addEventListener("click", (e) => {
+    const sym = e.target.closest(".sym");
+    if (sym) { e.stopPropagation(); jumpToSymbol(sym.dataset.sym, sym.dataset.ea); }
+  });
+  $("#disasm").addEventListener("dblclick", (e) => {
+    const row = e.target.closest(".line");
+    if (!row) return;
+    S.curEA = Number(row.dataset.ea);
+    showView("decomp");
+  });
+  $("#xrefBox").addEventListener("click", (e) => {
+    const row = e.target.closest(".xrefrow"); if (!row) return;
+    gotoEA(Number(row.dataset.ea));
+  });
+  $("#strList").addEventListener("click", (e) => {
+    const it = e.target.closest(".sitem"); if (!it) return;
+    const ea = Number(it.dataset.ea);
+    S.curEA = ea;
+    $("#hexAddr").value = hx(ea);
+    showView("hex");
+  });
+  $("#impList").addEventListener("click", (e) => {
+    const it = e.target.closest(".sitem"); if (!it) return;
+    gotoEA(Number(it.dataset.ea));
+  });
+  $("#segList").addEventListener("click", (e) => {
+    const it = e.target.closest(".sitem"); if (!it) return;
+    S.curEA = Number(it.dataset.ea);
+    $("#hexAddr").value = hx(S.curEA);
+    showView("hex");
+  });
+
+  $("#btnSettings").addEventListener("click", openSettings);
+  $("#btnSaveSettings").addEventListener("click", saveSettings);
+  $("#settingsModal").addEventListener("click", (e) => {
+    if (e.target.id === "settingsModal" || e.target.dataset.close) closeModal("settingsModal");
+  });
+  $("#browseModal").addEventListener("click", (e) => {
+    if (e.target.id === "browseModal" || e.target.dataset.close) closeModal("browseModal");
+  });
+
+  $("#btnDbgLoad").addEventListener("click", async () => {
+    const path = (S.meta && S.meta.path) ? S.meta.path : $("#filePath").value.trim();
+    if (!path) { toast("先选择要调试的可执行文件", "error"); return; }
+    await dbgAction(async () => {
+      const st = await api("/api/debug/load", {
+        method: "POST",
+        body: { path, gdb_cmd: S.settings.gdb_cmd || "", remote: $("#dbgRemote").value.trim(), arch: "" },
+      });
+      S.dbgCur = 0;
+      S.dbgPseudoSig = "";
+      S.dbgDisasmSig = "";
+      renderDebug(st, true);
+      return st;
+    }, "调试目标已加载");
+  });
+  $("#btnDbgRun").addEventListener("click", () => dbgAction(() => api("/api/debug/run", { method: "POST", body: { args: $("#dbgArgs").value, stdin: ($("#dbgStdin").value || "").trim() } }), "已运行"));
+  $("#btnDbgStdin").addEventListener("click", () => openBrowse("stdin"));
+  $("#btnFwScan").addEventListener("click", openFwScan);
+  $("#btnFwGo").addEventListener("click", runFwScan);
+  $("#fwPath").addEventListener("keydown", (e) => { if (e.key === "Enter") runFwScan(); });
+  $("#btnFwDeep").addEventListener("click", runFwDeep);
+  $("#btnFwBrowse").addEventListener("click", () => openBrowse("fw"));
+  $("#btnFwStrings").addEventListener("click", fwShowStrings);
+  $("#btnFwSaveText").addEventListener("click", fwSaveText);
+  $("#fwResults").addEventListener("click", async (e) => {
+    const b = e.target.closest("button[data-fw]");
+    if (!b) return;
+    const h = (S.fwHits || [])[Number(b.dataset.fw)];
+    if (!h) return;
+    const act = b.dataset.act;
+    if (act === "extract" || act === "open") {
+      const r = await fwExtract(h);
+      if (r && act === "open") {
+        setWorkspace("static");
+        $("#filePath").value = r.path;
+        await openFile(r.path);
+      }
+      return;
+    }
+    if (act === "uimage") return fwShowUimage(h);
+    if (act === "dtb") return fwShowDtb(h);
+  });
+  $("#btnDbgPause").addEventListener("click", () => dbgAction(() => api("/api/debug/interrupt", { method: "POST" }), "已暂停"));
+  $("#btnDbgStepIn").addEventListener("click", () => dbgAction(() => api("/api/debug/step/in", { method: "POST" })));
+  $("#btnDbgStepOver").addEventListener("click", () => dbgAction(() => api("/api/debug/step/over", { method: "POST" })));
+  $("#btnDbgStepOut").addEventListener("click", () => dbgAction(() => api("/api/debug/step/out", { method: "POST" })));
+  $("#btnDbgStop").addEventListener("click", () => dbgAction(() => api("/api/debug/stop", { method: "POST" }), "调试会话已结束"));
+  $("#btnRefreshDbg").addEventListener("click", () => refreshDebug(true));
+  $("#dbgViewTabs").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-dview]");
+    if (b) setDbgView(b.dataset.dview);
+  });
+  $("#btnFollowPc").addEventListener("click", () => {
+    if (!S.debug.stopped || S.delta == null || S.debug.pc == null) return;
+    const ea = S.debug.pc - S.delta;
+    status(`同步指令 → 静态地址 ${hx(ea)}`);
+    setWorkspace("static");
+    gotoAddress(ea);
+  });
+
+  $("#btnBpAdd").addEventListener("click", async () => {
+    const spec = $("#bpInput").value.trim();
+    if (!spec) return;
+    await dbgAction(() => api("/api/debug/break", { method: "POST", body: { spec } }), "断点已设置");
+    $("#bpInput").value = "";
+  });
+  $("#bpInput").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#btnBpAdd").click(); });
+  $("#btnWatchAdd").addEventListener("click", async () => {
+    const expr = $("#watchInput").value.trim();
+    if (!expr) return;
+    const kind = $("#watchKind").value;
+    await dbgAction(() => api("/api/debug/watch", { method: "POST", body: { expr, kind } }), "观察点已设置");
+    $("#watchInput").value = "";
+  });
+  $("#watchInput").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#btnWatchAdd").click(); });
+  $("#bpList").addEventListener("click", async (e) => {
+    const del = e.target.closest("[data-del]");
+    if (del) {
+      await dbgAction(() => api(`/api/debug/break/${Number(del.dataset.del)}`, { method: "DELETE" }), "断点已删除");
+      return;
+    }
+    const toggle = e.target.closest("[data-toggle]");
+    if (toggle) {
+      const bp = findBp(toggle.dataset.toggle);
+      if (!bp) return;
+      await dbgAction(() => api("/api/debug/break/enable", {
+        method: "POST", body: { number: Number(bp.number), enabled: !bp.enabled },
+      }), bp.enabled ? "断点已停用" : "断点已启用");
+      return;
+    }
+    const edit = e.target.closest("[data-edit]");
+    if (edit) {
+      const box = $(`[data-editbox="${edit.dataset.edit}"]`);
+      if (box) box.classList.toggle("hidden");
+      return;
+    }
+    const apply = e.target.closest("[data-apply]");
+    if (apply) {
+      const num = Number(apply.dataset.apply);
+      const box = $(`[data-editbox="${apply.dataset.apply}"]`);
+      if (!box) return;
+      const cond = box.querySelector("[data-cond]").value.trim();
+      const ignore = parseInt(box.querySelector("[data-ignore]").value, 10);
+      await dbgAction(async () => {
+        await api("/api/debug/break/condition", { method: "POST", body: { number: num, cond } });
+        await api("/api/debug/break/ignore", { method: "POST", body: { number: num, count: Number.isFinite(ignore) ? ignore : 0 } });
+      }, "断点条件已更新");
+      return;
+    }
+  });
+
+  $("#watchList").addEventListener("click", (e) => {
+    const del = e.target.closest("[data-wdel]");
+    if (del) {
+      S.watches = S.watches.filter((x) => x !== del.dataset.wdel);
+      renderWatchList({});
+      refreshWatches(true).catch(() => {});
+    }
+  });
+  $("#btnWatchExpr").addEventListener("click", () => {
+    const expr = $("#watchExpr").value.trim();
+    if (!expr) return;
+    if (!S.watches.includes(expr)) S.watches.push(expr);
+    $("#watchExpr").value = "";
+    renderWatchList({});
+    refreshWatches(true).catch(() => {});
+  });
+  $("#watchExpr").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#btnWatchExpr").click(); });
+
+  $("#frameList").addEventListener("click", (e) => {
+    const f = e.target.closest(".frame");
+    if (!f) return;
+    const level = Number(f.dataset.level);
+    if (!Number.isFinite(level)) return;
+    dbgAction(() => api("/api/debug/frame", { method: "POST", body: { level } }), `已切换到栈帧 #${level}`);
+  });
+  $("#threadList").addEventListener("click", (e) => {
+    const t = e.target.closest("[data-tid]");
+    if (!t) return;
+    dbgAction(() => api("/api/debug/thread", { method: "POST", body: { id: t.dataset.tid } }), `已切换到线程 ${t.dataset.tid}`);
+  });
+  $("#btnMemDis").addEventListener("click", async () => {
+    const addr = $("#memAddr").value.trim() || "0x0";
+    try {
+      const r = await api("/api/debug/disasm", { method: "POST", body: { addr, count: 80 } });
+      const box = $("#memDisasm");
+      box.classList.add("show");
+      box.innerHTML = (r.lines || []).map((l) => `
+        <div class="line" data-mem-ea="${l.ea}">
+          <span class="addr">${hx(l.ea)}</span>
+          <span class="bytes">${esc(l.bytes)}</span>
+          <span class="txt">${colorAsm(l.text)}</span>
+        </div>`).join("") || `<div class="panehint">无法反汇编该地址</div>`;
+      box.scrollTop = 0;
+      status(`内存反汇编 @ ${hx(r.addr)} · ${(r.lines || []).length} 条`);
+    } catch (e) { toast(e.message, "error"); }
+  });
+
+  $("#dbgDisasm").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-dbg-ea]");
+    if (!row) return;
+    S.dbgCur = Number(row.dataset.dbgEa);
+    renderDbgDisasm(S.debug, true);
+  });
+  $("#btnRunTo").addEventListener("click", async () => {
+    if (!S.debug || !S.debug.stopped || S.debug.exited) { toast("目标未暂停", "error"); return; }
+    const ea = S.dbgCur || S.debug.pc;
+    if (!ea) { toast("先动态反汇编里选中一行", "error"); return; }
+    try {
+      const r = await api("/api/debug/break", { method: "POST", body: { spec: hx(ea) } });
+      S.runToBp = r.number != null ? r.number : null;
+      await api("/api/debug/continue", { method: "POST" });
+      status(`运行到 ${hx(ea)}…`);
+      await refreshDebug(true);
+    } catch (e) { toast(e.message, "error"); }
+  });
+
+  $("#btnRel").addEventListener("click", showRelations);
+  $("#btnExport").addEventListener("click", exportCurrent);
+  $("#btnExportC").addEventListener("click", exportDecompiledC);
+  $("#btnPatch").addEventListener("click", () => doPatch(false));
+  $("#btnPatchFile").addEventListener("click", () => doPatch(true));
+  $("#btnBmToggle").addEventListener("click", toggleBookmark);
+  $("#btnBmClear").addEventListener("click", () => {
+    if (!S.bookmarks.length) return;
+    if (!confirm("清空当前文件的所有书签？")) return;
+    S.bookmarks = [];
+    saveBookmarks();
+    toast("已清空书签", "", 1600);
+  });
+  $("#nameFilter").addEventListener("input", debounce((e) => renderNames(e.target.value)));
+  $("#nameList").addEventListener("click", (e) => {
+    const it = e.target.closest(".item"); if (!it) return;
+    gotoAddress(Number(it.dataset.ea));
+  });
+  $("#bmList").addEventListener("click", (e) => {
+    const del = e.target.closest("[data-bmdel]");
+    if (del) {
+      S.bookmarks = S.bookmarks.filter((x) => Number(x.ea) !== Number(del.dataset.bmdel));
+      saveBookmarks();
+      return;
+    }
+    const it = e.target.closest("[data-bm]");
+    if (!it) return;
+    gotoAddress(Number(it.dataset.bm));
+  });
+  $("#relCallers").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-rel]"); if (!row) return;
+    closeModal("relModal");
+    gotoAddress(Number(row.dataset.rel));
+  });
+  $("#relCallees").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-rel]"); if (!row) return;
+    closeModal("relModal");
+    gotoAddress(Number(row.dataset.rel));
+  });
+  $("#relModal").addEventListener("click", (e) => {
+    if (e.target.id === "relModal" || e.target.dataset.close) closeModal("relModal");
+  });
+
+  $("#btnAttach").addEventListener("click", openAttach);
+  $("#btnProcRefresh").addEventListener("click", loadProcs);
+  $("#procFilter").addEventListener("input", debounce(renderProcs));
+  $("#procList").addEventListener("click", async (e) => {
+    const it = e.target.closest("[data-pid]"); if (!it) return;
+    if (!S.debug || !S.debug.active) { toast("先在调试页点“加载”启动 GDB", "error"); return; }
+    const pid = Number(it.dataset.pid);
+    closeModal("attachModal");
+    await dbgAction(() => api("/api/debug/attach", { method: "POST", body: { pid } }), `已附加到 pid ${pid}`);
+  });
+  $("#attachModal").addEventListener("click", (e) => {
+    if (e.target.id === "attachModal" || e.target.dataset.close) closeModal("attachModal");
+  });
+  $$("#wsbar button").forEach((b) => b.addEventListener("click", () => setWorkspace(b.dataset.ws)));
+  wireAgent();
+  wireHardware();
+
+  $("#regTable").addEventListener("dblclick", async (e) => {
+    const row = e.target.closest(".regrow"); if (!row) return;
+    const name = row.dataset.name;
+    const cur = row.dataset.val;
+    const val = prompt(`修改 ${name}（当前 ${cur}）`, cur);
+    if (val == null) return;
+    await dbgAction(() => api("/api/debug/reg/write", { method: "POST", body: { name, value: val.trim() } }), `${name} 已写入`);
+  });
+
+  $("#btnMemRead").addEventListener("click", async () => {
+    const addr = $("#memAddr").value.trim() || "0x0";
+    const len = parseInt($("#memLen").value, 10) || 256;
+    try {
+      const r = await api("/api/debug/mem/read", { method: "POST", body: { addr, len } });
+      $("#memDump").textContent = (r.lines || []).join("\n");
+      status(`已读取 ${r.size} 字节 @ ${hx(r.addr)}`);
+    } catch (e) { toast(e.message, "error"); }
+  });
+  $("#btnMemWrite").addEventListener("click", async () => {
+    const addr = $("#memWrAddr").value.trim();
+    const data = $("#memWrData").value.trim();
+    if (!addr || !data) { toast("填写写入地址与十六进制数据", "error"); return; }
+    try {
+      const r = await api("/api/debug/mem/write", { method: "POST", body: { addr, data } });
+      toast(`已写入 ${r.bytes} 字节`, "ok");
+      await refreshDebug(true);
+    } catch (e) { toast(e.message, "error"); }
+  });
+
+  // keyboard shortcuts
+  document.addEventListener("keydown", (e) => {
+    const tag = (document.activeElement && document.activeElement.tagName) || "";
+    const typing = tag === "INPUT" || tag === "TEXTAREA";
+    if (e.ctrlKey && e.key.toLowerCase() === "g") {
+      e.preventDefault(); $("#gotoAddr").focus(); $("#gotoAddr").select();
+      return;
+    }
+    if (typing) return;
+    if (e.key === "F5") { e.preventDefault(); $("#btnDbgRun").click(); }
+    if (e.key === "F9") { e.preventDefault(); setBreakpointAtSelection(); }
+    if (e.key === "F10") { e.preventDefault(); $("#btnDbgStepOver").click(); }
+    if (e.key === "F11") { e.preventDefault(); $("#btnDbgStepIn").click(); }
+  });
+}
+
+async function setBreakpointAtSelection() {
+  if (!S.curEA) { toast("先在反汇编里选中一行", "error"); return; }
+  if (!S.debug || !S.debug.active) { toast("先加载调试会话（动态调试页“加载”）", "error"); return; }
+  if (S.delta == null) {
+    toast("还没有静态↔运行地址映射。先“运行”让程序在 main 暂停，或直接在断点输入框填运行时地址。", "error", 6500);
+    return;
+  }
+  const runtime = S.curEA + S.delta;
+  await dbgAction(() => api("/api/debug/break", { method: "POST", body: { spec: hx(runtime) } }), `断点 @ ${hx(runtime)}（静态 ${hx(S.curEA)}）`);
+}
+
+/* ============================ settings modal ============================ */
+function openSettings() {
+  $("#setGdb").value = S.settings.gdb_cmd || "";
+  $("#setRemote").value = S.settings.remote || "";
+  api("/api/health").then((h) => {
+    $("#idaHint").textContent =
+      `Ghidra 引擎: ${h.static_alive ? "运行中" : "待启动（首次打开文件时自动启动）"}\n` +
+      `GDB: ${h.gdb || "未配置"}\n` + `静态分析日志: ${h.static_log}`;
+  }).catch(() => {});
+  openModal("settingsModal");
+}
+
+async function saveSettings() {
+  try {
+    const cfg = await api("/api/settings", {
+      method: "POST",
+      body: { gdb_cmd: $("#setGdb").value.trim(), remote: $("#setRemote").value.trim(), last_path: "" },
+    });
+    S.settings = Object.assign(S.settings, cfg);
+    updateGdbLabel();
+    closeModal("settingsModal");
+    toast("设置已保存", "ok", 1800);
+  } catch (e) { toast(e.message, "error"); }
+}
+
+/* ============================ file browser ============================ */
+let browseCurrent = "";
+let browseMode = "open";
+async function openBrowse(mode = "open") {
+  browseMode = mode;
+  openModal("browseModal");
+  let start = S.settings.last_path || "";
+  if (start) start = start.replace(/[\\/][^\\/]*$/, "") || start;
+  if (!start) start = "C:\\";
+  await browseTo(start);
+}
+async function browseTo(path) {
+  try {
+    const data = await api(`/api/fs?path=${encodeURIComponent(path || "")}`);
+    browseCurrent = data.path || "";
+    $("#browsePath").value = browseCurrent;
+    const drives = data.drives || [];
+    $("#browseDrives").innerHTML = drives.map((d) => `<button class="ghost small" data-drive="${esc(d)}">${esc(d)}</button>`).join("");
+    const parts = [];
+    if (data.parent) parts.push(`<div class="bitem dir" data-dir="${esc(data.parent)}"><span class="bname">..</span></div>`);
+    for (const d of data.dirs || []) {
+      parts.push(`<div class="bitem dir" data-dir="${esc(d.path)}"><span class="bname">${esc(d.name)}</span></div>`);
+    }
+    for (const f of data.files || []) {
+      parts.push(`<div class="bitem" data-file="${esc(f.path)}"><span class="bname">${esc(f.name)}</span><span class="bsize">${fmtSize(f.size)}</span></div>`);
+    }
+    $("#browseList").innerHTML = parts.join("") || `<div class="panehint">空目录</div>`;
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+function wireBrowse() {
+  $("#btnBrowseGo").addEventListener("click", () => browseTo($("#browsePath").value.trim()));
+  $("#browsePath").addEventListener("keydown", (e) => { if (e.key === "Enter") browseTo($("#browsePath").value.trim()); });
+  $("#browseDrives").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-drive]"); if (!b) return;
+    browseTo(b.dataset.drive);
+  });
+  $("#browseList").addEventListener("click", (e) => {
+    const dir = e.target.closest("[data-dir]");
+    if (dir) { browseTo(dir.dataset.dir); return; }
+    const file = e.target.closest("[data-file]");
+    if (file) {
+      $("#browseSelected").value = file.dataset.file;
+      $$("#browseList .bitem").forEach((x) => x.classList.remove("active"));
+      file.classList.add("active");
+    }
+  });
+  $("#browseList").addEventListener("dblclick", (e) => {
+    const file = e.target.closest("[data-file]");
+    if (file) {
+      closeModal("browseModal");
+      if (browseMode === "stdin") {
+        $("#dbgStdin").value = file.dataset.file;
+        return;
+      }
+      if (browseMode === "fw") {
+        $("#fwPath").value = file.dataset.file;
+        return;
+      }
+      if (browseMode === "hw") {
+        $("#hwPath").value = file.dataset.file;
+        openHardware(file.dataset.file);
+        return;
+      }
+      if (browseMode === "model") {
+        $("#mdlPath").value = file.dataset.file;
+        if (window.mdlOpen) { setWorkspace("model"); window.mdlOpen(file.dataset.file); }
+        return;
+      }
+      if (browseMode === "mdlout") {
+        $("#mdlEditOut").value = file.dataset.file;
+        return;
+      }
+      $("#filePath").value = file.dataset.file;
+      openFile(file.dataset.file);
+    }
+  });
+  $("#btnBrowseOpen").addEventListener("click", () => {
+    const p = $("#browseSelected").value.trim();
+    if (!p) { toast("先选中文件", "error"); return; }
+    closeModal("browseModal");
+    if (browseMode === "stdin") {
+      $("#dbgStdin").value = p;
+      return;
+    }
+    if (browseMode === "fw") {
+      $("#fwPath").value = p;
+      return;
+    }
+    if (browseMode === "hw") {
+      $("#hwPath").value = p;
+      openHardware(p);
+      return;
+    }
+    if (browseMode === "model") {
+      $("#mdlPath").value = p;
+      if (window.mdlOpen) { setWorkspace("model"); window.mdlOpen(p); }
+      return;
+    }
+    if (browseMode === "mdlout") {
+      $("#mdlEditOut").value = p;
+      return;
+    }
+    $("#filePath").value = p;
+    openFile(p);
+  });
+}
+
+/* ============================ hardware ============================ */
+function hwKindLabel(kind) {
+  return ({ pcb: "PCB 板卡", sch: "原理图", project: "Altium 工程" })[kind] || (kind || "硬件文件");
+}
+
+function hwMetaLine(st) {
+  const sm = st.summary || {};
+  const stats = st.stats || {};
+  const bits = [];
+  if (sm.type === "PCB") {
+    bits.push(`板框 ${sm.board || "?"}`);
+    bits.push(`${stats.components || 0} 元件 · ${stats.nets || 0} 网络`);
+    bits.push(`${stats.tracks || 0} 走线 · ${stats.vias || 0} 过孔 · ${stats.pads || 0} 焊盘`);
+  } else if (sm.type === "SCH") {
+    bits.push(`图幅 ${sm.sheet || "?"}`);
+    bits.push(`${stats.components || 0} 器件 · ${stats.wires || 0} 导线 · ${stats.labels || 0} 标签`);
+  } else if (sm.type === "PROJECT") {
+    bits.push(`${(st.documents || []).length} 个文档`);
+  }
+  return bits.join(" · ");
+}
+
+async function openHardware(path) {
+  path = (path || "").trim().replace(/^"|"$/g, "");
+  if (!path) { toast("请输入硬件文件路径", "error"); return; }
+  if (S.hw.busy) return;
+  S.hw.busy = true;
+  const btn = $("#btnHwOpen");
+  btn.disabled = true;
+  btn.textContent = "解析中…";
+  $("#hwStatusLine").textContent = `正在解析 ${basename(path)} …`;
+  try {
+    const st = await api("/api/hw/open", { method: "POST", body: { path } });
+    S.hw.state = st;
+    S.hw.zoom = 1;
+    S.hw.hiddenLayers = new Set();
+    S.hw.activeLayer = null;
+    S.hw.activeComp = null;
+    S.hw.activeNet = null;
+    S.hw.mode = st.has_preview ? "preview" : "vector";
+    $("#hwPath").value = st.path || path;
+    await hwRenderAll(st);
+    setWorkspace("hardware");
+    toast(`已解析 ${st.name || basename(path)}`, "ok");
+  } catch (e) {
+    status(e.message, true);
+    toast(e.message, "error", 7000);
+    $("#hwStatusLine").textContent = e.message;
+  } finally {
+    S.hw.busy = false;
+    btn.disabled = false;
+    btn.textContent = "打开";
+  }
+}
+
+async function hwRenderAll(st) {
+  const chip = $("#hwKindChip");
+  chip.className = "chip ok";
+  chip.textContent = hwKindLabel(st.kind) + " · " + fmtSize(st.size || 0);
+  $("#hwSummary").textContent = hwMetaLine(st);
+  $("#hwViewTitle").textContent = st.name || "板卡视图";
+  $("#hwViewInfo").textContent = hwMetaLine(st);
+  $("#hwEmpty").classList.add("hidden");
+  $("#hwStatusLine").textContent = (st.warnings && st.warnings.length)
+    ? "提示：" + st.warnings.join("；")
+    : hwMetaLine(st);
+  $("#btnHwPreview").classList.toggle("hidden", !st.has_preview);
+  $("#btnHwVector").classList.toggle("hidden", !st.has_svg);
+  hwRenderLayers();
+  hwRenderComps();
+  hwRenderNets();
+  hwRenderStats("#hwStats");
+  hwRenderStats("#hwQuickStats");
+  hwClearSelection(true);
+  if (st.has_svg) {
+    try {
+      await hwLoadSvg();
+    } catch (e) {
+      $("#hwStatusLine").textContent = "矢量视图加载失败：" + e.message;
+    }
+  } else {
+    $("#hwViewport").innerHTML = "";
+  }
+  if (st.has_preview) {
+    $("#hwPreviewImg").src = `/api/hw/preview?t=${Date.now()}`;
+  } else {
+    $("#hwPreviewImg").removeAttribute("src");
+  }
+  if (!st.has_svg && !st.has_preview) {
+    $("#hwViewport").classList.add("hidden");
+    $("#hwPreviewImg").classList.add("hidden");
+    $("#hwEmpty").classList.remove("hidden");
+    $("#hwEmpty").innerHTML = `<div class="hwemptytitle">${esc(st.name || "")}</div>` +
+      `<div>${esc(hwKindLabel(st.kind))} 没有可显示的图形数据</div>` +
+      ((st.documents || []).length ? `<div class="dim small">文档：${esc(st.documents.join("、"))}</div>` : "");
+  } else {
+    hwShowMode();
+  }
+  hwApplyZoom();
+}
+
+async function hwLoadSvg() {
+  const r = await fetch("/api/hw/svg", { cache: "no-store" });
+  if (!r.ok) {
+    let detail = `HTTP ${r.status}`;
+    try { const d = await r.json(); detail = d.detail || detail; } catch (e) { /* ignore */ }
+    throw new Error(detail);
+  }
+  const text = await r.text();
+  const vp = $("#hwViewport");
+  vp.innerHTML = text;
+  hwApplyLayerVisibility();
+}
+
+function hwApplyLayerVisibility() {
+  const vp = $("#hwViewport");
+  vp.querySelectorAll("g[data-layer]").forEach((g) => {
+    const id = String(g.getAttribute("data-layer"));
+    g.style.display = S.hw.hiddenLayers.has(id) ? "none" : "";
+  });
+}
+
+function hwSetTab(name) {
+  $$("#hwTabs button").forEach((b) => b.classList.toggle("active", b.dataset.hwtab === name));
+  const map = { layers: "hwPaneLayers", comps: "hwPaneComps", nets: "hwPaneNets", stats: "hwPaneStats" };
+  $$("#wsHardware .pane").forEach((p) => p.classList.remove("active"));
+  const el = $("#" + (map[name] || "hwPaneLayers"));
+  if (el) el.classList.add("active");
+}
+
+function hwRenderLayers() {
+  const st = S.hw.state;
+  const box = $("#hwLayers");
+  if (!st) { box.innerHTML = ""; return; }
+  const flt = ($("#hwLayerFilter").value || "").trim().toLowerCase();
+  const counts = st.layer_counts || {};
+  const rows = (st.layers || []).filter((l) =>
+    !flt || (l.name || "").toLowerCase().includes(flt) || String(l.id) === flt);
+  box.innerHTML = rows.map((l) => {
+    const id = String(l.id);
+    const on = !S.hw.hiddenLayers.has(id);
+    const cnt = counts[id] || 0;
+    return `<div class="hwlayerrow${S.hw.activeLayer === l.id ? " active" : ""}" data-hw-layer="${l.id}" title="${esc(l.kind || "")}">
+      <input type="checkbox" data-hw-layercb="${l.id}" ${on ? "checked" : ""}>
+      <span class="hwswatch" style="background:${esc(l.color || "#888")}"></span>
+      <span class="lname">${esc(l.name || ("Layer " + l.id))}</span>
+      <span class="lcount">${cnt}</span>
+    </div>`;
+  }).join("") || `<div class="panehint">${(st.layers || []).length ? "没有匹配的图层" : "该文件没有 PCB 图层"}</div>`;
+}
+
+function hwRenderComps() {
+  const st = S.hw.state;
+  const box = $("#hwComps");
+  if (!st) { box.innerHTML = ""; $("#hwCompCount").textContent = ""; return; }
+  const flt = ($("#hwCompFilter").value || "").trim().toLowerCase();
+  const all = st.components || [];
+  const rows = [];
+  for (const c of all) {
+    const blob = `${c.designator || ""} ${c.pattern || ""} ${c.comment || ""}`.toLowerCase();
+    if (flt && !blob.includes(flt)) continue;
+    rows.push(c);
+    if (rows.length >= 900) break;
+  }
+  box.innerHTML = rows.map((c) => {
+    const name = c.designator || c.pattern || "?";
+    const meta = [...new Set([c.pattern, c.comment].filter(Boolean))].join(" · ");
+    const pos = (c.x != null) ? `${Number(c.x).toFixed(2)}, ${Number(c.y).toFixed(2)}` : "";
+    return `<div class="hwitem${S.hw.activeComp === name ? " active" : ""}" data-hw-comp="${esc(name)}" title="${esc(meta)}">
+      <span class="hwname">${esc(name)} <span class="dim">${esc(meta)}</span></span>
+      <span class="hwmeta">${esc(pos)}</span>
+    </div>`;
+  }).join("") || `<div class="panehint">${all.length ? "没有匹配的元件" : "没有元件数据"}</div>`;
+  $("#hwCompCount").textContent = `${rows.length} / ${all.length} 个元件`;
+}
+
+function hwRenderNets() {
+  const st = S.hw.state;
+  const box = $("#hwNets");
+  if (!st) { box.innerHTML = ""; $("#hwNetCount").textContent = ""; return; }
+  const flt = ($("#hwNetFilter").value || "").trim().toLowerCase();
+  const counts = st.net_counts || {};
+  const all = (st.nets || []).filter((n) => n && n.name);
+  const rows = [];
+  for (const n of all) {
+    if (flt && !String(n.name).toLowerCase().includes(flt)) continue;
+    rows.push(n);
+    if (rows.length >= 900) break;
+  }
+  box.innerHTML = rows.map((n) => {
+    const cnt = counts[n.name] || 0;
+    return `<div class="hwitem${S.hw.activeNet === n.name ? " active" : ""}" data-hw-net="${esc(n.name)}">
+      <span class="hwname">${esc(n.name)}</span>
+      <span class="hwcount">${cnt}</span>
+    </div>`;
+  }).join("") || `<div class="panehint">${all.length ? "没有匹配的网络" : "没有网络数据"}</div>`;
+  $("#hwNetCount").textContent = `${rows.length} / ${all.length} 个网络`;
+}
+
+function hwRenderStats(sel) {
+  const st = S.hw.state;
+  const box = $(sel);
+  if (!box) return;
+  if (!st) { box.innerHTML = ""; return; }
+  const stats = st.stats || {};
+  const sm = st.summary || {};
+  const ext = st.extents || {};
+  const rows = [];
+  rows.push(["类型", hwKindLabel(st.kind)]);
+  if (sm.board) rows.push(["板框", sm.board]);
+  if (sm.sheet) rows.push(["图幅", sm.sheet]);
+  if (ext.x2 != null) rows.push(["范围", `${(ext.x2 - ext.x1).toFixed(2)} × ${(ext.y2 - ext.y1).toFixed(2)} mm`]);
+  for (const [k, label] of [
+    ["layers", "图层"], ["components", "元件"], ["nets", "网络"],
+    ["tracks", "走线"], ["vias", "过孔"], ["arcs", "圆弧"], ["pads", "焊盘"],
+    ["regions", "区域"], ["polygons", "覆铜"], ["fills", "填充"], ["texts", "丝印文字"],
+    ["wires", "导线"], ["labels", "网络标签"], ["documents", "工程文档"],
+  ]) {
+    if (stats[k] != null) rows.push([label, String(stats[k])]);
+  }
+  const warns = st.warnings || [];
+  const html = rows.map(([k, v]) =>
+    `<div class="hsrow"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join("") +
+    (warns.length ? warns.map((w) =>
+      `<div class="hsrow"><span class="k warn">提示</span><span class="v warn">${esc(w)}</span></div>`).join("") : "");
+  box.innerHTML = html || `<div class="panehint">没有统计数据</div>`;
+}
+
+function hwClearSvgHighlight() {
+  const svg = $("#hwViewport").querySelector("svg");
+  if (!svg) return;
+  svg.classList.remove("hwdim");
+  svg.querySelectorAll(".hwhl").forEach((el) => el.classList.remove("hwhl"));
+}
+
+function hwHighlight(kind, value) {
+  const svg = $("#hwViewport").querySelector("svg");
+  if (!svg || !value) { hwClearSvgHighlight(); return; }
+  hwClearSvgHighlight();
+  const attr = kind === "comp" ? "data-comp" : "data-net";
+  svg.classList.add("hwdim");
+  svg.querySelectorAll(`[${attr}]`).forEach((el) => {
+    if (el.getAttribute(attr) === value) el.classList.add("hwhl");
+  });
+}
+
+function hwSelectLayer(id) {
+  const st = S.hw.state;
+  if (!st) return;
+  const l = (st.layers || []).find((x) => x.id === id);
+  S.hw.activeLayer = id;
+  S.hw.activeComp = null;
+  S.hw.activeNet = null;
+  hwClearSvgHighlight();
+  hwRenderLayers();
+  hwRenderComps();
+  hwRenderNets();
+  const cnt = (st.layer_counts || {})[String(id)] || 0;
+  const details = l
+    ? [["图层", l.name], ["ID", l.id], ["类型", l.kind], ["颜色", l.color], ["图元", cnt]]
+    : [["图层", String(id)], ["图元", cnt]];
+  $("#hwSelection").className = "hwselection";
+  $("#hwSelection").innerHTML = details.map(([k, v]) =>
+    `<div><span class="k">${esc(k)}：</span><span class="v">${esc(v)}</span></div>`).join("");
+}
+
+function hwSelectComp(name) {
+  const st = S.hw.state;
+  if (!st || !name) return;
+  const c = (st.components || []).find((x) => (x.designator || "") === name);
+  S.hw.activeComp = name;
+  S.hw.activeNet = null;
+  S.hw.activeLayer = null;
+  hwHighlight("comp", name);
+  hwRenderComps();
+  hwRenderNets();
+  hwRenderLayers();
+  const pinText = (c && Array.isArray(c.pins) && c.pins.length)
+    ? c.pins.map((p) => `${p.number || "?"}${p.name ? ":" + p.name : ""}`).join("  ")
+    : "";
+  const details = c ? [
+    ["位号", c.designator || "?"], ["封装", c.pattern || "?"], ["型号/值", c.comment || "?"],
+    ["坐标", `${Number(c.x || 0).toFixed(3)} , ${Number(c.y || 0).toFixed(3)} mm`],
+    ["层", c.layer || "?"], ["旋转", c.rotation != null ? `${Number(c.rotation).toFixed(1)}°` : "?"],
+  ] : [["元件", name]];
+  if (pinText) details.push(["引脚", pinText]);
+  $("#hwSelection").className = "hwselection";
+  $("#hwSelection").innerHTML = details.map(([k, v]) =>
+    `<div><span class="k">${esc(k)}：</span><span class="v">${esc(v)}</span></div>`).join("");
+}
+
+function hwSelectNet(name) {
+  const st = S.hw.state;
+  if (!st || !name) return;
+  S.hw.activeNet = name;
+  S.hw.activeComp = null;
+  S.hw.activeLayer = null;
+  hwHighlight("net", name);
+  hwRenderNets();
+  hwRenderComps();
+  hwRenderLayers();
+  const cnt = (st.net_counts || {})[name] || 0;
+  $("#hwSelection").className = "hwselection";
+  $("#hwSelection").innerHTML =
+    `<div><span class="k">网络：</span><span class="v">${esc(name)}</span></div>` +
+    `<div><span class="k">连接图元：</span><span class="v">${cnt}</span></div>` +
+    `<div class="dim small">图上高亮所有属于该网络的走线/焊盘/过孔</div>`;
+}
+
+function hwClearSelection(silent) {
+  S.hw.activeLayer = null;
+  S.hw.activeComp = null;
+  S.hw.activeNet = null;
+  hwClearSvgHighlight();
+  if (!silent) {
+    hwRenderLayers();
+    hwRenderComps();
+    hwRenderNets();
+  }
+  const box = $("#hwSelection");
+  if (box) {
+    box.className = "hwselection dim";
+    box.textContent = "点击图层 / 元件 / 网络查看详情";
+  }
+}
+
+function hwShowMode() {
+  const st = S.hw.state;
+  if (!st) return;
+  const preview = S.hw.mode === "preview" && st.has_preview;
+  const vector = !preview && st.has_svg;
+  $("#hwPreviewImg").classList.toggle("hidden", !preview);
+  $("#hwViewport").classList.toggle("hidden", !vector);
+  $("#hwEmpty").classList.add("hidden");
+}
+
+function hwApplyZoom() {
+  const vp = $("#hwViewport");
+  if (!vp) return;
+  const z = S.hw.zoom || 1;
+  vp.style.width = `${z * 100}%`;
+  vp.style.height = `${z * 100}%`;
+  const btn = $("#btnHwZoomReset");
+  if (btn) btn.textContent = `${Math.round(z * 100)}%`;
+}
+
+function hwSetZoom(z) {
+  S.hw.zoom = Math.max(0.25, Math.min(8, z));
+  hwApplyZoom();
+}
+
+async function hwSyncState() {
+  try {
+    const hs = await api("/api/hw/state");
+    if (!hs.open) {
+      if (S.hw.state) await hwClose();
+      return;
+    }
+    if (S.hw.state && S.hw.state.path === hs.path) return;
+    S.hw.state = hs;
+    S.hw.zoom = 1;
+    S.hw.hiddenLayers = new Set();
+    S.hw.mode = hs.has_preview ? "preview" : "vector";
+    $("#hwPath").value = hs.path || "";
+    await hwRenderAll(hs);
+  } catch (e) { /* ignore */ }
+}
+
+async function hwClose() {
+  try { await api("/api/hw/close", { method: "POST" }); } catch (e) { /* ignore */ }
+  S.hw.state = null;
+  S.hw.zoom = 1;
+  S.hw.hiddenLayers = new Set();
+  hwClearSelection(true);
+  $("#hwKindChip").className = "chip gray";
+  $("#hwKindChip").textContent = "未打开";
+  $("#hwSummary").textContent = "";
+  $("#hwLayers").innerHTML = "";
+  $("#hwComps").innerHTML = "";
+  $("#hwNets").innerHTML = "";
+  $("#hwCompCount").textContent = "";
+  $("#hwNetCount").textContent = "";
+  $("#hwStats").innerHTML = "";
+  $("#hwQuickStats").innerHTML = "";
+  $("#hwStatusLine").textContent = "";
+  $("#hwViewport").innerHTML = "";
+  $("#hwPreviewImg").removeAttribute("src");
+  $("#hwViewport").classList.add("hidden");
+  $("#hwPreviewImg").classList.add("hidden");
+  $("#btnHwPreview").classList.add("hidden");
+  $("#btnHwVector").classList.add("hidden");
+  $("#hwEmpty").classList.remove("hidden");
+  $("#hwEmpty").innerHTML = '<div class="hwemptytitle">打开 Altium 硬件文件</div>' +
+    '<div>支持 .SchDoc 原理图 / .PcbDoc PCB / .PcbLib 封装库 / .PrjPcb 工程</div>' +
+    '<div class="dim small">完全离线解析，不需要安装 Altium Designer</div>';
+}
+
+function wireHardware() {
+  $("#btnHwOpen").addEventListener("click", () => openHardware($("#hwPath").value));
+  $("#hwPath").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") openHardware($("#hwPath").value);
+  });
+  $("#btnHwBrowse").addEventListener("click", () => openBrowse("hw"));
+  $("#btnHwClose").addEventListener("click", hwClose);
+  $("#hwTabs").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-hwtab]");
+    if (b) hwSetTab(b.dataset.hwtab);
+  });
+  $("#hwLayerFilter").addEventListener("input", debounce(hwRenderLayers));
+  $("#hwCompFilter").addEventListener("input", debounce(hwRenderComps));
+  $("#hwNetFilter").addEventListener("input", debounce(hwRenderNets));
+
+  $("#hwLayers").addEventListener("change", (e) => {
+    const cb = e.target.closest("input[data-hw-layercb]");
+    if (!cb) return;
+    const id = String(cb.dataset.hwLayercb);
+    if (cb.checked) S.hw.hiddenLayers.delete(id);
+    else S.hw.hiddenLayers.add(id);
+    hwApplyLayerVisibility();
+  });
+  $("#hwLayers").addEventListener("click", (e) => {
+    if (e.target.closest("input")) return;
+    const row = e.target.closest("[data-hw-layer]");
+    if (row) hwSelectLayer(Number(row.dataset.hwLayer));
+  });
+  $("#hwComps").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-hw-comp]");
+    if (row) hwSelectComp(row.dataset.hwComp);
+  });
+  $("#hwNets").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-hw-net]");
+    if (row) hwSelectNet(row.dataset.hwNet);
+  });
+  $("#btnHwAllLayers").addEventListener("click", () => {
+    S.hw.hiddenLayers.clear();
+    hwApplyLayerVisibility();
+    hwRenderLayers();
+  });
+  $("#btnHwNoLayers").addEventListener("click", () => {
+    const st = S.hw.state;
+    if (!st) return;
+    for (const l of st.layers || []) S.hw.hiddenLayers.add(String(l.id));
+    hwApplyLayerVisibility();
+    hwRenderLayers();
+  });
+
+  $("#btnHwPreview").addEventListener("click", () => { S.hw.mode = "preview"; hwShowMode(); });
+  $("#btnHwVector").addEventListener("click", () => { S.hw.mode = "vector"; hwShowMode(); });
+  $("#btnHwFit").addEventListener("click", () => { S.hw.zoom = 1; hwApplyZoom(); });
+  $("#btnHwZoomIn").addEventListener("click", () => hwSetZoom(S.hw.zoom * 1.25));
+  $("#btnHwZoomOut").addEventListener("click", () => hwSetZoom(S.hw.zoom / 1.25));
+  $("#btnHwZoomReset").addEventListener("click", () => { S.hw.zoom = 1; hwApplyZoom(); });
+
+  $("#hwStage").addEventListener("click", (e) => {
+    if (!S.hw.state) return;
+    const comp = e.target.closest("[data-comp]");
+    if (comp && comp.getAttribute("data-comp")) { hwSelectComp(comp.getAttribute("data-comp")); return; }
+    const net = e.target.closest("[data-net]");
+    if (net && net.getAttribute("data-net")) { hwSelectNet(net.getAttribute("data-net")); return; }
+    hwClearSelection(false);
+  });
+  $("#hwStage").addEventListener("wheel", (e) => {
+    if (!e.ctrlKey || !S.hw.state) return;
+    e.preventDefault();
+    hwSetZoom(S.hw.zoom * (e.deltaY < 0 ? 1.12 : 0.89));
+  }, { passive: false });
+}
+
+/* ============================ firmware scan ============================ */
+function openFwScan() {
+  const cur = ($("#filePath").value || "").trim();
+  if (cur) $("#fwPath").value = cur;
+  setWorkspace("firmware");
+}
+function fwSetBusy(task) {
+  S.fwBusy = !!task;
+  $("#btnFwGo").disabled = !!task;
+  $("#btnFwDeep").disabled = !!task;
+  $("#btnFwStrings").disabled = !!task;
+  const depth = $("#fwDepth");
+  if (depth) depth.disabled = !!task;
+  $("#btnFwGo").textContent = task === "scan" ? "扫描中…" : "扫描";
+  $("#btnFwDeep").textContent = task === "deep" ? "深度扫描中…" : "深度扫描";
+  $("#btnFwStrings").textContent = task === "strings" ? "提取中…" : "提取字符串";
+}
+function fwRenderHits() {
+  const hits = S.fwHits || [];
+  $("#fwResults").innerHTML = hits.map((h, i) => {
+    const extra = [];
+    if (h.kind === "uimage") extra.push(`<button class="ghost small" data-fw="${i}" data-act="uimage">头部</button>`);
+    if (h.kind === "dtb") extra.push(`<button class="ghost small" data-fw="${i}" data-act="dtb">设备树</button>`);
+    if (["elf", "pe"].includes(h.kind)) extra.push(`<button class="ghost small" data-fw="${i}" data-act="open">载入</button>`);
+    const tag = h.src === "binwalk" ? `<span class="fwtag" title="binwalk 魔数库命中">BW</span>` : "";
+    return `<div class="fwrow">
+      <span class="mono">${hx(h.offset)}</span>
+      <span title="${esc(h.title || "")}">${tag}${esc(h.label)}</span>
+      <span class="dim">${h.size ? fmtSize(h.size) : "-"}</span>
+      <span class="fwbtns">
+        <button class="ghost small" data-fw="${i}" data-act="extract">提取</button>
+        ${extra.join("")}
+      </span>
+    </div>`;
+  }).join("") || `<div class="panehint">未发现已知固件特征</div>`;
+}
+async function runFwScan() {
+  if (S.fwBusy) return;
+  const path = $("#fwPath").value.trim().replace(/^"|"$/g, "");
+  if (!path) { toast("请输入固件路径", "error"); return; }
+  fwSetBusy("scan");
+  $("#fwSummary").textContent = "扫描中…";
+  $("#fwResults").innerHTML = "";
+  try {
+    const r = await api("/api/fw/scan", { method: "POST", body: { path } });
+    S.fwPath = r.path;
+    S.fwHitsPath = r.path;
+    S.fwHits = r.hits || [];
+    const flags = [];
+    if (r.truncated) flags.push(`仅扫描前 ${fmtSize(r.scanned)}`);
+    if (r.hit_truncated) flags.push("命中过多，已截断");
+    $("#fwSummary").textContent =
+      `${fmtSize(r.file_size)} · 熵 ${r.entropy} · ${r.hits.length} 个特征` +
+      (flags.length ? " · " + flags.join("；") : "");
+    fwRenderHits();
+    fwSetText("", r.hits.length
+      ? "点击结果行的“提取 / 头部 / 设备树 / 载入”查看详情，或点右上“提取字符串”"
+      : "未发现已知特征；可试“深度扫描”（binwalk 魔数库）或“提取字符串”");
+  } catch (e) {
+    $("#fwSummary").textContent = "";
+    toast(e.message, "error", 6000);
+  } finally {
+    fwSetBusy("");
+  }
+}
+async function runFwDeep() {
+  if (S.fwBusy) return;
+  const path = $("#fwPath").value.trim().replace(/^"|"$/g, "");
+  if (!path) { toast("请输入固件路径", "error"); return; }
+  const depthSel = $("#fwDepth");
+  const depth = Math.max(0, Number(depthSel && depthSel.value) || 0);
+  fwSetBusy("deep");
+  $("#fwSummary").textContent = "深度扫描中…（binwalk 魔数库）";
+  try {
+    const r = await api("/api/fw/deep", {
+      method: "POST", body: { path, offset: 0, size: depth, max_hits: 400 },
+    });
+    S.fwPath = r.path;
+    if (S.fwHitsPath !== r.path) {
+      S.fwHits = [];
+      S.fwHitsPath = r.path;
+    }
+    const index = new Map(S.fwHits.map((h, i) => [`${h.offset}:${h.kind}`, i]));
+    let added = 0, enriched = 0;
+    for (const h of (r.hits || [])) {
+      const k = `${h.offset}:${h.kind}`;
+      const i = index.get(k);
+      if (i !== undefined) {
+        const cur = S.fwHits[i];
+        let changed = false;
+        if (h.src === "binwalk" && cur.src !== "binwalk") { cur.src = "binwalk"; changed = true; }
+        if (!cur.size && h.size) { cur.size = h.size; changed = true; }
+        if (h.label && h.label !== cur.label && !cur.title) { cur.title = h.label; changed = true; }
+        if (changed) enriched++;
+        continue;
+      }
+      index.set(k, S.fwHits.length);
+      S.fwHits.push(h);
+      added++;
+    }
+    S.fwHits.sort((a, b) => a.offset - b.offset || String(a.kind).localeCompare(String(b.kind)));
+    fwRenderHits();
+    const flags = [`新增 ${added} 个`];
+    if (enriched) flags.push(`补全 ${enriched} 个`);
+    if (r.cached) flags.push("缓存命中");
+    if (r.truncated) flags.push(`仅扫描 ${fmtSize(r.scanned)}`);
+    if (r.hit_truncated) flags.push("命中过多，已截断");
+    $("#fwSummary").textContent =
+      `${fmtSize(r.file_size)} · 深度扫描 ${fmtSize(r.scanned_bytes)} · ` +
+      `${r.engine}（${r.signatures} 签名）· ${r.elapsed}s · ${flags.join(" · ")}`;
+    fwSetText("", "BW 标记为 binwalk 深度扫描命中；点“提取”可解包 tar/zip/cpio 或剥出压缩负载");
+  } catch (e) {
+    $("#fwSummary").textContent = "";
+    toast(e.message, "error", 7000);
+  } finally {
+    fwSetBusy("");
+  }
+}
+async function fwExtract(h) {
+  try {
+    const r = await api("/api/fw/extract", {
+      method: "POST",
+      body: { path: S.fwPath, offset: h.offset, kind: h.kind, size: h.size || 0 },
+    });
+    const what = r.dir
+      ? `已解包 ${r.files} 个文件，共 ${fmtSize(r.size)}`
+      : `已提取 ${fmtSize(r.size)}`;
+    const extra = r.note ? `（${r.note}）` : "";
+    toast(`${what}${extra} → ${r.path}`, "ok", 8000);
+    return r;
+  } catch (e) {
+    toast(e.message, "error", 7000);
+    return null;
+  }
+}
+function fwSetText(text, info) {
+  S.fwText = text || "";
+  const box = $("#fwText");
+  box.textContent = S.fwText;
+  box.scrollTop = 0;
+  $("#fwTextInfo").textContent = info || "";
+}
+async function fwShowUimage(h) {
+  try {
+    const r = await api("/api/fw/uimage", { method: "POST", body: { path: S.fwPath, offset: h.offset } });
+    const ok = (v) => v === true ? "✔ 通过" : v === false ? "✘ 不匹配" : "未校验";
+    const lines = [
+      `uImage @ 0x${h.offset.toString(16)}`,
+      `名称: ${r.name || "(未命名)"}`,
+      `系统: ${r.os}    架构: ${r.arch}`,
+      `类型: ${r.type}    压缩: ${r.comp}`,
+      `装载地址: 0x${r.load.toString(16)}    入口地址: 0x${r.entry.toString(16)}`,
+      `数据大小: ${fmtSize(r.size)}（文件内可用 ${fmtSize(r.data_available)}）`,
+      `创建时间: ${r.time || "-"}`,
+      `头部 CRC: ${r.hcrc}  ${ok(r.hcrc_ok)}`,
+      `数据 CRC: ${r.dcrc}  ${ok(r.dcrc_ok)}`,
+      "",
+      "提示: 用“提取”可剥出 uImage 负载；若为压缩内核，可在提取后按 gzip/xz 等再次扫描。",
+    ];
+    fwSetText(lines.join("\n"), `uImage · ${r.type}`);
+  } catch (e) { toast(e.message, "error", 6000); }
+}
+async function fwShowDtb(h) {
+  try {
+    const r = await api("/api/fw/dtb", { method: "POST", body: { path: S.fwPath, offset: h.offset } });
+    fwSetText(r.text, `设备树 · ${r.lines} 行 · ${fmtSize(r.size)}`);
+  } catch (e) { toast(e.message, "error", 6000); }
+}
+async function fwShowStrings() {
+  if (S.fwBusy) return;
+  const path = ($("#fwPath").value.trim() || S.fwPath || "").replace(/^"|"$/g, "");
+  if (!path) { toast("请输入固件路径", "error"); return; }
+  fwSetBusy("strings");
+  $("#fwTextInfo").textContent = "提取字符串…";
+  try {
+    const r = await api("/api/fw/strings", {
+      method: "POST", body: { path, offset: 0, size: 0, min_len: 4, max: 3000 },
+    });
+    const text = (r.strings || []).map((s) => `0x${s.offset.toString(16).padStart(8, "0")}  [${s.enc}]  ${s.text}`).join("\n");
+    fwSetText(text, `字符串 ${r.strings.length} 条 · 扫描 ${fmtSize(r.scanned)}${r.truncated ? " · 已截断" : ""}`);
+  } catch (e) {
+    $("#fwTextInfo").textContent = "";
+    toast(e.message, "error", 6000);
+  } finally {
+    fwSetBusy("");
+  }
+}
+async function fwSaveText() {
+  if (!S.fwText) { toast("当前没有可导出的详情文本", "error"); return; }
+  const base = basename(S.fwPath || $("#fwPath").value || "firmware").replace(/[^\w.-]/g, "_");
+  try {
+    const r = await api("/api/export", { method: "POST", body: { name: base + "_detail.txt", text: S.fwText } });
+    toast(`已导出 → ${r.path}`, "ok", 7000);
+  } catch (e) { toast(e.message, "error"); }
+}
+
+/* ============================ attach process ============================ */
+let procs = [];
+async function openAttach() {
+  openModal("attachModal");
+  $("#procFilter").value = "";
+  await loadProcs();
+}
+async function loadProcs() {
+  $("#procList").innerHTML = `<div class="panehint">读取进程列表…</div>`;
+  try {
+    const r = await api("/api/proc/list");
+    procs = r.processes || [];
+    renderProcs();
+  } catch (e) {
+    $("#procList").innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
+  }
+}
+function renderProcs() {
+  const f = $("#procFilter").value.trim().toLowerCase();
+  const arr = procs.filter((p) => !f || p.name.toLowerCase().includes(f) || String(p.pid).includes(f));
+  $("#procList").innerHTML = arr.slice(0, 1000).map((p) => `
+    <div class="bitem proc-item" data-pid="${p.pid}" title="附加到 ${esc(p.name)} (${p.pid})">
+      <span class="bname">${esc(p.name)}</span><span class="ppid">${p.pid}</span>
+    </div>`).join("") || `<div class="panehint">没有匹配的进程</div>`;
+}
+
+/* ============================ analysis agent ============================ */
+const AG_QUICK_PROMPTS = {
+  overview: "先快速了解这个程序：架构、保护属性、可疑导入、候选校验函数和关注字符串，再给出下一步建议。",
+  verify: "定位负责校验/注册/口令的函数，反编译它，用证据（地址+代码片段）解释关键逻辑，并说明怎样满足校验条件。",
+  pwn: "评估这个目标的利用面：检查危险导入、可疑字符串、可执行段和可用 gadget，给出漏洞利用 / pwn 路线。",
+  debug: "结合当前调试状态解释程序停在哪里、关键寄存器和栈帧是什么含义，并给出下一步断点或步进验证计划。",
+  report: "把目前的分析结论整理成中文报告，用 save_report 保存到报告目录，文件名以目标名开头。",
+};
+const AG_TOOL_LABEL = {
+  recon: "总体侦察", list_functions: "函数列表", decompile: "反编译", disasm: "反汇编",
+  pseudo: "伪 C", xrefs: "交叉引用", relations: "调用关系", strings_search: "字符串搜索",
+  imports_info: "导入表", segments_info: "段信息", read_hex: "读字节", search_bytes: "字节搜索",
+  find_gadgets: "ROP gadget", dbg_status: "调试状态", dbg_eval: "表达式求值", dbg_mem: "读内存",
+  dbg_break: "断点", dbg_run: "运行", dbg_continue: "继续", dbg_step: "单步",
+  dbg_mem_write: "写内存", rename_symbol: "重命名", add_comment: "注释", patch_bytes: "字节补丁",
+  hw_open: "打开硬件", hw_info: "板卡概况", hw_components: "PCB 元件", hw_nets: "PCB 网络",
+  hw_layers: "PCB 图层", hw_query: "PCB 图元查询",
+  mcp_status: "MCP 状态", mcp_tools: "MCP 工具", mcp_call: "调用 MCP",
+  save_report: "保存报告",
+};
+function agToolLabel(name) { return AG_TOOL_LABEL[name] || name || "?"; }
+const AG_PRESETS = {
+  deepseek: { base: "https://api.deepseek.com/v1", model: "deepseek-chat",
+    help: "DeepSeek：platform.deepseek.com → API keys 创建，复制 sk- 开头的 Key。" },
+  dashscope: { base: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus",
+    help: "通义千问：bailian.console.aliyun.com 开通百炼后创建 API Key。" },
+  kimi: { base: "https://api.moonshot.cn/v1", model: "kimi-latest",
+    help: "Kimi：platform.moonshot.cn → API Key 管理 创建。" },
+  zhipu: { base: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash",
+    help: "智谱：open.bigmodel.cn → API Keys 创建（glm-4-flash 有免费额度）。" },
+  openai: { base: "https://api.openai.com/v1", model: "gpt-4o-mini",
+    help: "OpenAI：platform.openai.com → API keys 创建（需要能直连）。" },
+  ollama: { base: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:7b", key: "ollama",
+    keyPlaceholder: "本地 Ollama 不校验 Key，填 ollama 占位",
+    help: "本地 Ollama：先 ollama serve，再 ollama pull qwen2.5-coder:7b；全程不出本机。" },
+  custom: { help: "任何 OpenAI 兼容接口：base_url 填到 /v1（或 /v4），模型名按服务商文档填。" },
+};
+
+const AG_EMPTY_HTML = `<div class="agempty">
+  <h2>分析助手</h2>
+  <p>这是 TakeApart 自带的逆向 / pwn 助手：像人一样<b>分步调用工具</b>——反汇编、反编译、交叉引用、gadget 扫描、GDB 调试、补丁——每条结论都要求给出地址或数据证据。</p>
+  <p>要接入自己的大模型：点下面的按钮（或右上角 <b>大脑设置</b>）→ 选服务商预设 → 粘贴 API Key → <b>测试连接</b> → 保存。Key 只保存在本机 <code>data/config.json</code>，不会上传。</p>
+  <p>不想用云端：在同一处选 <b>本地内置小模型</b>，一键下载 llama.cpp + Qwen2.5-0.5B（约 0.5GB，仅首次），之后纯 CPU、全程离线。</p>
+  <div class="agcta"><button class="small" data-agsettings>填写 API Key / 选择模型</button>
+  <span class="dim small">支持 DeepSeek / 通义 / Kimi / 智谱 / OpenAI / 本地 Ollama / 本地内置小模型</span></div>
+  <p>不配置大模型也能用：点右上角 <b>快速剖析</b>，直接跑内置的确定性流程，生成保护属性 / 候选函数 / 危险导入报告。</p>
+  <p>写操作（补丁、内存写、断点、运行、重命名）默认需要你在右侧确认。</p>
+</div>`;
+
+function agCtxText() {
+  const bits = [];
+  if (S.meta) bits.push(`${basename(S.meta.path)} · ${S.meta.proc || "?"}/${S.meta.bits || "?"} 位`);
+  else bits.push("未打开目标（可去静态分析页打开）");
+  if (S.debug && S.debug.active) bits.push(`调试 ${S.debug.stopped ? "暂停中" : "运行中"}`);
+  if (S.curEA) bits.push(`选中 ${hx(S.curEA)}`);
+  return bits.join(" · ");
+}
+
+function agPlain(escaped) {
+  return escaped.split("\n").map((line) => {
+    const h = /^(#{1,3})\s+(.*)$/.exec(line);
+    if (h) return `<span class="agmh${h[1].length}">${h[2]}</span>`;
+    if (/^[-*]\s+/.test(line)) line = line.replace(/^[-*]\s+/, "• ");
+    return line.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
+      .replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  }).join("\n");
+}
+
+function agRich(text) {
+  const raw = String(text ?? "");
+  const re = /```([^\n`]*)\n?([\s\S]*?)```/g;
+  let out = "", last = 0, m;
+  while ((m = re.exec(raw)) !== null) {
+    out += agPlain(esc(raw.slice(last, m.index)));
+    out += `<pre class="agcode">${esc(m[2])}</pre>`;
+    last = re.lastIndex;
+  }
+  out += agPlain(esc(raw.slice(last)));
+  return out;
+}
+
+function agClearChat(showHint = true) {
+  $("#agChat").innerHTML = showHint ? AG_EMPTY_HTML : "";
+}
+
+function agAppend(ev) {
+  const box = $("#agChat");
+  const empty = box.querySelector(".agempty");
+  if (empty) empty.remove();
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 48;
+  if (ev.kind === "tool") {
+    const details = document.createElement("details");
+    details.className = "agtool";
+    if (!ev.ok && !ev.denied) details.open = true;
+    const args = ev.args && Object.keys(ev.args).length ? JSON.stringify(ev.args) : "";
+    const shortArgs = args.length > 90 ? args.slice(0, 90) + "…" : args;
+    const status = ev.denied
+      ? '<span class="agtdeny">已拒绝</span>'
+      : `<span class="${ev.ok ? "agtok" : "agterr"}">${ev.ok ? "成功" : "失败"}</span>`;
+    details.innerHTML = `
+      <summary>
+        <span class="agtn">${esc(agToolLabel(ev.name))}</span>
+        <span class="agtcmd">${esc(ev.name || "")}</span>
+        ${shortArgs ? `<span class="agtd">${esc(shortArgs)}</span>` : ""}
+        <span class="grow"></span>
+        <span class="agtd">${esc(ev.dur != null ? ev.dur + "s" : "")}</span>
+        ${status}
+      </summary>
+      <div class="agtbody">
+        ${args ? `<div class="agsec">参数</div><pre>${esc(JSON.stringify(ev.args, null, 1))}</pre>` : ""}
+        <div class="agsec">结果</div>
+        <pre>${esc(ev.text || "")}</pre>
+      </div>`;
+    box.appendChild(details);
+  } else {
+    const who = { user: "你", assistant: ev.source === "quick" ? "快速剖析" : "助手", error: "错误", note: "系统" }[ev.kind] || ev.kind;
+    const el = document.createElement("div");
+    el.className = "agmsg " + (ev.kind || "note");
+    const body = ev.kind === "assistant" ? agRich(ev.text || "") : esc(ev.text || "");
+    el.innerHTML = `<div class="agwho">${esc(who)}${ev.ts ? " · " + esc(ev.ts) : ""}</div>
+      <div class="agbubble">${body}</div>`;
+    box.appendChild(el);
+  }
+  if (atBottom || ev.kind === "user") box.scrollTop = box.scrollHeight;
+}
+
+function renderAgentBrain(b) {
+  if (!b) return;
+  S.agent.brain = b;
+  const chip = $("#agBrain");
+  let cls = "chip ", txt = "未配置";
+  if (b.provider === "mock") { cls += "busy"; txt = "模拟后端"; }
+  else if (b.provider === "local") {
+    cls += b.configured ? "ok" : "err";
+    txt = b.configured ? "本地小模型" : "本地未就绪";
+  }
+  else if (b.configured) { cls += "ok"; txt = b.provider === "cli" ? "CLI 大脑" : "API 大脑"; }
+  else cls += "err";
+  chip.className = cls;
+  chip.textContent = txt;
+  chip.title = b.configured ? "点击修改大脑设置" : "点击配置大脑";
+  $("#agBrainText").textContent = b.configured ? b.label : (b.hint || "");
+}
+
+function agInfoRow(k, v) {
+  return `<div class="agi"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`;
+}
+
+function renderAgentInfo(st) {
+  const c = st.config || {};
+  const brain = st.brain || {};
+  const target = S.meta ? basename(S.meta.path) : "未打开";
+  let stateTxt = st.running ? `执行中 · 第 ${st.steps || 1} 步` : "空闲";
+  if (st.pending) stateTxt = "等待你确认操作";
+  $("#agInfo").innerHTML = [
+    agInfoRow("目标", target),
+    agInfoRow("大脑", brain.label || "?"),
+    agInfoRow("状态", stateTxt),
+    agInfoRow("写操作", c.confirm_writes ? "需要确认" : "自动执行"),
+    agInfoRow("步数上限", String(c.max_steps || "?")),
+  ].join("");
+  if (!st.has_static) {
+    $("#agInfo").innerHTML += `<div class="agi"><span class="k">提示</span><span class="v" style="color:var(--orange)">先在静态分析页打开目标，工具才有对象可分析</span></div>`;
+  }
+}
+
+function agPendingDesc(name, a) {
+  a = a || {};
+  const q = (v) => `<code>${esc(v ?? "")}</code>`;
+  switch (name) {
+    case "dbg_run": {
+      const extra = [];
+      if (a.args) extra.push(`参数 ${q(a.args)}`);
+      if (a.stdin) extra.push(`stdin 文件 ${q(a.stdin)}`);
+      return "运行目标程序（停在 main）" + (extra.length ? "：" + extra.join("，") : "");
+    }
+    case "dbg_break": return `在 ${q(a.spec || "?")} 设置断点`;
+    case "dbg_continue": return "继续运行到下一个断点或退出";
+    case "dbg_step": return ({ in: "单步进入函数", over: "单步步过", out: "跳出当前函数" }[a.mode] || "单步执行");
+    case "dbg_mem_write": return `向 ${q(a.addr || "?")} 写入字节 ${q(a.data || "?")}`;
+    case "rename_symbol": return `把 ${q(a.target || "?")} 重命名为 ${q(a.name || "?")}（写入分析数据库）`;
+    case "add_comment": return `在 ${q(a.target || "?")} 写注释：${q(a.text || "")}`;
+    case "patch_bytes":
+      return `在静态地址 ${q(a.ea || "?")} 写入字节 ${q(a.bytes || "?")}` +
+        (a.file ? "，并生成 .patched 副本" : "（写入分析数据库）");
+    default: return "";
+  }
+}
+
+function renderAgentPending() {
+  const card = $("#agPendCard"), box = $("#agPend");
+  const p = S.agent.pending;
+  card.classList.toggle("hidden", !p);
+  if (!p) { box.innerHTML = ""; return; }
+  const desc = agPendingDesc(p.name, p.args);
+  box.innerHTML = `
+    <div>助手请求执行 <b>${esc(agToolLabel(p.name))}</b> <span class="dim">（${esc(p.ts || "")}）</span></div>
+    ${desc ? `<div class="agpsum">${desc}</div>` : ""}
+    <details class="agraw"><summary>查看原始参数</summary><pre>${esc(JSON.stringify(p.args || {}, null, 1))}</pre></details>
+    <div class="agpbtns">
+      <button id="btnAgAllow" class="small">允许</button>
+      <button id="btnAgDeny" class="ghost danger small">拒绝</button>
+    </div>`;
+  $("#btnAgAllow").onclick = () => agApprove(true);
+  $("#btnAgDeny").onclick = () => agApprove(false);
+}
+
+function renderAgentThinking(st) {
+  const box = $("#agChat");
+  let el = $("#agThink");
+  if (!st.running) { if (el) el.remove(); return; }
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 48;
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "agThink";
+    el.className = "agthink";
+  }
+  const txt = st.pending
+    ? `已暂停：等待你确认「${agToolLabel(st.pending.name)}」…`
+    : `助手正在执行第 ${st.steps || 1} 步…`;
+  el.innerHTML = `<span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="txt">${esc(txt)}</span>`;
+  box.appendChild(el);
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+function renderAgentTools(tools) {
+  if (!tools) return;
+  const sig = tools.map((t) => t.name + (t.write ? "*" : "")).join(",");
+  if (sig === S.agent.toolSig) return;
+  S.agent.toolSig = sig;
+  const writes = tools.filter((t) => t.write).length;
+  $("#agToolCount").textContent = `共 ${tools.length} 个 · 写操作 ${writes} 个`;
+  $("#agTools").innerHTML = tools.map((t) => `
+    <div class="agtoolrow" title="${esc(t.desc)}">
+      <span class="n">${esc(t.name)}</span>${t.write ? '<span class="w">写</span>' : ""}
+      <span class="d">${esc(t.desc)}</span>
+    </div>`).join("");
+}
+
+function applyAgentState(st) {
+  if (!st) return;
+  if (st.seq < S.agent.since) { agClearChat(true); S.agent.since = 0; }
+  for (const ev of st.events || []) {
+    if (Number(ev.seq) <= S.agent.since) continue;
+    agAppend(ev);
+  }
+  S.agent.since = st.seq || 0;
+  S.agent.running = !!st.running;
+  S.agent.pending = st.pending || null;
+  if (st.config) S.agent.cfg = st.config;
+  renderAgentBrain(st.brain);
+  if (st.local) agRenderLocal(st.local);
+  renderAgentInfo(st);
+  renderAgentPending();
+  renderAgentTools(st.tools);
+  renderAgentThinking(st);
+  $("#btnAgSend").disabled = S.agent.running;
+  $("#btnAgStop").classList.toggle("hidden", !S.agent.running);
+  const quickBtn = $("#btnAgQuick");
+  quickBtn.disabled = !st.has_static || S.agent.running || S.agent.quickBusy;
+  quickBtn.title = st.has_static
+    ? "不调用大模型，直接跑内置剖析流程"
+    : "先在静态分析页打开目标，快速剖析才有对象";
+  $$("#wsAgent .agquick button").forEach((b) => { b.disabled = !!st.running; });
+  $("#agInput").placeholder = S.agent.running
+    ? "助手正在执行…（可点“停止”中断）"
+    : "例如：找到校验函数，用证据解释逻辑并给出通过条件（Enter 发送，Shift+Enter 换行）";
+  $("#agCtx").textContent = agCtxText();
+}
+
+async function agentPoll() {
+  if (S.agent.polling) return;
+  S.agent.polling = true;
+  try {
+    const st = await api(`/api/agent/state?since=${S.agent.since || 0}`);
+    applyAgentState(st);
+  } catch (e) {
+    /* polling must stay silent */
+  } finally {
+    S.agent.polling = false;
+  }
+}
+
+async function agentLoadConfig() {
+  try {
+    const r = await api("/api/agent/config");
+    S.agent.cfg = r.config;
+    renderAgentBrain(r.brain);
+  } catch (e) { /* ignore */ }
+}
+
+function agMissingBrainTip() {
+  const p = (S.agent.cfg || {}).provider;
+  if (p === "local") {
+    return "本地模型还没下载：已打开“大脑设置”，点“下载并启动”（约 0.5GB，仅首次）";
+  }
+  return "还没配置大模型，已打开“大脑设置”：选预设、填 API Key、测试连接后保存";
+}
+
+async function agSendText(text) {
+  text = (text || "").trim();
+  if (!text) return;
+  if (S.agent.running) { toast("助手正在执行，先停止或等待完成", "error"); return; }
+  if (S.agent.brain && !S.agent.brain.configured) {
+    toast(agMissingBrainTip(), "error", 6500);
+    agentOpenSettings();
+    return;
+  }
+  try {
+    await api("/api/agent/chat", {
+      method: "POST",
+      body: {
+        text,
+        addr: S.curEA ? hx(S.curEA) : "",
+        func: S.curFuncName || "",
+        view: S.view || "",
+      },
+    });
+    await agentPoll();
+    $("#agInput").focus();
+  } catch (e) { toast(e.message, "error", 5000); }
+}
+
+function agSend() {
+  if (S.agent.running) { toast("助手正在执行，可点“停止”中断，或等它完成", "error"); return; }
+  if (S.agent.brain && !S.agent.brain.configured) {
+    toast(agMissingBrainTip(), "error", 6500);
+    agentOpenSettings();
+    return;
+  }
+  const input = $("#agInput");
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  agSendText(text);
+}
+
+async function agStop() {
+  try {
+    await api("/api/agent/stop", { method: "POST" });
+    toast("已请求停止", "", 2200);
+    await agentPoll();
+  } catch (e) { toast(e.message, "error"); }
+}
+
+async function agReset() {
+  if (S.agent.running) { toast("助手正在执行，无法清空", "error"); return; }
+  if (!confirm("清空对话与上下文？报告文件不会被删除。")) return;
+  try {
+    await api("/api/agent/reset", { method: "POST" });
+    agClearChat(true);
+    S.agent.since = 0;
+    await agentPoll();
+  } catch (e) { toast(e.message, "error"); }
+}
+
+async function agQuickOverview() {
+  if (S.agent.running) { toast("助手正在执行，稍等后再试", "error"); return; }
+  const btn = $("#btnAgQuick");
+  S.agent.quickBusy = true;
+  btn.disabled = true;
+  btn.textContent = "剖析中…";
+  try {
+    const r = await api("/api/agent/quick", { method: "POST" });
+    toast(`快速剖析完成，报告已保存 → ${r.path}`, "ok", 7000);
+    await agentPoll();
+  } catch (e) {
+    toast(e.message, "error", 7000);
+  } finally {
+    S.agent.quickBusy = false;
+    btn.disabled = false;
+    btn.textContent = "快速剖析";
+    agentPoll();
+  }
+}
+
+async function agApprove(allow) {
+  const p = S.agent.pending;
+  if (!p || S.agent.approving) return;
+  S.agent.approving = true;
+  const allowBtn = $("#btnAgAllow"), denyBtn = $("#btnAgDeny");
+  if (allowBtn) allowBtn.disabled = true;
+  if (denyBtn) denyBtn.disabled = true;
+  try {
+    await api("/api/agent/approve", { method: "POST", body: { id: p.id, approve: allow } });
+    toast(allow ? "已允许，助手继续执行" : "已拒绝该操作", allow ? "ok" : "", 2200);
+    await agentPoll();
+  } catch (e) { toast(e.message, "error"); }
+  finally { S.agent.approving = false; }
+}
+
+function agMatchPreset(baseUrl) {
+  const b = String(baseUrl || "").trim().replace(/\/+$/, "");
+  if (!b) return "deepseek";
+  const hit = Object.keys(AG_PRESETS).find((k) => AG_PRESETS[k].base === b);
+  return hit || "custom";
+}
+
+function agApplyPreset(fill) {
+  const p = AG_PRESETS[$("#agPreset").value];
+  const keyInput = $("#agApiKey");
+  if (!p) return;
+  if (fill) {
+    if (p.base) $("#agBaseUrl").value = p.base;
+    if (p.model) $("#agModel").value = p.model;
+    const auto = keyInput.dataset.autofill || "";
+    if (p.key) {
+      if (!keyInput.value.trim() || keyInput.value === auto) {
+        keyInput.value = p.key;
+        keyInput.dataset.autofill = p.key;
+      }
+    } else if (auto && keyInput.value === auto) {
+      keyInput.value = "";
+      delete keyInput.dataset.autofill;
+    }
+  }
+  keyInput.placeholder = p.keyPlaceholder ||
+    "留空表示保持不变（只保存在本机 data/config.json）";
+  $("#agKeyHelp").textContent = p.help || "";
+}
+
+function agentOpenSettings() {
+  const c = S.agent.cfg || {};
+  $("#agProvider").value = c.provider || "openai";
+  $("#agBaseUrl").value = c.base_url || "";
+  $("#agModel").value = c.model || "";
+  $("#agApiKey").value = "";
+  delete $("#agApiKey").dataset.autofill;
+  $("#agKeyHint").textContent = c.api_key_set
+    ? `已保存 ${c.api_key_hint || ""}，留空保持不变` : "未保存";
+  $("#btnAgClearKey").classList.toggle("hidden", !c.api_key_set);
+  $("#agPreset").value = agMatchPreset(c.base_url);
+  $("#agCliCmd").value = c.cli_cmd || "";
+  $("#agMaxSteps").value = c.max_steps || 16;
+  $("#agConfirmWrites").checked = c.confirm_writes !== false;
+  $("#agTestMsg").textContent = "";
+  $("#agTestMsg").className = "small";
+  agApplyPreset(false);
+  agToggleProvider();
+  agLocalRefresh();
+  openModal("agentModal");
+}
+
+function agToggleProvider() {
+  const p = $("#agProvider").value;
+  $("#agOpenaiFields").classList.toggle("hidden", p !== "openai");
+  $("#agLocalFields").classList.toggle("hidden", p !== "local");
+  $("#agCliFields").classList.toggle("hidden", p !== "cli");
+  if (p === "local") agLocalRefresh();
+}
+
+function agRenderLocal(st) {
+  const box = $("#agLocalState");
+  if (!box || !st) return;
+  const btn = $("#btnAgLocalPrep"), stop = $("#btnAgLocalStop");
+  const dl = st.download || {};
+  let text;
+  if (dl.active) {
+    text = `正在准备本地模型：${dl.detail || "下载中…"}`;
+  } else if (st.ready && st.running) {
+    text = `已就绪：${st.model || "Qwen2.5-0.5B"}（127.0.0.1:${st.port}，纯 CPU，可离线）`;
+  } else if (st.ready) {
+    text = "已下载，尚未启动；发送消息或点“启动本地模型”即可（首次加载约几秒）";
+  } else if (st.error) {
+    text = `准备失败：${st.error}`;
+  } else {
+    text = `未下载：${st.hint || "约 0.5GB，仅首次"}`;
+  }
+  box.textContent = text;
+  if (btn) {
+    btn.textContent = st.ready ? "启动本地模型" : "下载并启动（约 0.5GB）";
+    btn.disabled = !!dl.active;
+  }
+  if (stop) stop.classList.toggle("hidden", !st.running);
+}
+
+let agLocalTimer = null;
+
+function agLocalWatch(on) {
+  if (agLocalTimer) { clearInterval(agLocalTimer); agLocalTimer = null; }
+  if (!on) return;
+  agLocalTimer = setInterval(async () => {
+    try {
+      const st = await api("/api/agent/local");
+      agRenderLocal(st);
+      if (!(st.download || {}).active) {
+        clearInterval(agLocalTimer);
+        agLocalTimer = null;
+        agentLoadConfig();
+        if (st.ready) toast(st.running ? "本地模型已启动，可直接对话" : "本地模型已下载", "ok", 3500);
+        else if (st.error) toast("本地模型准备失败：" + st.error, "error", 8000);
+      }
+    } catch (e) { /* 轮询保持静默 */ }
+  }, 1500);
+}
+
+async function agLocalRefresh() {
+  try {
+    const st = await api("/api/agent/local");
+    agRenderLocal(st);
+    S.agent.local = st;
+    if ((st.download || {}).active) agLocalWatch(true);
+  } catch (e) { /* ignore */ }
+}
+
+async function agLocalPrepare() {
+  const btn = $("#btnAgLocalPrep");
+  btn.disabled = true;
+  try {
+    const st = await api("/api/agent/local/prepare", { method: "POST" });
+    agRenderLocal(st);
+    S.agent.local = st;
+    agLocalWatch(true);
+  } catch (e) {
+    btn.disabled = false;
+    toast(e.message, "error", 6000);
+  }
+}
+
+async function agLocalStop() {
+  try {
+    const st = await api("/api/agent/local/stop", { method: "POST" });
+    agRenderLocal(st);
+    S.agent.local = st;
+    agentLoadConfig();
+    toast("本地模型已停止", "ok", 2500);
+  } catch (e) { toast(e.message, "error"); }
+}
+
+async function agClearKey() {
+  if (!confirm("删除本机保存的 API Key？之后需要重新填写。")) return;
+  try {
+    const r = await api("/api/agent/config", { method: "POST", body: { clear_key: true } });
+    S.agent.cfg = r.config;
+    renderAgentBrain(r.brain);
+    $("#agKeyHint").textContent = "未保存";
+    $("#btnAgClearKey").classList.add("hidden");
+    $("#agApiKey").value = "";
+    toast("已删除本机保存的 Key", "ok", 2600);
+  } catch (e) { toast(e.message, "error"); }
+}
+
+async function agTestBrain() {
+  const btn = $("#btnAgTest"), msg = $("#agTestMsg");
+  btn.disabled = true;
+  btn.textContent = "测试中…";
+  msg.textContent = "正在请求模型接口…";
+  msg.className = "small";
+  try {
+    const r = await api("/api/agent/test", { method: "POST", body: {
+      provider: $("#agProvider").value,
+      base_url: $("#agBaseUrl").value.trim(),
+      model: $("#agModel").value.trim(),
+      cli_cmd: $("#agCliCmd").value.trim(),
+      api_key: $("#agApiKey").value.trim(),
+    }});
+    msg.textContent = r.detail || (r.ok ? "连接成功" : "测试失败");
+    msg.className = "small " + (r.ok ? "agtestok" : "agtesterr");
+  } catch (e) {
+    msg.textContent = e.message;
+    msg.className = "small agtesterr";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "测试连接";
+  }
+}
+
+async function agSaveSettings() {
+  const steps = parseInt($("#agMaxSteps").value, 10);
+  const body = {
+    provider: $("#agProvider").value,
+    base_url: $("#agBaseUrl").value.trim(),
+    model: $("#agModel").value.trim(),
+    cli_cmd: $("#agCliCmd").value.trim(),
+    api_key: $("#agApiKey").value.trim(),
+    max_steps: Number.isFinite(steps) ? steps : 16,
+    confirm_writes: $("#agConfirmWrites").checked,
+  };
+  try {
+    const r = await api("/api/agent/config", { method: "POST", body });
+    S.agent.cfg = r.config;
+    renderAgentBrain(r.brain);
+    closeModal("agentModal");
+    toast("助手设置已保存（Key 只存在本机 data/config.json）", "ok", 2600);
+  } catch (e) { toast(e.message, "error", 5000); }
+}
+
+function wireAgent() {
+  $("#btnAgSend").addEventListener("click", agSend);
+  $("#agInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      agSend();
+    }
+  });
+  $("#btnAgStop").addEventListener("click", agStop);
+  $("#btnAgReset").addEventListener("click", agReset);
+  $("#btnAgQuick").addEventListener("click", agQuickOverview);
+  $("#btnAgSettings").addEventListener("click", agentOpenSettings);
+  $("#agBrain").addEventListener("click", agentOpenSettings);
+  $("#btnAgTest").addEventListener("click", agTestBrain);
+  $("#btnAgSave").addEventListener("click", agSaveSettings);
+  $("#btnAgClearKey").addEventListener("click", agClearKey);
+  $("#btnAgLocalPrep").addEventListener("click", agLocalPrepare);
+  $("#btnAgLocalStop").addEventListener("click", agLocalStop);
+  $("#agProvider").addEventListener("change", agToggleProvider);
+  $("#agPreset").addEventListener("change", () => agApplyPreset(true));
+  $("#agChat").addEventListener("click", (e) => {
+    if (e.target.closest("[data-agsettings]")) agentOpenSettings();
+  });
+  $("#agMcp").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-mcp-act]");
+    if (b) agMcpAct(b.dataset.mcpName, b.dataset.mcpAct);
+  });
+  $("#btnMcpReload").addEventListener("click", async () => {
+    try {
+      await api("/api/mcp/reload", { method: "POST" });
+      toast("MCP 配置已重新加载", "ok", 2000);
+    } catch (e) { toast(e.message, "error"); }
+    await agMcpRefresh();
+  });
+  $("#agentModal").addEventListener("click", (e) => {
+    if (e.target.id === "agentModal" || e.target.dataset.close) closeModal("agentModal");
+  });
+  $("#wsAgent .agquick").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-agq]");
+    if (!b) return;
+    if (!S.meta && b.dataset.agq !== "report") {
+      toast("先在静态分析页打开一个目标", "error");
+      return;
+    }
+    if (S.agent.running) { toast("助手正在执行…", "error"); return; }
+    agSendText(AG_QUICK_PROMPTS[b.dataset.agq] || "");
+  });
+  agClearChat(true);
+  agMcpRefresh();
+}
+
+/* ============================ MCP / REA ============================ */
+function agMcpChip(status) {
+  const map = {
+    ready: ["已就绪", "ok"], starting: ["启动中", "busy"],
+    error: ["错误", "err"], stopped: ["未启动", "gray"],
+  };
+  const [txt, cls] = map[status] || [status || "未知", "gray"];
+  return `<span class="chip ${cls}">${esc(txt)}</span>`;
+}
+
+function renderMcp() {
+  const box = $("#agMcp");
+  if (!box) return;
+  const data = S.agent.mcp;
+  if (!data) {
+    box.innerHTML = `<div class="panehint">读取 MCP 状态中…</div>`;
+    return;
+  }
+  const servers = data.servers || [];
+  let tools = 0;
+  servers.forEach((s) => { if (s.status === "ready") tools += s.tool_count || 0; });
+  $("#agMcpCount").textContent = servers.length ? `${servers.length} 个服务 · ${tools} 个工具` : "";
+  box.innerHTML = servers.map((s) => {
+    const name = s.name || "?";
+    const canStart = ["stopped", "error"].includes(s.status);
+    const btn = s.status === "ready"
+      ? `<button class="ghost small" data-mcp-act="stop" data-mcp-name="${esc(name)}">停止</button>`
+      : `<button class="ghost small" data-mcp-act="start" data-mcp-name="${esc(name)}" ${s.status === "starting" || S.agent.mcpBusy ? "disabled" : ""}>启动</button>`;
+    const hint = s.hint ? `<div class="mcperr">${esc(s.hint)}</div>` : "";
+    const err = s.error && s.status === "error" ? `<div class="mcperr">${esc(s.error)}</div>` : "";
+    const note = s.note ? `<div class="mcpnote">${esc(s.note)}</div>` : "";
+    const names = (s.tools || []).slice(0, 12).map((t) => t.name).join("、");
+    const toolLine = s.status === "ready"
+      ? `<div class="mcptools" title="${esc(names)}">工具 ${s.tool_count || 0}：${esc(names)}${(s.tool_count || 0) > 12 ? " …" : ""}</div>`
+      : "";
+    return `<div class="mcprow">
+      <div class="mcptop">
+        <span class="mcpname">${esc(name)}</span>
+        ${agMcpChip(s.status)}
+        <span class="mcpbtns">${btn}</span>
+      </div>
+      ${note}${hint}${err}${toolLine}
+    </div>`;
+  }).join("") || `<div class="panehint">data/mcp.json 里没有启用的服务</div>`;
+}
+
+async function agMcpRefresh() {
+  try {
+    S.agent.mcp = await api("/api/mcp/status");
+  } catch (e) {
+    S.agent.mcp = { servers: [], error: e.message };
+  }
+  renderMcp();
+}
+
+async function agMcpAct(name, act) {
+  if (S.agent.mcpBusy) return;
+  S.agent.mcpBusy = true;
+  renderMcp();
+  const isStart = act === "start";
+  toast(isStart ? `正在启动 MCP：${name}（npx 首次下载可能较慢）` : `正在停止 ${name}`, "", 4000);
+  try {
+    await api(isStart ? "/api/mcp/start" : "/api/mcp/stop", {
+      method: "POST", body: { name },
+    });
+    toast(isStart ? `${name} 已就绪` : `${name} 已停止`, isStart ? "ok" : "", 2200);
+  } catch (e) {
+    toast(e.message, "error", 8000);
+  } finally {
+    S.agent.mcpBusy = false;
+    await agMcpRefresh();
+  }
+}
+
+/* ============================ modal helpers ============================ */
+function openModal(id) { $("#" + id).classList.remove("hidden"); }
+function closeModal(id) { $("#" + id).classList.add("hidden"); }
+
+/* ============================ init ============================ */
+(async function init() {
+  wireTabs();
+  wireEvents();
+  wireBrowse();
+  try {
+    const h = await api("/api/health");
+    S.settings = h.settings || {};
+    updateGdbLabel();
+    $("#dbgRemote").value = S.settings.remote || "";
+    if (S.settings.last_path) $("#filePath").value = S.settings.last_path;
+  } catch (e) {
+    toast("无法连接后端: " + e.message, "error", 8000);
+  }
+  try {
+    const st = await api("/api/static/status");
+    if (st.job && st.job.state === "running") { setOpenBusy(true); pollOpenJob().catch((e) => { setOpenBusy(false); toast(e.message, "error"); }); }
+    else if (st.meta) await onOpened(st.meta);
+  } catch (e) { /* ignore */ }
+  try {
+    const hs = await api("/api/hw/state");
+    if (hs.open) {
+      S.hw.state = hs;
+      S.hw.mode = hs.has_preview ? "preview" : "vector";
+      $("#hwPath").value = hs.path || "";
+      await hwRenderAll(hs);
+    }
+  } catch (e) { /* ignore */ }
+  await refreshDebug(true);
+  agentLoadConfig();
+  setInterval(() => {
+    if (S.polling) return;
+    if (!S.debug.active && !$("#wsDebug").classList.contains("active")) return;
+    S.polling = true;
+    refreshDebug(false).finally(() => { S.polling = false; });
+  }, 900);
+  setInterval(() => {
+    const active = $("#wsAgent").classList.contains("active");
+    if (!active && !S.agent.running && !S.agent.pending) return;
+    agentPoll();
+  }, 900);
+})();

@@ -1,0 +1,1457 @@
+"""离线硬件文件分析：Altium Designer .SchDoc / .PcbDoc。
+
+只用项目内 vendored olefile 读取 OLE 复合文档，二进制记录布局参考
+Altium 公开格式与社区逆向资料自行实现；不依赖 Altium、KiCad 或任何外部程序。
+"""
+
+import io
+import math
+import os
+import re
+import struct
+import zlib
+from pathlib import Path
+
+from ._vendor.olefile import OleFileIO
+
+MIL_MM = 0.0254
+BMIL_MM = MIL_MM / 10000.0
+SCH_UNIT_MM = 0.254
+
+PCB_LAYER_COLORS = {
+    1: "#d95f5f", 2: "#b07a4a", 3: "#b07a4a", 4: "#b07a4a", 5: "#b07a4a",
+    6: "#b07a4a", 7: "#b07a4a", 8: "#b07a4a", 9: "#b07a4a", 10: "#b07a4a",
+    11: "#b07a4a", 12: "#b07a4a", 13: "#b07a4a", 14: "#b07a4a", 15: "#b07a4a",
+    16: "#b07a4a", 17: "#b07a4a", 18: "#b07a4a", 19: "#b07a4a", 20: "#b07a4a",
+    21: "#b07a4a", 22: "#b07a4a", 23: "#b07a4a", 24: "#b07a4a", 25: "#b07a4a",
+    26: "#b07a4a", 27: "#b07a4a", 28: "#b07a4a", 29: "#b07a4a", 30: "#b07a4a",
+    31: "#b07a4a",
+    32: "#5f8fd9", 33: "#e8d96a", 34: "#e8d96a", 35: "#b9b9b9", 36: "#b9b9b9",
+    37: "#b07ac8", 38: "#b07ac8", 39: "#7fa7c8", 40: "#7fa7c8", 41: "#7fa7c8",
+    42: "#7fa7c8", 43: "#7fa7c8", 44: "#7fa7c8", 45: "#7fa7c8", 46: "#7fa7c8",
+    47: "#7fa7c8", 48: "#7fa7c8", 49: "#7fa7c8", 50: "#7fa7c8", 51: "#7fa7c8",
+    52: "#7fa7c8", 53: "#7fa7c8", 54: "#7fa7c8", 55: "#8a8a8a", 56: "#d96666",
+    57: "#7d8b8f", 58: "#7d8b8f", 59: "#7d8b8f", 60: "#7d8b8f", 61: "#7d8b8f",
+    62: "#7d8b8f", 63: "#7d8b8f", 64: "#7d8b8f", 65: "#7d8b8f", 66: "#7d8b8f",
+    67: "#7d8b8f", 68: "#7d8b8f", 69: "#7d8b8f", 70: "#7d8b8f", 71: "#7d8b8f",
+    72: "#7d8b8f", 73: "#9a9a9a", 74: "#f0b45a", 75: "#6a6a6a",
+}
+
+PCB_LAYER_KINDS = {
+    1: "copper", 32: "copper", 33: "overlay", 34: "overlay",
+    35: "paste", 36: "paste", 37: "solder", 38: "solder",
+    39: "plane", 40: "plane", 41: "plane", 42: "plane", 43: "plane",
+    44: "plane", 45: "plane", 46: "plane", 47: "plane", 48: "plane",
+    49: "plane", 50: "plane", 51: "plane", 52: "plane", 53: "plane",
+    54: "plane", 55: "guide", 56: "keepout", 73: "drawing", 74: "multi",
+}
+
+DEFAULT_LAYER_NAMES = {
+    1: "Top Layer", 32: "Bottom Layer", 33: "Top Overlay", 34: "Bottom Overlay",
+    35: "Top Paste", 36: "Bottom Paste", 37: "Top Solder", 38: "Bottom Solder",
+    39: "Internal Plane 1", 56: "Keep-Out Layer", 73: "Drill Drawing",
+    74: "Multi-Layer",
+}
+
+
+def _u8(data, off, default=0):
+    return data[off] if 0 <= off < len(data) else default
+
+
+def _i16(data, off, default=0):
+    try:
+        return struct.unpack_from("<h", data, off)[0]
+    except Exception:
+        return default
+
+
+def _u32(data, off, default=0):
+    try:
+        return struct.unpack_from("<I", data, off)[0]
+    except Exception:
+        return default
+
+
+def _i32(data, off, default=0):
+    try:
+        return struct.unpack_from("<i", data, off)[0]
+    except Exception:
+        return default
+
+
+def _f64(data, off, default=0.0):
+    try:
+        return struct.unpack_from("<d", data, off)[0]
+    except Exception:
+        return default
+
+
+def _text(raw):
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    for enc in ("utf-8", "gbk", "cp1252", "latin1"):
+        try:
+            return raw.decode(enc).strip("\x00")
+        except Exception:
+            continue
+    return ""
+
+
+def _btext(raw):
+    """Altium property value：优先 %UTF8% 对应字段，否则按本地编码。"""
+    if not raw:
+        return ""
+    return _text(raw)
+
+
+def _num(value, default=0.0):
+    """解析带单位长度，返回 mm。"""
+    if value is None:
+        return default
+    s = str(value).strip().replace(",", ".")
+    m = re.match(r"^([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*([a-zA-Z\"]*)$", s)
+    if not m:
+        return default
+    try:
+        n = float(m.group(1))
+    except Exception:
+        return default
+    unit = (m.group(2) or "").lower()
+    if unit in ("mm", "millimeter", "millimetre"):
+        return n
+    if unit in ("cm",):
+        return n * 10.0
+    if unit in ("in", "inch", '"'):
+        return n * 25.4
+    if unit in ("um", "µm"):
+        return n / 1000.0
+    # 默认按 mil；裸数字在 Board6 多边形里也是 mil
+    if unit in ("", "mil", "mils"):
+        return n * MIL_MM
+    return n * MIL_MM
+
+
+def _bmil(v):
+    return v * BMIL_MM
+
+
+def _props(text):
+    out = {}
+    for part in str(text).split("|"):
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k = k.strip().upper()
+        if k:
+            out[k] = v.strip()
+    return out
+
+
+def _len_records(data):
+    """4 字节长度前缀 + 属性文本（Board6 / Nets6 / Components6 / Polygons6）。"""
+    pos = 0
+    n = len(data)
+    guard = 0
+    while pos + 4 <= n and guard < 100000:
+        ln = _u32(data, pos)
+        if ln <= 0 or pos + 4 + ln > n + 16:
+            break
+        body = data[pos + 4:pos + 4 + ln]
+        yield _props(_text(body))
+        pos += 4 + ln
+        guard += 1
+
+
+def _type_records(data, wanted=None):
+    """1 字节类型 + 4 字节长度 + 二进制 body（Tracks6/Vias6/Arcs6/Fills6/Texts6）。"""
+    pos = 0
+    n = len(data)
+    guard = 0
+    while pos + 5 <= n and guard < 200000:
+        typ = data[pos]
+        ln = _u32(data, pos + 1)
+        if ln <= 0 or pos + 5 + ln > n + 8:
+            break
+        body = data[pos + 5:pos + 5 + ln]
+        if wanted is None or typ in wanted:
+            yield typ, body
+        pos += 5 + ln
+        guard += 1
+
+
+def _layer_name(board_props, layer_id):
+    name = board_props.get("LAYER%dNAME" % layer_id, "")
+    if name:
+        return name
+    return DEFAULT_LAYER_NAMES.get(layer_id, "Layer %d" % layer_id)
+
+
+def _layer_kind(layer_id):
+    kind = PCB_LAYER_KINDS.get(layer_id)
+    if kind:
+        return kind
+    if 2 <= layer_id <= 31:
+        return "copper"
+    if 39 <= layer_id <= 54:
+        return "plane"
+    if 57 <= layer_id <= 72:
+        return "mechanical"
+    return "other"
+
+
+def _layer_color(layer_id):
+    if layer_id in PCB_LAYER_COLORS:
+        return PCB_LAYER_COLORS[layer_id]
+    if 2 <= layer_id <= 31:
+        return "#b07a4a"
+    if 39 <= layer_id <= 54:
+        return "#7fa7c8"
+    if 57 <= layer_id <= 72:
+        return "#7d8b8f"
+    return "#9aa4a8"
+
+
+def _arc_points(cx, cy, r, start, end, steps=24):
+    delta = (end - start) % 360.0
+    if delta < 0.01:
+        delta = 360.0
+    n = max(2, int(delta / 360.0 * steps) + 1)
+    pts = []
+    for i in range(n + 1):
+        a = math.radians(start + delta * i / n)
+        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+    return pts
+
+
+def _polygon_points(props):
+    pts = []
+    i = 0
+    while ("VX%d" % i) in props and i < 20000:
+        x = _num(props.get("VX%d" % i))
+        y = _num(props.get("VY%d" % i))
+        k = str(props.get("KIND%d" % i, "0")).strip()
+        if k == "1":
+            cx = _num(props.get("CX%d" % i))
+            cy = _num(props.get("CY%d" % i))
+            r = _num(props.get("R%d" % i))
+            sa = _num(props.get("SA%d" % i))
+            ea = _num(props.get("EA%d" % i))
+            if r > 0:
+                pts.extend(_arc_points(cx, cy, r, sa, ea, 16))
+            else:
+                pts.append((x, y))
+        else:
+            pts.append((x, y))
+        i += 1
+    return _dedupe(pts)
+
+
+def _dedupe(points):
+    out = []
+    for p in points:
+        if not out or abs(p[0] - out[-1][0]) > 1e-6 or abs(p[1] - out[-1][1]) > 1e-6:
+            out.append(p)
+    if len(out) > 1 and abs(out[0][0] - out[-1][0]) < 1e-6 and abs(out[0][1] - out[-1][1]) < 1e-6:
+        out.pop()
+    return out
+
+
+def _region_points(body):
+    if len(body) < 22:
+        return [], {}
+    text_len = _u32(body, 18)
+    if text_len <= 0 or 22 + text_len > len(body):
+        return [], {}
+    props = _props(_text(body[22:22 + text_len]))
+    tail = body[22 + text_len:]
+    if len(tail) < 4:
+        return [], props
+    count = _u32(tail, 0)
+    if count > 200000 or len(tail) < 4 + count * 16:
+        return [], props
+    pts = []
+    for i in range(count):
+        x = _f64(tail, 4 + i * 16)
+        y = _f64(tail, 12 + i * 16)
+        pts.append((x / 10000.0 * MIL_MM, y / 10000.0 * MIL_MM))
+    return _dedupe(pts), props
+
+
+def _extract_preview(ole):
+    if not ole.exists("Preview"):
+        return None
+    try:
+        raw = ole.openstream("Preview").read().decode("latin1", "ignore")
+    except Exception:
+        return None
+    vals = {}
+    for line in raw.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            vals[k.strip().lower()] = v.strip()
+    try:
+        w = int(vals.get("largeimagewidth", "0"))
+        h = int(vals.get("largeimageheight", "0"))
+        hexdata = vals.get("largeimage", "")
+        if w <= 0 or h <= 0 or not hexdata:
+            return None
+        data = zlib.decompress(bytes.fromhex(hexdata))
+        need = w * h * 4
+        if len(data) < need:
+            return None
+        rows = []
+        for row in range(h):
+            out = bytearray()
+            base = (h - 1 - row) * w * 4
+            for col in range(w):
+                p = base + col * 4
+                b0, b1, b2 = data[p], data[p + 1], data[p + 2]
+                out.extend((b2, b1, b0))
+            rows.append(bytes(out))
+        return _png_from_rgb(w, h, rows)
+    except Exception:
+        return None
+
+
+def _png_from_rgb(width, height, rows):
+    def chunk(tag, payload):
+        return (struct.pack(">I", len(payload)) + tag + payload +
+                struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
+    raw = b"".join(b"\x00" + r for r in rows)
+    return (b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 6)) +
+            chunk(b"IEND", b""))
+
+
+def _sch_records(stream):
+    data = stream.read()
+    pos = 0
+    n = len(data)
+    while pos + 4 <= n:
+        ln = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+        if ln <= 0 or ln > n - pos:
+            break
+        payload = data[pos:pos + ln]
+        pos += ln
+        yield 0, payload
+
+
+def _sch_props(payload):
+    out = {}
+    utf8 = {}
+    for part in payload.split(b"|"):
+        if not part or b"=" not in part:
+            continue
+        k, v = part.split(b"=", 1)
+        k = _text(k).upper()
+        if not k:
+            continue
+        out[k] = v
+        if k.startswith("%UTF8%"):
+            utf8[k[6:]] = _btext(v)
+    for k, v in utf8.items():
+        out[k] = v.encode("utf-8")
+    return out
+
+
+def _sp(props, key, default=""):
+    value = props.get(key)
+    if value is None:
+        return default
+    if isinstance(value, bytes):
+        value = _text(value)
+    return str(value).rstrip("\x00")
+
+
+def _sint(props, key, default=0):
+    try:
+        return int(float(_sp(props, key, str(default))))
+    except Exception:
+        return default
+
+
+def _sbool(props, key, default=False):
+    v = _sp(props, key).upper()
+    if v in ("T", "TRUE", "1"):
+        return True
+    if v in ("F", "FALSE", "0"):
+        return False
+    return default
+
+
+def _sxy(props, key, frac_key=None):
+    try:
+        v = float(_sp(props, key, "0") or 0)
+    except Exception:
+        v = 0.0
+    if frac_key:
+        try:
+            v += float(_sp(props, frac_key, "0") or 0) / 100000.0
+        except Exception:
+            pass
+    return v * SCH_UNIT_MM
+
+
+class HardwareEngine:
+    def __init__(self, data_dir):
+        self.data_dir = Path(data_dir)
+        self.path = None
+        self.kind = ""
+        self.model = {}
+        self.preview_png = None
+        self.svg_text = ""
+        self.error = ""
+        self._lock = None
+
+    def reset(self):
+        self.path = None
+        self.kind = ""
+        self.model = {}
+        self.preview_png = None
+        self.svg_text = ""
+        self.error = ""
+
+    def open(self, path):
+        p = Path(str(path or "")).expanduser()
+        if not p.is_file():
+            raise RuntimeError("文件不存在：%s" % p)
+        suffix = p.suffix.lower()
+        self.reset()
+        if suffix not in (".schdoc", ".pcbdoc", ".pcblib", ".schlib", ".prjpcb"):
+            raise RuntimeError("暂不支持 %s；请选择 .SchDoc / .PcbDoc / .PcbLib / .PrjPcb" % (suffix or "该类型"))
+        try:
+            if suffix == ".prjpcb":
+                model, preview, svg = self._load_project(p)
+            else:
+                ole = OleFileIO(str(p))
+                try:
+                    streams = {"/".join(x) for x in ole.listdir()}
+                    if suffix in (".pcbdoc", ".pcblib") or any(s.startswith("Pads6/") or s.startswith("Tracks6/") for s in streams):
+                        model = self._load_pcb(p, ole)
+                        preview = None
+                        svg = _render_pcb(model)
+                    elif suffix == ".schdoc" or "FileHeader" in streams:
+                        model, preview, svg = self._load_sch(p, ole)
+                    else:
+                        raise RuntimeError("这是 OLE 文件，但没有找到 Altium 原理图/PCB 数据流")
+                finally:
+                    try:
+                        ole.close()
+                    except Exception:
+                        pass
+        except RuntimeError:
+            raise
+        except Exception as e:
+            raise RuntimeError("解析失败：%s" % e)
+        self.path = str(p)
+        self.kind = model.get("kind", suffix.lstrip("."))
+        self.model = model
+        self.preview_png = preview
+        self.svg_text = svg or ""
+        self.error = ""
+        return self.state()
+
+    def state(self):
+        if not self.path:
+            return {"open": False}
+        m = self.model
+        outline = m.get("outline", [])
+        if isinstance(outline, list):
+            outline = outline[:20000]
+        net_counts = {}
+        layer_counts = {}
+        for key in ("tracks", "vias", "arcs", "fills", "pads", "regions", "polygons"):
+            for p in m.get(key) or []:
+                name = p.get("net_name") or ""
+                if name:
+                    net_counts[name] = net_counts.get(name, 0) + 1
+                lid = p.get("layer")
+                if lid:
+                    layer_counts[lid] = layer_counts.get(lid, 0) + 1
+        return {
+            "open": True,
+            "path": self.path,
+            "name": os.path.basename(self.path),
+            "kind": m.get("kind", self.kind),
+            "size": os.path.getsize(self.path) if os.path.exists(self.path) else 0,
+            "summary": m.get("summary", {}),
+            "layers": m.get("layers", []),
+            "components": m.get("components", [])[:4000],
+            "nets": m.get("nets", [])[:4000],
+            "net_counts": net_counts,
+            "layer_counts": {str(k): v for k, v in layer_counts.items()},
+            "outline": outline,
+            "extents": m.get("extents", {}),
+            "stats": m.get("stats", {}),
+            "documents": m.get("documents", []),
+            "has_preview": bool(self.preview_png),
+            "has_svg": bool(self.svg_text),
+            "warnings": m.get("warnings", []),
+        }
+
+    def svg(self):
+        if not self.path:
+            raise RuntimeError("尚未打开硬件文件")
+        return self.svg_text
+
+    def preview(self):
+        if not self.path:
+            raise RuntimeError("尚未打开硬件文件")
+        if not self.preview_png:
+            raise RuntimeError("该文件没有内嵌原理图预览")
+        return self.preview_png
+
+    # ------------------------------------------------------------------ PCB
+    def _load_pcb(self, path, ole):
+        warnings = []
+        board_props = {}
+        if ole.exists("Board6/Data"):
+            for props in _len_records(ole.openstream("Board6/Data").read()):
+                if props:
+                    board_props = props
+                    break
+        # 板框：优先 BoardRegions（真实板形），否则 Board6 的 POLYGON
+        outline = []
+        contours = []
+        if ole.exists("BoardRegions/Data"):
+            for typ, body in _type_records(ole.openstream("BoardRegions/Data").read(), {0x0B}):
+                pts, props = _region_points(body)
+                if pts and (props.get("OBJECTKIND") == "BoardRegion" or props.get("ISBOARDCUTOUT") == "TRUE" or not contours):
+                    contours.append(pts)
+        if not contours:
+            pts = _polygon_points(board_props) if board_props.get("POLYGONTYPE") == "Polygon" else []
+            if pts:
+                contours.append(pts)
+        if contours:
+            outline = contours[0]
+
+        tracks = self._pcb_tracks(ole, board_props, warnings)
+        vias = self._pcb_vias(ole, warnings)
+        arcs = self._pcb_arcs(ole, warnings)
+        fills = self._pcb_fills(ole, warnings)
+        pads = self._pcb_pads(ole, board_props, warnings)
+        regions = self._pcb_regions(ole, board_props, warnings)
+        texts = self._pcb_texts(ole, warnings)
+        polygons = self._pcb_polygons(ole, warnings)
+        nets = self._pcb_nets(ole)
+        components = self._pcb_components(ole)
+
+        net_names = [n["name"] for n in nets]
+        for prim in tracks + vias + arcs + fills + pads + regions + texts + polygons:
+            raw = prim.get("net", -1)
+            prim["net_name"] = net_names[raw + 1] if isinstance(raw, int) and 0 <= raw + 1 < len(net_names) else ""
+
+        layers = self._pcb_layers(board_props, tracks + vias + arcs + fills + pads + regions + texts + polygons)
+        if not outline:
+            outline = self._bbox_outline(tracks + vias + arcs + fills + pads + regions)
+            if outline:
+                warnings.append("未找到板框，使用图元包围盒作为视图范围")
+        ext_points = list(outline or [])
+        for t in tracks:
+            ext_points.extend([(t["x1"], t["y1"]), (t["x2"], t["y2"])])
+        for obj in vias + pads + texts:
+            ext_points.append((obj["x"], obj["y"]))
+        for f in fills:
+            ext_points.extend([(f["x1"], f["y1"]), (f["x2"], f["y2"])])
+        for obj in regions + polygons:
+            ext_points.extend(obj["points"])
+        for a in arcs:
+            ext_points.extend([(a["x"] - a["r"], a["y"] - a["r"]),
+                               (a["x"] + a["r"], a["y"] + a["r"])])
+        extents = _bbox([ext_points])
+        if not extents:
+            extents = {"x1": 0, "y1": 0, "x2": 100, "y2": 100}
+        stats = {
+            "tracks": len(tracks), "vias": len(vias), "arcs": len(arcs),
+            "fills": len(fills), "pads": len(pads), "regions": len(regions),
+            "texts": len(texts), "polygons": len(polygons),
+            "components": len(components), "nets": len(nets), "layers": len(layers),
+        }
+        summary = {
+            "type": "PCB",
+            "board": "%.1f × %.1f mm" % (extents["x2"] - extents["x1"], extents["y2"] - extents["y1"]),
+            "size": "%.1f × %.1f mm" % (extents["x2"] - extents["x1"], extents["y2"] - extents["y1"]),
+            "components": len(components), "nets": len(nets),
+            "primitives": sum(stats[k] for k in ("tracks", "vias", "arcs", "fills", "pads", "regions", "texts", "polygons")),
+        }
+        return {
+            "kind": "pcb", "summary": summary, "layers": layers,
+            "components": components, "nets": nets, "outline": outline,
+            "contours": contours, "extents": extents, "stats": stats,
+            "tracks": tracks, "vias": vias, "arcs": arcs, "fills": fills,
+            "pads": pads, "regions": regions, "texts": texts,
+            "polygons": polygons, "warnings": warnings,
+        }
+
+    def _pcb_layers(self, board_props, prims):
+        used = set()
+        for p in prims:
+            lid = p.get("layer", 0)
+            if isinstance(lid, int) and lid > 0:
+                used.add(lid)
+        used.update({1, 32, 33, 34})
+        out = []
+        for lid in sorted(used, key=lambda x: (x not in (1, 32, 33, 34), x)):
+            out.append({
+                "id": lid, "name": _layer_name(board_props, lid),
+                "kind": _layer_kind(lid), "color": _layer_color(lid),
+            })
+        return out
+
+    def _pcb_tracks(self, ole, board_props, warnings):
+        if not ole.exists("Tracks6/Data"):
+            return []
+        out = []
+        for typ, body in _type_records(ole.openstream("Tracks6/Data").read(), {0x04}):
+            if len(body) < 33:
+                continue
+            out.append({
+                "layer": _u8(body, 0), "net": _i16(body, 3, -1),
+                "component": _i16(body, 7, -1),
+                "x1": _bmil(_i32(body, 13)), "y1": _bmil(_i32(body, 17)),
+                "x2": _bmil(_i32(body, 21)), "y2": _bmil(_i32(body, 25)),
+                "width": max(0.0, _bmil(_i32(body, 29))),
+            })
+        return out
+
+    def _pcb_vias(self, ole, warnings):
+        if not ole.exists("Vias6/Data"):
+            return []
+        out = []
+        for typ, body in _type_records(ole.openstream("Vias6/Data").read(), {0x03}):
+            if len(body) < 29:
+                continue
+            out.append({
+                "layer": 74, "net": _i16(body, 3, -1),
+                "x": _bmil(_i32(body, 13)), "y": _bmil(_i32(body, 17)),
+                "diameter": max(0.0, _bmil(_i32(body, 21))),
+                "hole": max(0.0, _bmil(_i32(body, 25))),
+            })
+        return out
+
+    def _pcb_arcs(self, ole, warnings):
+        if not ole.exists("Arcs6/Data"):
+            return []
+        out = []
+        for typ, body in _type_records(ole.openstream("Arcs6/Data").read(), {0x01}):
+            if len(body) < 45:
+                continue
+            out.append({
+                "layer": _u8(body, 0), "net": _i16(body, 3, -1),
+                "x": _bmil(_i32(body, 13)), "y": _bmil(_i32(body, 17)),
+                "r": max(0.0, _bmil(_i32(body, 21))),
+                "sa": _f64(body, 25), "ea": _f64(body, 33),
+                "width": max(0.0, _bmil(_i32(body, 41))),
+            })
+        return out
+
+    def _pcb_fills(self, ole, warnings):
+        if not ole.exists("Fills6/Data"):
+            return []
+        out = []
+        for typ, body in _type_records(ole.openstream("Fills6/Data").read(), {0x06}):
+            if len(body) < 37:
+                continue
+            out.append({
+                "layer": _u8(body, 0), "net": _i16(body, 3, -1),
+                "x1": _bmil(_i32(body, 13)), "y1": _bmil(_i32(body, 17)),
+                "x2": _bmil(_i32(body, 21)), "y2": _bmil(_i32(body, 25)),
+                "rotation": _f64(body, 29),
+            })
+        return out
+
+    def _pcb_pads(self, ole, board_props, warnings):
+        if not ole.exists("Pads6/Data"):
+            return []
+        data = ole.openstream("Pads6/Data").read()
+        out = []
+        pos = 0
+        guard = 0
+        while pos + 10 < len(data) and guard < 100000:
+            guard += 1
+            if data[pos] != 0x02:
+                pos += 1
+                continue
+            tpos = pos + 1
+            blocks = []
+            bad = False
+            for _ in range(6):
+                if tpos + 4 > len(data):
+                    bad = True
+                    break
+                ln = _u32(data, tpos)
+                if ln < 0 or tpos + 4 + ln > len(data):
+                    bad = True
+                    break
+                blocks.append(data[tpos + 4:tpos + 4 + ln])
+                tpos += 4 + ln
+            if bad or len(blocks) < 6:
+                pos += 1
+                continue
+            starts4 = pos + 5 + sum(4 + len(b) for b in blocks[:4])
+            base = starts4 - 23
+            if base < 0 or base + 90 > len(data):
+                pos = max(pos + 1, tpos)
+                continue
+            name = _text(blocks[0][1:]) if blocks[0] else ""
+            out.append({
+                "name": name,
+                "layer": _u8(data, base + 23),
+                "net": _i16(data, base + 26, -1),
+                "component": _i16(data, base + 30, -1),
+                "x": _bmil(_i32(data, base + 36)),
+                "y": _bmil(_i32(data, base + 40)),
+                "w": max(0.0, _bmil(_i32(data, base + 44))),
+                "h": max(0.0, _bmil(_i32(data, base + 48))),
+                "hole": max(0.0, _bmil(_i32(data, base + 68))),
+                "shape": _u8(data, base + 72, 1),
+                "rotation": _f64(data, base + 75),
+                "plated": bool(_u8(data, base + 83, 1)),
+            })
+            pos = tpos
+        return out
+
+    def _pcb_regions(self, ole, board_props, warnings):
+        if not ole.exists("Regions6/Data"):
+            return []
+        out = []
+        for typ, body in _type_records(ole.openstream("Regions6/Data").read(), {0x0B}):
+            pts, props = _region_points(body)
+            if not pts:
+                continue
+            layer_name = (props.get("V7_LAYER") or props.get("LAYER") or "").strip()
+            layer = _layer_id_by_name(board_props, layer_name)
+            out.append({
+                "layer": layer, "net": _safe_int(props.get("NET"), -1),
+                "points": pts, "name": props.get("NAME", ""),
+                "kind": props.get("KIND", ""),
+            })
+        return out
+
+    def _pcb_texts(self, ole, warnings):
+        if not ole.exists("Texts6/Data"):
+            return []
+        data = ole.openstream("Texts6/Data").read()
+        out = []
+        pos = 0
+        guard = 0
+        while pos + 5 <= len(data) and guard < 100000:
+            guard += 1
+            if data[pos] != 0x05:
+                pos += 1
+                continue
+            fontlen = _u32(data, pos + 1)
+            body = pos + 5
+            if fontlen <= 0 or body + fontlen + 4 > len(data):
+                break
+            textlen = _u32(data, body + fontlen)
+            if textlen <= 0 or textlen > 2000000 or body + fontlen + 4 + textlen > len(data):
+                pos = body + fontlen + 4
+                continue
+            raw = data[body + fontlen + 5:body + fontlen + 4 + textlen]
+            text = _text(raw)
+            out.append({
+                "layer": _u8(data, body, 33),
+                "x": _bmil(_i32(data, body + 13)),
+                "y": _bmil(_i32(data, body + 17)),
+                "height": max(0.0, _bmil(_i32(data, body + 21))),
+                "rotation": _f64(data, body + 27),
+                "text": text,
+                "component": _i16(data, body + 7, -1),
+            })
+            pos = body + fontlen + 4 + textlen
+        return out
+
+    def _pcb_polygons(self, ole, warnings):
+        if not ole.exists("Polygons6/Data"):
+            return []
+        out = []
+        for props in _len_records(ole.openstream("Polygons6/Data").read()):
+            pts = _polygon_points(props)
+            if not pts:
+                continue
+            out.append({
+                "layer": _layer_id_by_name({}, props.get("LAYER", "TOP")),
+                "net": _safe_int(props.get("NET"), -1),
+                "points": pts, "name": props.get("NAME", ""),
+                "solid": props.get("HATCHSTYLE", "") == "Solid",
+            })
+        return out
+
+    def _pcb_nets(self, ole):
+        out = []
+        if ole.exists("Nets6/Data"):
+            for props in _len_records(ole.openstream("Nets6/Data").read()):
+                name = props.get("NAME", "")
+                if name:
+                    out.append({"name": name})
+        return out
+
+    def _pcb_components(self, ole):
+        out = []
+        if not ole.exists("Components6/Data"):
+            return out
+        for idx, props in enumerate(_len_records(ole.openstream("Components6/Data").read())):
+            des = props.get("SOURCEDESIGNATOR") or props.get("DESIGNATOR") or ""
+            out.append({
+                "index": idx,
+                "designator": des,
+                "pattern": props.get("PATTERN") or props.get("FOOTPRINT") or "",
+                "comment": props.get("COMMENT") or props.get("SOURCELIBREFERENCE") or "",
+                "x": _num(props.get("X")), "y": _num(props.get("Y")),
+                "layer": props.get("LAYER") or "TOP",
+                "rotation": _safe_float(props.get("ROTATION")),
+            })
+        return out
+
+    # ------------------------------------------------------------------ SCH
+    def _load_sch(self, path, ole):
+        warnings = []
+        records = []
+        try:
+            records = list(_sch_records(ole.openstream("FileHeader")))
+        except Exception:
+            records = []
+        if not records:
+            raise RuntimeError("SchDoc 缺少 FileHeader")
+        # 记录 0 是格式头，记录 1 是图纸对象；OWNERINDEX 直接对应记录下标
+        objs = []
+        for i, (typ, payload) in enumerate(records):
+            if i == 0:
+                objs.append(None)
+            else:
+                objs.append({"props": _sch_props(payload), "children": []})
+        sheet = objs[1] if len(objs) > 1 and objs[1] else None
+        sheet_props = sheet["props"] if sheet else {}
+        if sheet:
+            for i in range(2, len(objs)):
+                obj = objs[i]
+                # OWNERINDEX 以图纸为 0、跳过格式头，因此记录下标 = OWNERINDEX + 1
+                idx = _sint(obj["props"], "OWNERINDEX", -1) + 1
+                owner = objs[idx] if 0 <= idx < len(objs) and objs[idx] and objs[idx] is not obj else sheet
+                owner["children"].append(obj)
+        roots = [sheet] if sheet else []
+        if ole.exists("Additional"):
+            try:
+                add = []
+                for typ, payload in _sch_records(ole.openstream("Additional")):
+                    add.append({"props": _sch_props(payload), "children": []})
+                base = len(objs)
+                objs.extend(add)
+                for j, obj in enumerate(add):
+                    if "RECORD" not in obj["props"]:
+                        continue
+                    idx = _sint(obj["props"], "OWNERINDEX", -1) + 1
+                    owner = objs[idx] if 0 <= idx < len(objs) and objs[idx] and objs[idx] is not obj else sheet
+                    if owner:
+                        owner["children"].append(obj)
+            except Exception:
+                pass
+        sheet_w, sheet_h = _sch_sheet_size(sheet_props)
+        components = _sch_components(roots)
+        wires, labels, texts = _sch_wires_labels(roots)
+        bbox = _sch_bbox(components, wires, labels)
+        preview = _extract_preview(ole)
+        if preview is None:
+            warnings.append("没有内嵌预览图，使用简化矢量图；复杂图形可能与 Altium 显示略有差异")
+        svg = _render_sch(sheet_w, sheet_h, components, wires, labels, texts, sheet_props, bbox)
+        summary = {
+            "type": "SCH",
+            "sheet": "%s · %.3f × %.3f mm" % (_sp(sheet_props, "SHEETSTYLE", "?"), sheet_w, sheet_h),
+            "components": len(components), "wires": len(wires),
+            "labels": len(labels),
+            "title": _sp(sheet_props, "TITLE", ""),
+            "revision": _sp(sheet_props, "REVISION", ""),
+            "file": os.path.basename(str(path)),
+        }
+        layers = [
+            {"id": 1, "name": "原理图", "kind": "overlay", "color": "#8fd3a6"},
+        ]
+        stats = {"components": len(components), "wires": len(wires),
+                 "labels": len(labels), "texts": len(texts)}
+        return ({
+            "kind": "sch", "summary": summary, "layers": layers,
+            "components": components, "nets": _sch_nets(labels),
+            "outline": bbox, "extents": _bbox_to_ext(bbox), "stats": stats,
+            "warnings": warnings,
+        }, preview, svg)
+
+
+def _safe_int(v, default=-1):
+    try:
+        return int(float(str(v).strip().replace("mil", "")))
+    except Exception:
+        return default
+
+
+def _safe_float(v, default=0.0):
+    try:
+        return float(str(v).strip().replace("mil", "").replace("mm", ""))
+    except Exception:
+        return default
+
+
+def _layer_id_by_name(board_props, name):
+    s = str(name or "").strip().upper()
+    aliases = {
+        "TOP": 1, "TOP LAYER": 1, "BOTTOM": 32, "BOTTOM LAYER": 32,
+        "TOPOVERLAY": 33, "TOP OVERLAY": 33, "BOTTOMOVERLAY": 34,
+        "BOTTOM OVERLAY": 34, "TOPPASTE": 35, "BOTTOMPASTE": 36,
+        "TOPSOLDER": 37, "BOTTOMSOLDER": 38, "KEEPOUT": 56,
+        "KEEP-OUT LAYER": 56, "MULTILAYER": 74, "MULTI-LAYER": 74,
+    }
+    if s in aliases:
+        return aliases[s]
+    m = re.match(r"MID(?:-LAYER)?\s*(\d+)", s)
+    if m:
+        return int(m.group(1)) + 1
+    m = re.match(r"MECHANICAL\s*(\d+)", s)
+    if m:
+        return int(m.group(1)) + 56
+    m = re.match(r"LAYER\s*(\d+)", s)
+    if m:
+        return int(m.group(1))
+    for lid in range(1, 83):
+        if board_props.get("LAYER%dNAME" % lid, "").upper() == s:
+            return lid
+    return 1
+
+
+def _bbox(groups):
+    xs = []
+    ys = []
+    for group in groups:
+        for p in group or []:
+            if not p or len(p) < 2:
+                continue
+            xs.append(p[0])
+            ys.append(p[1])
+    if not xs:
+        return None
+    x1, x2 = min(xs), max(xs)
+    y1, y2 = min(ys), max(ys)
+    return {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
+
+
+def _bbox_to_ext(b):
+    if not b:
+        return {}
+    return b
+
+
+def _bbox_outline(prims):
+    pts = []
+    for p in prims:
+        for key in ("x", "x1", "x2"):
+            if key in p:
+                pts.append((p[key], p.get("y", p.get("y1", p.get("y2", 0)))))
+                break
+    b = _bbox([pts])
+    if not b:
+        return []
+    return [(b["x1"], b["y1"]), (b["x2"], b["y1"]), (b["x2"], b["y2"]), (b["x1"], b["y2"])]
+
+
+def _esc(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").
+            replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def _layer_group(layer_id, layers):
+    info = next((l for l in layers if l["id"] == layer_id), None)
+    if not info:
+        info = {"id": layer_id, "name": "Layer %d" % layer_id,
+                "kind": "other", "color": _layer_color(layer_id)}
+    return info
+
+
+def _render_pcb(m):
+    ext = m["extents"]
+    minx, maxx = ext["x1"], ext["x2"]
+    miny, maxy = ext["y1"], ext["y2"]
+    if maxx - minx < 1:
+        maxx = minx + 1
+    if maxy - miny < 1:
+        maxy = miny + 1
+    pad = max(1.0, max(maxx - minx, maxy - miny) * 0.04)
+    minx -= pad
+    maxx += pad
+    miny -= pad
+    maxy += pad
+    w = maxx - minx
+    h = maxy - miny
+    def X(x):
+        return round(x - minx, 4)
+    def Y(y):
+        return round(maxy - y, 4)
+    layers = m["layers"]
+    out = []
+    out.append('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %.3f %.3f" '
+               'preserveAspectRatio="xMidYMid meet" class="hwsvg">' % (w, h))
+    out.append('<defs><clipPath id="boardClip"><path d="%s" fill-rule="evenodd"/></clipPath></defs>' %
+               _poly_path(m.get("contours") or [m.get("outline") or []], X, Y))
+    out.append('<style>'
+               '.hwsvg{background:#0b1013}'
+               '.hwsvg text{font-family:Consolas,monospace;dominant-baseline:middle}'
+               '.hwsvg .board{fill:#101a1e;stroke:#8fd3a6;stroke-width:.18}'
+               '.hwsvg .hwLayer{transition:opacity .12s}'
+               '</style>')
+    out.append('<rect x="0" y="0" width="%.3f" height="%.3f" fill="#0b1013"/>' % (w, h))
+    contours = m.get("contours") or []
+    if contours:
+        out.append('<path class="board" d="%s" fill-rule="evenodd"/>' % _poly_path(contours, X, Y))
+    else:
+        out.append('<rect class="board" x="%.3f" y="%.3f" width="%.3f" height="%.3f"/>' %
+                   (X(m["extents"]["x1"]), Y(m["extents"]["y2"]),
+                    m["extents"]["x2"] - m["extents"]["x1"], m["extents"]["y2"] - m["extents"]["y1"]))
+    # 先画铜/丝印/机械，再画孔和元件文字
+    groups = {}
+    comp_des = {c["index"]: c.get("designator") or ""
+                for c in m["components"] if c.get("index") is not None}
+    def add(lid, body):
+        groups.setdefault(int(lid or 1), []).append(body)
+
+    for t in m["tracks"]:
+        col = _layer_color(t["layer"])
+        cname = comp_des.get(t.get("component"), "")
+        add(t["layer"], '<line data-net="%s" data-comp="%s" x1="%.3f" y1="%.3f" x2="%.3f" y2="%.3f" stroke="%s" '
+                        'stroke-width="%.3f" stroke-linecap="round"/>' %
+            (_esc(t.get("net_name", "")), _esc(cname), X(t["x1"]), Y(t["y1"]), X(t["x2"]), Y(t["y2"]),
+             col, max(0.03, t["width"])))
+    for a in m["arcs"]:
+        col = _layer_color(a["layer"])
+        p1 = (a["x"] + a["r"] * math.cos(math.radians(a["sa"])),
+              a["y"] + a["r"] * math.sin(math.radians(a["sa"])))
+        delta = (a["ea"] - a["sa"]) % 360.0 or 360.0
+        p2 = (a["x"] + a["r"] * math.cos(math.radians(a["sa"] + delta)),
+              a["y"] + a["r"] * math.sin(math.radians(a["sa"] + delta)))
+        large = 1 if delta > 180 else 0
+        add(a["layer"], '<path data-net="%s" d="M %.3f %.3f A %.3f %.3f 0 %d 0 %.3f %.3f" fill="none" '
+                        'stroke="%s" stroke-width="%.3f" stroke-linecap="round"/>' %
+            (_esc(a.get("net_name", "")), X(p1[0]), Y(p1[1]), abs(a["r"]), abs(a["r"]), large,
+             X(p2[0]), Y(p2[1]), col, max(0.03, a["width"])))
+    for poly in m["polygons"]:
+        pts = " ".join("%.3f,%.3f" % (X(x), Y(y)) for x, y in poly["points"])
+        col = _layer_color(poly["layer"])
+        add(poly["layer"], '<polygon data-net="%s" points="%s" fill="%s" fill-opacity="%.2f" stroke="%s" stroke-width="0.05"/>' %
+            (_esc(poly.get("net_name", "")), pts, col, 0.42 if poly.get("solid") else 0.12, col))
+    for r in m["regions"]:
+        pts = " ".join("%.3f,%.3f" % (X(x), Y(y)) for x, y in r["points"])
+        col = _layer_color(r["layer"])
+        add(r["layer"], '<polygon data-net="%s" points="%s" fill="%s" fill-opacity="0.30" stroke="%s" stroke-width="0.04"/>' %
+            (_esc(r.get("net_name", "")), pts, col, col))
+    for f in m["fills"]:
+        x1, x2, y1, y2 = X(f["x1"]), X(f["x2"]), Y(f["y1"]), Y(f["y2"])
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        pts = "%.3f,%.3f %.3f,%.3f %.3f,%.3f %.3f,%.3f" % (x1, y1, x2, y1, x2, y2, x1, y2)
+        add(f["layer"], '<polygon data-net="%s" points="%s" fill="%s" fill-opacity="0.45" transform="rotate(%.2f %.3f %.3f)"/>' %
+            (_esc(f.get("net_name", "")), pts, _layer_color(f["layer"]), -f.get("rotation", 0), cx, cy))
+    for v in m["vias"]:
+        col = "#f0b45a"
+        r = max(0.08, v["diameter"] / 2)
+        add(74, '<circle data-net="%s" cx="%.3f" cy="%.3f" r="%.3f" fill="%s"/>' %
+            (_esc(v.get("net_name", "")), X(v["x"]), Y(v["y"]), r, col))
+        if v["hole"] > 0:
+            add(74, '<circle cx="%.3f" cy="%.3f" r="%.3f" fill="#0b1013"/>' %
+                (X(v["x"]), Y(v["y"]), max(0.03, v["hole"] / 2)))
+    for p in m["pads"]:
+        lid = p["layer"] if p["layer"] else 1
+        col = "#f0b45a" if lid == 74 else _layer_color(lid)
+        body = _pad_svg(p, X, Y, col)
+        cname = comp_des.get(p.get("component"), "")
+        if cname:
+            body = '<g data-comp="%s">%s</g>' % (_esc(cname), body)
+        add(lid, body)
+    for t in m["texts"]:
+        if not t["text"]:
+            continue
+        fs = max(0.25, t["height"] or 1.0)
+        col = _layer_color(t["layer"])
+        rot = -float(t.get("rotation") or 0)
+        add(t["layer"], '<text x="%.3f" y="%.3f" font-size="%.3f" fill="%s" text-anchor="middle" '
+                        'transform="rotate(%.2f %.3f %.3f)">%s</text>' %
+            (X(t["x"]), Y(t["y"]), fs, col, rot, X(t["x"]), Y(t["y"]), _esc(t["text"][:200])))
+    for c in m["components"]:
+        if not c.get("designator"):
+            continue
+        add(33, '<text data-comp="%s" x="%.3f" y="%.3f" font-size="%.3f" fill="#f3e8b0" text-anchor="middle">%s</text>' %
+            (_esc(c["designator"]), X(c["x"]), Y(c["y"]), 0.9, _esc(c["designator"])))
+    # 图层顺序：底层先画，顶层最后
+    order = sorted(groups.keys(), key=lambda x: (x not in (32, 2, 39), x))
+    for lid in order:
+        info = _layer_group(lid, layers)
+        out.append('<g class="hwLayer" data-layer="%d" data-name="%s">' %
+                   (lid, _esc(info["name"])))
+        out.extend(groups[lid])
+        out.append('</g>')
+    out.append('</svg>')
+    return "".join(out)
+
+
+def _poly_path(contours, X, Y):
+    d = []
+    for pts in contours:
+        if not pts:
+            continue
+        d.append("M %.3f %.3f" % (X(pts[0][0]), Y(pts[0][1])))
+        for x, y in pts[1:]:
+            d.append("L %.3f %.3f" % (X(x), Y(y)))
+        d.append("Z")
+    return " ".join(d)
+
+
+def _pad_svg(p, X, Y, color):
+    x, y = X(p["x"]), Y(p["y"])
+    w, h = max(0.02, p["w"]), max(0.02, p["h"])
+    rot = -float(p.get("rotation") or 0)
+    shape = p.get("shape", 1)
+    if shape == 1 or (shape not in (2, 3, 9) and abs(w - h) < 1e-6):
+        body = '<ellipse cx="%.3f" cy="%.3f" rx="%.3f" ry="%.3f" fill="%s"/>' % (x, y, w / 2, h / 2, color)
+    elif shape == 3:
+        pts = _octagon(x, y, w / 2, h / 2)
+        body = '<polygon points="%s" fill="%s" transform="rotate(%.2f %.3f %.3f)"/>' % (pts, color, rot, x, y)
+        rot = 0
+    elif shape == 9:
+        body = '<rect x="%.3f" y="%.3f" width="%.3f" height="%.3f" rx="%.3f" fill="%s"/>' % (
+            x - w / 2, y - h / 2, w, h, min(w, h) * 0.2, color)
+    else:
+        body = '<rect x="%.3f" y="%.3f" width="%.3f" height="%.3f" fill="%s"/>' % (
+            x - w / 2, y - h / 2, w, h, color)
+    if rot:
+        body = body.replace("/>", ' transform="rotate(%.2f %.3f %.3f)"/>' % (rot, x, y))
+    if p.get("hole", 0) > 0:
+        body += '<circle cx="%.3f" cy="%.3f" r="%.3f" fill="#0b1013"/>' % (x, y, max(0.03, p["hole"] / 2))
+    return body
+
+
+def _octagon(cx, cy, rx, ry):
+    pts = []
+    for i in range(8):
+        a = math.radians(22.5 + i * 45)
+        pts.append("%.3f,%.3f" % (cx + rx * math.cos(a), cy + ry * math.sin(a)))
+    return " ".join(pts)
+
+
+# ------------------------------------------------------------------ SCH helpers
+SCH_STYLES = {
+    0: ("A4", 1150, 760), 1: ("A3", 1550, 1110), 2: ("A2", 2230, 1570),
+    3: ("A1", 3150, 2230), 4: ("A0", 4460, 3150), 5: ("A", 950, 750),
+    6: ("B", 1500, 950), 7: ("C", 2000, 1500), 8: ("D", 3200, 2000),
+    9: ("E", 4200, 3200), 10: ("Letter", 1100, 850), 11: ("Legal", 1400, 850),
+    12: ("Tabloid", 1700, 1100),
+}
+
+
+def _sch_sheet_size(props):
+    style = _sint(props, "SHEETSTYLE", 0)
+    _, w, h = SCH_STYLES.get(style, ("A4", 1150, 760))
+    if _sbool(props, "USECUSTOMSHEET"):
+        w = _sint(props, "CUSTOMX", w)
+        h = _sint(props, "CUSTOMY", h)
+    if _sint(props, "WORKSPACEORIENTATION", 0):
+        w, h = h, w
+    return w * SCH_UNIT_MM, h * SCH_UNIT_MM
+
+
+def _walk(objs):
+    for obj in objs:
+        yield obj
+        yield from _walk(obj.get("children") or [])
+
+
+def _sch_components(objs):
+    out = []
+    for obj in _walk(objs):
+        p = obj["props"]
+        if _sint(p, "RECORD", -1) != 1:
+            continue
+        rows = list(_walk(obj.get("children") or []))
+        designator = ""
+        comment = ""
+        label_pos = None
+        comment_pos = None
+        pins = []
+        prims = []
+        prim_pts = []
+        for child in rows:
+            cp = child["props"]
+            rec = _sint(cp, "RECORD", -1)
+            if rec == 34 and not designator:
+                designator = _sp(cp, "TEXT") or _sp(cp, "NAME")
+                if designator:
+                    label_pos = (_sxy(cp, "LOCATION.X", "LOCATION.X_FRAC"),
+                                 _sxy(cp, "LOCATION.Y", "LOCATION.Y_FRAC"))
+            elif rec == 41:
+                name = _sp(cp, "NAME").lower()
+                if name in ("comment", "value", "partnumber") and not comment:
+                    comment = _sp(cp, "TEXT") or _sp(cp, "VALUE")
+                    if comment:
+                        comment_pos = (_sxy(cp, "LOCATION.X", "LOCATION.X_FRAC"),
+                                       _sxy(cp, "LOCATION.Y", "LOCATION.Y_FRAC"))
+            elif rec == 2:
+                px = _sxy(cp, "LOCATION.X", "LOCATION.X_FRAC")
+                py = _sxy(cp, "LOCATION.Y", "LOCATION.Y_FRAC")
+                plen = _sint(cp, "PINLENGTH", 0) * SCH_UNIT_MM
+                cong = _sint(cp, "PINCONGLOMERATE", 0)
+                angle = (cong & 3) * 90
+                dx, dy = math.cos(math.radians(angle)) * plen, math.sin(math.radians(angle)) * plen
+                pins.append({
+                    "name": _sp(cp, "NAME"), "number": _sp(cp, "DESIGNATOR"),
+                    "x": px, "y": py, "x2": px + dx, "y2": py + dy,
+                })
+                prim_pts.append((px, py))
+                prim_pts.append((px + dx, py + dy))
+            elif rec == 13:
+                x1 = _sxy(cp, "LOCATION.X", "LOCATION.X_FRAC")
+                y1 = _sxy(cp, "LOCATION.Y", "LOCATION.Y_FRAC")
+                x2 = _sxy(cp, "CORNER.X", "CORNER.X_FRAC")
+                y2 = _sxy(cp, "CORNER.Y", "CORNER.Y_FRAC")
+                prims.append({"t": "line", "x1": x1, "y1": y1, "x2": x2, "y2": y2})
+                prim_pts.extend([(x1, y1), (x2, y2)])
+            elif rec in (6, 7):
+                n = _sint(cp, "LOCATIONCOUNT", 0)
+                pts = [(_sxy(cp, "X%d" % i, "X%d_FRAC" % i),
+                        _sxy(cp, "Y%d" % i, "Y%d_FRAC" % i))
+                       for i in range(1, min(n, 2000) + 1)]
+                if len(pts) >= 2:
+                    prims.append({"t": "poly", "pts": pts, "fill": rec == 7})
+                    prim_pts.extend(pts)
+            elif rec in (12, 14):
+                x1 = _sxy(cp, "LOCATION.X", "LOCATION.X_FRAC")
+                y1 = _sxy(cp, "LOCATION.Y", "LOCATION.Y_FRAC")
+                x2 = _sxy(cp, "CORNER.X", "CORNER.X_FRAC")
+                y2 = _sxy(cp, "CORNER.Y", "CORNER.Y_FRAC")
+                prims.append({"t": "rect", "x1": x1, "y1": y1, "x2": x2, "y2": y2})
+                prim_pts.extend([(x1, y1), (x2, y2)])
+            elif rec == 10:
+                cx = _sxy(cp, "LOCATION.X", "LOCATION.X_FRAC")
+                cy = _sxy(cp, "LOCATION.Y", "LOCATION.Y_FRAC")
+                rx = abs(_sxy(cp, "CORNER.X", "CORNER.X_FRAC") - cx)
+                ry = abs(_sxy(cp, "CORNER.Y", "CORNER.Y_FRAC") - cy)
+                prims.append({"t": "ellipse", "x": cx, "y": cy, "rx": rx, "ry": ry})
+                prim_pts.extend([(cx - rx, cy - ry), (cx + rx, cy + ry)])
+        if not designator:
+            designator = _sp(p, "DESIGNATOR") or _sp(p, "SOURCEDESIGNATOR")
+        if not comment:
+            comment = _sp(p, "COMMENT") or _sp(p, "COMPONENTDESCRIPTION")
+        loc = (_sxy(p, "LOCATION.X", "LOCATION.X_FRAC"),
+               _sxy(p, "LOCATION.Y", "LOCATION.Y_FRAC"))
+        if loc != (0.0, 0.0):
+            prim_pts.append(loc)
+        if prim_pts:
+            b = _bbox([prim_pts])
+            x1, y1, x2, y2 = b["x1"], b["y1"], b["x2"], b["y2"]
+            if x2 - x1 < 1.0:
+                x1 -= 0.5
+                x2 += 0.5
+            if y2 - y1 < 1.0:
+                y1 -= 0.5
+                y2 += 0.5
+        else:
+            x1 = x2 = loc[0]
+            y1 = y2 = loc[1]
+        out.append({
+            "designator": designator, "comment": comment,
+            "pattern": _sp(p, "LIBREFERENCE") or _sp(p, "FOOTPRINT"),
+            "x": round((x1 + x2) / 2, 2), "y": round((y1 + y2) / 2, 2),
+            "x1": round(x1, 2), "y1": round(y1, 2), "x2": round(x2, 2), "y2": round(y2, 2),
+            "label_x": round(label_pos[0], 2) if label_pos else None,
+            "label_y": round(label_pos[1], 2) if label_pos else None,
+            "comment_x": round(comment_pos[0], 2) if comment_pos else None,
+            "comment_y": round(comment_pos[1], 2) if comment_pos else None,
+            "layer": "TOP", "rotation": 0, "prims": prims[:1200], "pins": pins[:400],
+        })
+    return out
+
+
+def _sch_wires_labels(objs):
+    wires, labels, texts = [], [], []
+    for obj in _walk(objs):
+        p = obj["props"]
+        rec = _sint(p, "RECORD", -1)
+        if rec == 27:
+            n = _sint(p, "LOCATIONCOUNT", 0)
+            pts = []
+            for i in range(1, min(n, 2000) + 1):
+                pts.append((_sxy(p, "X%d" % i, "X%d_FRAC" % i),
+                            _sxy(p, "Y%d" % i, "Y%d_FRAC" % i)))
+            if len(pts) >= 2:
+                wires.append({"points": pts, "color": _sp(p, "COLOR", "")})
+        elif rec in (25, 17, 18, 4):
+            name = _sp(p, "TEXT") or _sp(p, "NAME")
+            if name:
+                labels.append({
+                    "name": name, "record": rec,
+                    "x": round(_sxy(p, "LOCATION.X", "LOCATION.X_FRAC"), 2),
+                    "y": round(_sxy(p, "LOCATION.Y", "LOCATION.Y_FRAC"), 2),
+                })
+        elif rec in (8,):
+            t = _sp(p, "TEXT")
+            if t:
+                texts.append({"text": t, "x": _sxy(p, "LOCATION.X"), "y": _sxy(p, "LOCATION.Y")})
+    return wires, labels, texts
+
+
+def _sch_bbox(components, wires, labels):
+    pts = []
+    for c in components:
+        pts.extend([(c["x1"], c["y1"]), (c["x2"], c["y2"])])
+        for kx, ky, text in (("label_x", "label_y", c.get("designator")),
+                             ("comment_x", "comment_y", c.get("comment"))):
+            if c.get(kx) is not None and c.get(ky) is not None:
+                pts.append((c[kx], c[ky]))
+                pts.append((c[kx] + max(2.5, len(str(text or "")) * 1.5), c[ky] + 2.2))
+    for w in wires:
+        pts.extend(w["points"])
+    for l in labels:
+        pts.append((l["x"], l["y"]))
+        pts.append((l["x"] + max(2.5, len(str(l["name"])) * 1.5), l["y"] + 2.2))
+    b = _bbox([pts])
+    return b or {"x1": 0, "y1": 0, "x2": 100, "y2": 100}
+
+
+def _sch_nets(labels):
+    names = {}
+    for l in labels:
+        n = l["name"]
+        names[n] = names.get(n, 0) + 1
+    return [{"name": k, "count": v} for k, v in sorted(names.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+def _render_sch(w, h, components, wires, labels, texts, sheet_props, bbox=None):
+    if bbox and bbox.get("x2", 0) > bbox.get("x1", 0) and bbox.get("y2", 0) > bbox.get("y1", 0):
+        x1, y1, x2, y2 = bbox["x1"], bbox["y1"], bbox["x2"], bbox["y2"]
+        pad = max(2.0, max(x2 - x1, y2 - y1) * 0.06)
+        vx, vw = x1 - pad, (x2 - x1) + pad * 2
+        vy, vh = h - (y2 + pad), (y2 - y1) + pad * 2
+    else:
+        vx, vy, vw, vh = 0.0, 0.0, w, h
+    out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="%.3f %.3f %.3f %.3f" '
+           'preserveAspectRatio="xMidYMid meet" class="hwsvg">' % (vx, vy, vw, vh)]
+    out.append('<defs><pattern id="hwgrid" width="2.54" height="2.54" patternUnits="userSpaceOnUse">'
+               '<path d="M 2.54 0 L 0 0 0 2.54" fill="none" stroke="#16242a" stroke-width=".06"/>'
+               '</pattern></defs>')
+    out.append('<style>.hwsvg{background:#0e1417}.hwsvg text{font-family:Consolas,monospace}'
+               '.hwsvg .wire{stroke:#8fd3a6;stroke-width:.35;fill:none}'
+               '.hwsvg .symline{stroke:#d8bc68;stroke-width:.3;fill:none;stroke-linecap:round;stroke-linejoin:round}'
+               '.hwsvg .symfill{fill:#d8bc68;fill-opacity:.32;stroke:#d8bc68;stroke-width:.25;stroke-linejoin:round}'
+               '.hwsvg .compbox{fill:#1b2a30;stroke:#d8bc68;stroke-width:.28}'
+               '.hwsvg .lbl{fill:#e8d96a;font-size:2.2px}'
+               '.hwsvg .compname{fill:#f3e8b0;font-size:2.6px}'
+               '.hwsvg .compvalue{fill:#9fb7a8;font-size:2.0px}'
+               '.hwsvg .pin{stroke:#9fb7a8;stroke-width:.25;stroke-linecap:round}'
+               '.hwsvg .pinnum{fill:#71877c;font-size:1.35px}</style>')
+    out.append('<rect x="%.3f" y="%.3f" width="%.3f" height="%.3f" fill="#0e1417"/>' % (vx, vy, vw, vh))
+    out.append('<rect x="%.3f" y="%.3f" width="%.3f" height="%.3f" fill="url(#hwgrid)"/>' % (vx, vy, vw, vh))
+    out.append('<rect x=".6" y=".6" width="%.3f" height="%.3f" fill="none" stroke="#2c403a" stroke-width=".25"/>' %
+               (max(0.0, w - 1.2), max(0.0, h - 1.2)))
+    out.append('<g class="hwLayer" data-layer="1" data-name="原理图">')
+    # 原理图坐标原点在左下角，SVG 原点在左上角
+    def Y(y):
+        return h - y
+    for wire in wires:
+        pts = wire["points"]
+        d = "M %.3f %.3f" % (pts[0][0], Y(pts[0][1]))
+        for x, y in pts[1:]:
+            d += " L %.3f %.3f" % (x, Y(y))
+        out.append('<path class="wire" d="%s"/>' % d)
+    for c in components:
+        x1, y1, x2, y2 = c["x1"], c["y1"], c["x2"], c["y2"]
+        label = c.get("designator") or c.get("pattern") or "?"
+        out.append('<g class="comp" data-comp="%s">' % _esc(label))
+        for prim in c.get("prims") or []:
+            t = prim.get("t")
+            if t == "line":
+                out.append('<line class="symline" x1="%.3f" y1="%.3f" x2="%.3f" y2="%.3f"/>' %
+                           (prim["x1"], Y(prim["y1"]), prim["x2"], Y(prim["y2"])))
+            elif t == "poly":
+                pts = prim.get("pts") or []
+                if len(pts) >= 2:
+                    cls = "symfill" if prim.get("fill") else "symline"
+                    d = "M %.3f %.3f" % (pts[0][0], Y(pts[0][1]))
+                    for x, y in pts[1:]:
+                        d += " L %.3f %.3f" % (x, Y(y))
+                    out.append('<path class="%s" d="%s%s"/>' % (cls, d, " Z" if prim.get("fill") else ""))
+            elif t == "rect":
+                rx1, rx2 = sorted((prim["x1"], prim["x2"]))
+                ry1, ry2 = sorted((prim["y1"], prim["y2"]))
+                out.append('<rect class="compbox" x="%.3f" y="%.3f" width="%.3f" height="%.3f"/>' %
+                           (rx1, Y(ry2), max(0.05, rx2 - rx1), max(0.05, ry2 - ry1)))
+            elif t == "ellipse":
+                out.append('<ellipse class="compbox" cx="%.3f" cy="%.3f" rx="%.3f" ry="%.3f"/>' %
+                           (prim["x"], Y(prim["y"]), max(0.05, prim["rx"]), max(0.05, prim["ry"])))
+        if not (c.get("prims") or []):
+            out.append('<rect class="compbox" x="%.3f" y="%.3f" width="%.3f" height="%.3f"/>' %
+                       (x1, Y(y2), max(0.8, x2 - x1), max(0.8, y2 - y1)))
+        for pin in c.get("pins", []):
+            out.append('<line class="pin" x1="%.3f" y1="%.3f" x2="%.3f" y2="%.3f"/>' %
+                       (pin["x"], Y(pin["y"]), pin["x2"], Y(pin["y2"])))
+            num = pin.get("number") or ""
+            if num:
+                mx, my = (pin["x"] + pin["x2"]) / 2, (pin["y"] + pin["y2"]) / 2
+                dx, dy = pin["x2"] - pin["x"], pin["y2"] - pin["y"]
+                ln = math.hypot(dx, dy) or 1.0
+                ox, oy = -dy / ln * 0.55, dx / ln * 0.55
+                out.append('<text class="pinnum" x="%.3f" y="%.3f" text-anchor="middle">%s</text>' %
+                           (mx + ox, Y(my + oy) + 0.45, _esc(num)))
+        lx = c.get("label_x")
+        ly = c.get("label_y")
+        if lx is None or ly is None:
+            lx, ly = x1 + 0.4, y2 - 0.5
+        out.append('<text class="compname" x="%.3f" y="%.3f">%s</text>' %
+                   (lx, Y(ly) - 0.45, _esc(label)))
+        if c.get("comment"):
+            cx = c.get("comment_x")
+            cy = c.get("comment_y")
+            if cx is None or cy is None:
+                cx, cy = lx, ly - 2.4
+            out.append('<text class="compvalue" x="%.3f" y="%.3f">%s</text>' %
+                       (cx, Y(cy) - 0.45, _esc(c["comment"][:60])))
+        out.append('</g>')
+    for l in labels:
+        out.append('<text class="lbl" data-net="%s" x="%.3f" y="%.3f">%s</text>' %
+                   (_esc(l["name"]), l["x"], Y(l["y"]) - 0.5, _esc(l["name"])))
+    for t in texts:
+        out.append('<text class="lbl" x="%.3f" y="%.3f">%s</text>' % (t["x"], Y(t["y"]) - 0.5, _esc(t["text"][:80])))
+    out.append('</g>')
+    out.append('</svg>')
+    return "".join(out)
+
+
+# ------------------------------------------------------------------ project
+def _load_project_impl(path):
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    docs = []
+    base = Path(path).parent
+    for line in text.splitlines():
+        line = line.strip()
+        if "=" in line and not line.startswith("["):
+            _, v = line.split("=", 1)
+            if v.lower().endswith((".schdoc", ".pcbdoc", ".pcblib", ".schlib")):
+                docs.append(v)
+    if not docs:
+        try:
+            docs = [p.name for p in sorted(base.iterdir())
+                    if p.suffix.lower() in (".schdoc", ".pcbdoc", ".pcblib", ".schlib")]
+        except OSError:
+            docs = []
+    model = {
+        "kind": "project", "summary": {"type": "PROJECT", "documents": len(docs)},
+        "layers": [], "components": [], "nets": [], "outline": [],
+        "extents": {"x1": 0, "y1": 0, "x2": 1, "y2": 1},
+        "stats": {"documents": len(docs)}, "warnings": [],
+        "documents": docs,
+    }
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 300">'
+           '<rect width="800" height="300" fill="#0e1417"/>'
+           '<text x="30" y="50" fill="#e8d96a" font-family="Consolas" font-size="24">Altium 工程</text>'
+           '<text x="30" y="90" fill="#8fd3a6" font-family="Consolas" font-size="14">'
+           + _esc(", ".join(docs) or "工程中没有找到原理图/PCB 文档") + '</text></svg>')
+    return model, None, svg
+
+
+HardwareEngine._load_project = lambda self, path: _load_project_impl(path)

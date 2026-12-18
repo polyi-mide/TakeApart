@@ -1,0 +1,1998 @@
+"""TakeApart 分析助手内核。
+
+自研的工具型 agent：模型负责决策，所有取证都通过工作台自己的
+静态引擎（Ghidra/反编译器）和调试引擎（GDB/MI）完成。
+写操作（补丁、内存写、断点、运行、重命名）会先请求用户确认。
+
+后端可切换：
+- openai  : OpenAI 兼容 /chat/completions（DeepSeek、通义、Kimi、本地 vLLM 等）
+- local   : 内置本地小模型（llama.cpp + Qwen2.5-0.5B，纯 CPU、离线）
+- cli     : 命令行大脑（Codex / Claude Code），文本 JSON 协议
+- mock    : 测试用
+"""
+
+import json
+import os
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+from urllib import error as urlerror
+from urllib import parse as urlparse
+from urllib import request as urlrequest
+
+from . import modelfmt
+from .local_llm import LocalLLM
+
+AGENT_DEFAULTS = {
+    "provider": "openai",
+    "base_url": "https://api.deepseek.com/v1",
+    "api_key": "",
+    "model": "deepseek-chat",
+    "cli_cmd": "",
+    "max_steps": 16,
+    "temperature": 0.2,
+    "confirm_writes": True,
+}
+
+SYSTEM_PROMPT = """你是 TakeApart 的分析助手，一名专注逆向工程与 CTF pwn 的工程师，只在用户授权的本机目标上工作。
+
+工作原则：
+1. 先取证再下结论。所有判断必须来自工具结果，结论要引用函数名和地址（0x...）。
+2. 不要臆造地址、函数名、反编译内容或运行结果；工具报错就换一种思路，或明确说明限制。
+3. 每轮只做必要的工具调用，不要重复读取相同内容；先侦察，再深入关键函数。
+4. 动态调试时：运行地址 = 静态地址 + delta（delta 由 dbg_status 给出）。调试器未加载时，请用户到“动态调试”页加载。
+5. 补丁、内存写、断点、运行/继续/单步、重命名、注释属于写操作，会请求用户确认；执行前说明理由与风险。
+6. 若尚未打开目标，提示用户先在“静态分析”页打开文件，不要假装有数据。
+7. 最终答复用中文，结构为：结论 / 证据（地址+关键片段） / 下一步建议。代码、常量、地址保持原样。
+8. 分析仅在本机进行；不要建议上传样本或连接外部服务。
+9. 硬件文件用 hw_open 打开后，用 hw_info / hw_components / hw_nets / hw_layers / hw_query 描述板框、元件、网络与走线；不要凭空猜测封装或连接关系。
+10. 外接 MCP（如 REA）先用 mcp_status 检查；未启动时提示用户到“分析助手 → MCP/REA”卡片启动，不要假装调用过。
+11. 固件/升级包先用 fw_scan 做快速签名扫描；需要更多格式时用 fw_deep（内置 binwalk 2.4.3，470 条签名，默认前 8 MB）。tar/zip/cpio 解包需用户在“固件分析”页点“提取”。
+12. AI 模型文件（.gguf/.safetensors/.onnx/.pt/.pkl/.rknn/.tflite/.h5/.npy 等）用 model_open 打开，再用 model_info / model_tensors / model_security / model_strings / model_hex 描述格式、张量与风险；不要凭空猜测张量形状或权重内容。"""
+
+LOCAL_SYSTEM = """你是 TakeApart 的逆向分析助手，运行在本机的小模型上（Qwen2.5-0.5B）。
+只用工具结果作证据，不要编造地址、函数名或代码；工具报错就说明限制。
+回答用中文，简短直接；代码、常量、地址保持原样。"""
+
+LOCAL_TOOLS = [
+    ("recon", "", "总体侦察（先调用）"),
+    ("list_functions", "filter,max", "列出函数名与地址"),
+    ("decompile", "target", "反编译函数，target 为函数名或 0x 地址"),
+    ("disasm", "target,max", "反汇编"),
+    ("xrefs", "target,direction", "交叉引用"),
+    ("strings_search", "query,max", "搜索字符串"),
+    ("imports_info", "dangerous_only", "导入表"),
+    ("search_bytes", "pattern,max", "按十六进制字节模式搜索"),
+    ("hw_info", "", "硬件文件概况"),
+    ("model_info", "", "AI 模型文件概况"),
+]
+
+DANGEROUS_IMPORTS = {
+    "gets", "strcpy", "strcat", "sprintf", "vsprintf", "scanf", "sscanf", "fscanf",
+    "vscanf", "system", "popen", "_wsystem", "wsystem", "winexec", "shellexecutea",
+    "shellexecutew", "createprocessa", "createprocessw", "lstrcopya", "lstrcopyw",
+    "lstrcpya", "lstrcpyw", "lstrcata", "lstrcatw", "wsprintfa", "wsprintfw",
+    "memcpy", "rtlcopymemory", "copy_from_user", "strtok", "alloca", "scanf_s",
+}
+
+TOOL_SPECS = [
+    {
+        "name": "recon",
+        "desc": "总体侦察（先调用）：架构/入口/段、函数与候选校验函数、危险导入、关注字符串、保护属性（ASLR/DEP/CFG/Canary/RELRO）。",
+        "fn": "tool_recon",
+        "write": False,
+        "params": {},
+    },
+    {
+        "name": "list_functions",
+        "desc": "列出函数名与地址，可按名称过滤（自动排除库/跳板函数）。",
+        "fn": "tool_list_functions",
+        "write": False,
+        "params": {
+            "filter": {"type": "string", "description": "名称子串过滤，可空"},
+            "max": {"type": "integer", "description": "最多返回数量（默认 80，最大 500）"},
+        },
+    },
+    {
+        "name": "decompile",
+        "desc": "用 Ghidra 反编译指定函数，返回 C 代码全文。",
+        "fn": "tool_decompile",
+        "write": False,
+        "params": {"target": {"type": "string", "description": "函数名或地址（0x...）"}},
+        "required": ["target"],
+    },
+    {
+        "name": "disasm",
+        "desc": "反汇编函数或地址，返回指令行（地址、字节、文本）。",
+        "fn": "tool_disasm",
+        "write": False,
+        "params": {
+            "target": {"type": "string", "description": "函数名或地址"},
+            "max": {"type": "integer", "description": "最多指令条数（默认 80）"},
+        },
+        "required": ["target"],
+    },
+    {
+        "name": "pseudo",
+        "desc": "启发式伪 C（反编译器不可用时的兜底，含控制流结构）。",
+        "fn": "tool_pseudo",
+        "write": False,
+        "params": {
+            "target": {"type": "string", "description": "函数名或地址"},
+            "max": {"type": "integer", "description": "最多反汇编行数（默认 800）"},
+        },
+        "required": ["target"],
+    },
+    {
+        "name": "xrefs",
+        "desc": "交叉引用：谁引用了该地址（to）或该处引用了谁（from）。",
+        "fn": "tool_xrefs",
+        "write": False,
+        "params": {
+            "target": {"type": "string", "description": "函数名或地址"},
+            "direction": {"type": "string", "enum": ["to", "from"], "description": "默认 to"},
+        },
+        "required": ["target"],
+    },
+    {
+        "name": "relations",
+        "desc": "函数调用关系：调用者与被调用函数。",
+        "fn": "tool_relations",
+        "write": False,
+        "params": {"target": {"type": "string", "description": "函数名或地址"}},
+        "required": ["target"],
+    },
+    {
+        "name": "strings_search",
+        "desc": "在程序字符串里做子串搜索（不区分大小写），空查询返回前 60 条。",
+        "fn": "tool_strings_search",
+        "write": False,
+        "params": {
+            "query": {"type": "string", "description": "子串，可空"},
+            "max": {"type": "integer", "description": "最多返回（默认 60）"},
+        },
+    },
+    {
+        "name": "imports_info",
+        "desc": "导入表：模块分组、是否危险函数。dangerous_only=true 只看危险导入。",
+        "fn": "tool_imports_info",
+        "write": False,
+        "params": {"dangerous_only": {"type": "boolean", "description": "只看危险导入"}},
+    },
+    {
+        "name": "segments_info",
+        "desc": "列出段（名称、起止、权限）。",
+        "fn": "tool_segments_info",
+        "write": False,
+        "params": {},
+    },
+    {
+        "name": "read_hex",
+        "desc": "读取指定地址的十六进制字节与 ASCII。",
+        "fn": "tool_read_hex",
+        "write": False,
+        "params": {
+            "ea": {"type": "string", "description": "地址 0x..."},
+            "size": {"type": "integer", "description": "字节数（默认 256，最大 4096）"},
+        },
+        "required": ["ea"],
+    },
+    {
+        "name": "search_bytes",
+        "desc": "按十六进制字节模式搜索（支持 ?? 通配），返回命中地址。",
+        "fn": "tool_search_bytes",
+        "write": False,
+        "params": {
+            "pattern": {"type": "string", "description": "如 48 8B ?? ?? C3"},
+            "max": {"type": "integer", "description": "最多命中（默认 50）"},
+        },
+        "required": ["pattern"],
+    },
+    {
+        "name": "find_gadgets",
+        "desc": "在可执行段里扫描常见 ROP gadget（ret / pop reg; ret / leave; ret / syscall; ret 等），可按文本过滤。",
+        "fn": "tool_find_gadgets",
+        "write": False,
+        "params": {
+            "filter": {"type": "string", "description": "如 pop rdi，可空"},
+            "max": {"type": "integer", "description": "最多返回（默认 80）"},
+        },
+    },
+    {
+        "name": "dbg_status",
+        "desc": "调试器状态：是否停止/运行、PC、当前函数、delta（静态↔运行偏移）、断点、线程、控制台尾部。",
+        "fn": "tool_dbg_status",
+        "write": False,
+        "params": {},
+    },
+    {
+        "name": "dbg_eval",
+        "desc": "在暂停的调试会话里求值 C 表达式，如 input、*(int*)$rsp。",
+        "fn": "tool_dbg_eval",
+        "write": False,
+        "params": {"expr": {"type": "string", "description": "GDB 表达式"}},
+        "required": ["expr"],
+    },
+    {
+        "name": "dbg_mem",
+        "desc": "读取调试进程内存（十六进制转储）。",
+        "fn": "tool_dbg_mem",
+        "write": False,
+        "params": {
+            "addr": {"type": "string", "description": "地址 / 表达式，如 $rsp"},
+            "len": {"type": "integer", "description": "字节数（默认 128）"},
+        },
+        "required": ["addr"],
+    },
+    {
+        "name": "dbg_break",
+        "desc": "设置断点（函数名或运行地址）。写操作，会请求确认。",
+        "fn": "tool_dbg_break",
+        "write": True,
+        "params": {"spec": {"type": "string", "description": "函数名或运行地址 0x...（静态地址需先加 delta）"}},
+        "required": ["spec"],
+    },
+    {
+        "name": "dbg_run",
+        "desc": "运行目标（停在 main），可带参数与 stdin 文件。写操作，会请求确认。",
+        "fn": "tool_dbg_run",
+        "write": True,
+        "params": {
+            "args": {"type": "string", "description": "命令行参数，可空"},
+            "stdin": {"type": "string", "description": "标准输入文件路径，可空"},
+        },
+    },
+    {
+        "name": "dbg_continue",
+        "desc": "继续运行到下一个断点/退出。写操作，会请求确认。",
+        "fn": "tool_dbg_continue",
+        "write": True,
+        "params": {},
+    },
+    {
+        "name": "dbg_step",
+        "desc": "单步：in 进入 / over 步过 / out 跳出。写操作，会请求确认。",
+        "fn": "tool_dbg_step",
+        "write": True,
+        "params": {"mode": {"type": "string", "enum": ["in", "over", "out"]}},
+        "required": ["mode"],
+    },
+    {
+        "name": "dbg_mem_write",
+        "desc": "写调试进程内存（十六进制）。写操作，会请求确认。",
+        "fn": "tool_dbg_mem_write",
+        "write": True,
+        "params": {
+            "addr": {"type": "string", "description": "地址 / 表达式"},
+            "data": {"type": "string", "description": "十六进制字节，如 90 90"},
+        },
+        "required": ["addr", "data"],
+    },
+    {
+        "name": "rename_symbol",
+        "desc": "给函数/地址重命名（写入静态分析数据库）。写操作，会请求确认。",
+        "fn": "tool_rename_symbol",
+        "write": True,
+        "params": {
+            "target": {"type": "string", "description": "函数名或地址"},
+            "name": {"type": "string", "description": "新名称"},
+        },
+        "required": ["target", "name"],
+    },
+    {
+        "name": "add_comment",
+        "desc": "在地址写注释（写入静态分析数据库）。写操作，会请求确认。",
+        "fn": "tool_add_comment",
+        "write": True,
+        "params": {
+            "target": {"type": "string", "description": "函数名或地址"},
+            "text": {"type": "string", "description": "注释内容"},
+        },
+        "required": ["target", "text"],
+    },
+    {
+        "name": "patch_bytes",
+        "desc": "把十六进制字节补丁写入静态分析数据库（file=true 时生成 .patched 副本）。写操作，会请求确认。",
+        "fn": "tool_patch_bytes",
+        "write": True,
+        "params": {
+            "ea": {"type": "string", "description": "静态地址 0x..."},
+            "bytes": {"type": "string", "description": "十六进制，如 90 90"},
+            "file": {"type": "boolean", "description": "是否生成 .patched 文件副本"},
+        },
+        "required": ["ea", "bytes"],
+    },
+    {
+        "name": "fw_scan",
+        "desc": "快速签名扫描固件/升级包（30 个内置签名）：文件大小、熵、命中偏移/类型/标签。只读。",
+        "fn": "tool_fw_scan",
+        "write": False,
+        "params": {
+            "path": {"type": "string", "description": "固件文件绝对路径"},
+            "offset": {"type": "integer", "description": "起始偏移，默认 0"},
+            "max": {"type": "integer", "description": "最多返回命中数（默认 120）"},
+        },
+        "required": ["path"],
+    },
+    {
+        "name": "fw_deep",
+        "desc": "用内置 binwalk 2.4.3 魔数库（470 签名）深度扫描固件前 N MB，可识别 SquashFS/JFFS2/UBIFS/uImage/DTB/压缩流/文件系统等。只读。",
+        "fn": "tool_fw_deep",
+        "write": False,
+        "params": {
+            "path": {"type": "string", "description": "固件文件绝对路径"},
+            "offset": {"type": "integer", "description": "起始偏移，默认 0"},
+            "size": {"type": "integer", "description": "扫描字节数，默认 8 MB，最大 32 MB"},
+            "max": {"type": "integer", "description": "最多返回命中数（默认 120）"},
+        },
+        "required": ["path"],
+    },
+    {
+        "name": "hw_open",
+        "desc": "打开 Altium 硬件文件（.SchDoc/.PcbDoc/.PcbLib/.PrjPcb），解析原理图/PCB 结构，返回板框尺寸、图层、元件与网络数量。只读。",
+        "fn": "tool_hw_open",
+        "write": False,
+        "params": {"path": {"type": "string", "description": "硬件文件绝对路径"}},
+        "required": ["path"],
+    },
+    {
+        "name": "hw_info",
+        "desc": "当前硬件文件概况：类型、板框尺寸、层数、元件/网络/图元统计与警告。",
+        "fn": "tool_hw_info",
+        "write": False,
+        "params": {},
+    },
+    {
+        "name": "hw_components",
+        "desc": "列出 PCB 元件（位号、封装、坐标、所在层），可按位号/封装过滤。原理图返回器件清单。",
+        "fn": "tool_hw_components",
+        "write": False,
+        "params": {
+            "filter": {"type": "string", "description": "位号或封装子串，可空"},
+            "max": {"type": "integer", "description": "最多返回（默认 120）"},
+        },
+    },
+    {
+        "name": "hw_nets",
+        "desc": "列出网络名与连接图元数量，可按名称过滤。",
+        "fn": "tool_hw_nets",
+        "write": False,
+        "params": {
+            "filter": {"type": "string", "description": "网络名子串，可空"},
+            "max": {"type": "integer", "description": "最多返回（默认 120）"},
+        },
+    },
+    {
+        "name": "hw_layers",
+        "desc": "列出 PCB 用到的图层（名称、类型、颜色）及每层图元数量。",
+        "fn": "tool_hw_layers",
+        "write": False,
+        "params": {},
+    },
+    {
+        "name": "hw_query",
+        "desc": "按网络或位号查询 PCB 图元（走线/焊盘/过孔等）的坐标与尺寸，用于追踪板上结构。",
+        "fn": "tool_hw_query",
+        "write": False,
+        "params": {
+            "net": {"type": "string", "description": "网络名，可空"},
+            "component": {"type": "string", "description": "位号，可空"},
+            "kind": {"type": "string", "enum": ["tracks", "vias", "pads", "texts", "all"], "description": "图元类型，默认 all"},
+            "max": {"type": "integer", "description": "最多返回（默认 80）"},
+        },
+    },
+    {
+        "name": "model_open",
+        "desc": "打开 AI 模型文件并做只读结构解析：GGUF/GGML、safetensors、ONNX、PyTorch/pickle、TFLite、RKNN、ncnn、HDF5、NPY/NPZ、Paddle、CoreML。返回格式、张量数、参数量与安全审计摘要。",
+        "fn": "tool_model_open",
+        "write": False,
+        "params": {"path": {"type": "string", "description": "模型文件路径"}},
+        "required": ["path"],
+    },
+    {
+        "name": "model_info",
+        "desc": "当前模型文件概况：格式、大小、张量/参数规模、元数据键、审计发现数、截断情况。",
+        "fn": "tool_model_info",
+        "write": False,
+        "params": {},
+    },
+    {
+        "name": "model_tensors",
+        "desc": "列出模型张量（名称、dtype、形状、参数量、偏移、字节数），可按名称/dtype 过滤。",
+        "fn": "tool_model_tensors",
+        "write": False,
+        "params": {
+            "filter": {"type": "string", "description": "名称或 dtype 子串，可空"},
+            "max": {"type": "integer", "description": "最多返回（默认 120）"},
+        },
+    },
+    {
+        "name": "model_security",
+        "desc": "模型安全审计：危险 pickle 全局引用、可疑事件、发现项与持久化存储块。",
+        "fn": "tool_model_security",
+        "write": False,
+        "params": {"max": {"type": "integer", "description": "最多返回（默认 60）"}},
+    },
+    {
+        "name": "model_strings",
+        "desc": "从模型文件提取可打印字符串（ASCII/UTF-16），用于找路径、URL、类名等线索。",
+        "fn": "tool_model_strings",
+        "write": False,
+        "params": {
+            "min_len": {"type": "integer", "description": "最短长度，默认 5"},
+            "max": {"type": "integer", "description": "最多返回（默认 200）"},
+            "max_bytes": {"type": "integer", "description": "最多扫描字节数，默认 8 MB"},
+        },
+    },
+    {
+        "name": "model_hex",
+        "desc": "读取模型文件指定偏移的十六进制内容，用于核对头部/自定义字段。",
+        "fn": "tool_model_hex",
+        "write": False,
+        "params": {
+            "offset": {"type": "integer", "description": "文件偏移，默认 0"},
+            "size": {"type": "integer", "description": "读取字节数，默认 256，最大 4096"},
+        },
+    },
+    {
+        "name": "mcp_status",
+        "desc": "查看外接 MCP 服务（如 REA）的启动状态、可用性与工具数量。",
+        "fn": "tool_mcp_status",
+        "write": False,
+        "params": {},
+    },
+    {
+        "name": "mcp_tools",
+        "desc": "列出 MCP 服务的工具（名称、说明、是否只读）。需要先启动该服务。",
+        "fn": "tool_mcp_tools",
+        "write": False,
+        "params": {
+            "server": {"type": "string", "description": "服务名，如 rea，可空表示全部已启动服务"},
+            "filter": {"type": "string", "description": "工具名/说明子串过滤，可空"},
+        },
+    },
+    {
+        "name": "mcp_call",
+        "desc": "调用 MCP 服务工具（如 REA 的二进制/固件分析能力）。非只读工具会请求用户确认。",
+        "fn": "tool_mcp_call",
+        "write": False,
+        "params": {
+            "server": {"type": "string", "description": "服务名，如 rea"},
+            "tool": {"type": "string", "description": "工具名"},
+            "arguments": {"type": "object", "description": "工具参数对象"},
+        },
+        "required": ["server", "tool"],
+    },
+    {
+        "name": "save_report",
+        "desc": "把 Markdown 分析报告保存到 data/reports 并返回路径。",
+        "fn": "tool_save_report",
+        "write": False,
+        "params": {
+            "markdown": {"type": "string", "description": "报告正文"},
+            "title": {"type": "string", "description": "文件名标题，可空"},
+        },
+        "required": ["markdown"],
+    },
+]
+
+
+def _schema(params=None, required=None):
+    return {
+        "type": "object",
+        "properties": params or {},
+        "required": required or [],
+    }
+
+
+def _u16(data, off, endian="<"):
+    return struct.unpack_from(endian + "H", data, off)[0]
+
+
+def _u32(data, off, endian="<"):
+    return struct.unpack_from(endian + "I", data, off)[0]
+
+
+def _is_dangerous_import(name):
+    n = re.sub(r"^_+", "", str(name or "").lower())
+    n = re.sub(r"@.*$", "", n)
+    n = n.split("!")[-1]
+    return n in DANGEROUS_IMPORTS
+
+
+def _extract_json(text):
+    dec = json.JSONDecoder()
+    found = None
+    i = 0
+    while True:
+        i = text.find("{", i)
+        if i < 0:
+            break
+        try:
+            obj, _end = dec.raw_decode(text[i:])
+            if isinstance(obj, dict) and any(k in obj for k in ("tool", "final", "answer")):
+                found = obj
+        except Exception:
+            pass
+        i += 1
+    return found
+
+
+def _pe_mitigations(data):
+    if len(data) < 0x40:
+        return {"格式": "PE", "备注": "文件过短"}
+    e = _u32(data, 0x3C)
+    if e + 24 > len(data) or data[e:e + 4] != b"PE\0\0":
+        return {"格式": "PE", "备注": "PE 头解析失败"}
+    coff = e + 4
+    machine = _u16(data, coff)
+    opt = coff + 20
+    dll = _u16(data, opt + 0x46) if opt + 0x48 <= len(data) else 0
+    canary = (b"__security_check_cookie" in data) or (b"___security_cookie" in data)
+    arch = {0x8664: "x64", 0x14C: "x86", 0xAA64: "ARM64"}.get(machine, hex(machine))
+    return {
+        "格式": f"PE ({arch})",
+        "ASLR": "开 (DYNAMIC_BASE)" if dll & 0x40 else "关",
+        "DEP": "开 (NX_COMPAT)" if dll & 0x100 else "关",
+        "CFG": "开 (GUARD_CF)" if dll & 0x4000 else "关",
+        "SEH": "关 (NO_SEH)" if dll & 0x400 else "开",
+        "Canary": "命中 (启发式)" if canary else "未命中 (启发式)",
+    }
+
+
+def _elf_mitigations(data):
+    if len(data) < 0x40:
+        return {"格式": "ELF", "备注": "文件过短"}
+    is64 = data[4] == 2
+    end = "<" if data[5] == 1 else ">"
+    e_type = _u16(data, 16, end)
+    phoff = struct.unpack_from(end + ("Q" if is64 else "I"), data, 32 if is64 else 28)[0]
+    phentsize = _u16(data, 54 if is64 else 42, end)
+    phnum = _u16(data, 56 if is64 else 44, end)
+    nx = None
+    has_relro = False
+    bind_now = False
+    for i in range(min(int(phnum), 128)):
+        off = phoff + i * phentsize
+        if off + phentsize > len(data):
+            break
+        p_type = _u32(data, off, end)
+        if is64:
+            p_flags = _u32(data, off + 4, end)
+            p_offset = struct.unpack_from(end + "Q", data, off + 8)[0]
+            p_filesz = struct.unpack_from(end + "Q", data, off + 32)[0]
+        else:
+            p_offset = _u32(data, off + 4, end)
+            p_filesz = _u32(data, off + 16, end)
+            p_flags = _u32(data, off + 24, end)
+        if p_type == 0x6474E551:
+            nx = not bool(p_flags & 1)
+        elif p_type == 0x6474E552:
+            has_relro = True
+        elif p_type == 2 and p_filesz:
+            step = 16 if is64 else 8
+            for j in range(min(int(p_filesz) // step, 4096)):
+                d_off = int(p_offset) + j * step
+                if d_off + step > len(data):
+                    break
+                tag = struct.unpack_from(end + ("Q" if is64 else "I"), data, d_off)[0]
+                val = struct.unpack_from(end + ("Q" if is64 else "I"), data, d_off + (8 if is64 else 4))[0]
+                if tag == 24 or (tag == 30 and val & 8) or (tag == 0x6FFFFFFB and val & 1):
+                    bind_now = True
+    relro = "full" if (has_relro and bind_now) else ("partial" if has_relro else "none")
+    canary = b"__stack_chk_fail" in data
+    return {
+        "格式": f"ELF {'64' if is64 else '32'} 位",
+        "PIE": "开 (ET_DYN)" if e_type == 3 else "关 (ET_EXEC)",
+        "NX": "开" if nx is not False else "关（GNU_STACK 可执行）",
+        "RELRO": {"full": "full (BIND_NOW)", "partial": "partial", "none": "无"}[relro],
+        "Canary": "命中 (启发式)" if canary else "未命中 (启发式)",
+    }
+
+
+def mitigating_info(path):
+    if not path or not os.path.isfile(path):
+        return {"格式": "未知", "备注": "原始文件不可读"}
+    if str(path).lower().endswith((".gzf", ".gpr", ".rep")):
+        return {"格式": "Ghidra 数据库", "备注": "保护属性请对原始可执行文件分析"}
+    try:
+        with open(path, "rb") as f:
+            data = f.read(16 * 1024 * 1024)
+    except OSError as e:
+        return {"格式": "未知", "备注": f"读取失败: {e}"}
+    if data[:2] == b"MZ":
+        return _pe_mitigations(data)
+    if data[:4] == b"\x7fELF":
+        return _elf_mitigations(data)
+    return {"格式": "裸数据/固件", "备注": "无标准 PE/ELF 保护属性；固件请到“固件分析”页扫描容器"}
+
+
+class AgentManager:
+    def __init__(self, base_dir, settings_path, static, gdb, delta, hw=None, mcp=None):
+        self.base_dir = Path(base_dir)
+        self.settings_path = Path(settings_path)
+        self.static = static
+        self.gdb = gdb
+        self.delta = delta
+        self.hw = hw
+        self.mcp = mcp
+        self.reports_dir = Path(settings_path).parent / "reports"
+        self.lock = threading.RLock()
+        self.events = []
+        self.msgs = []
+        self.seq = 0
+        self.running = False
+        self.steps = 0
+        self.abort = threading.Event()
+        self.pending = None
+        self._cache = {}
+        self._model_data = None
+        self.local = LocalLLM(self.base_dir, Path(settings_path).parent)
+        self._tool_map = {t["name"]: t for t in TOOL_SPECS}
+
+    # ---------------- config ----------------
+    def _read_cfg_file(self):
+        try:
+            raw = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+    def load_config(self):
+        raw = self._read_cfg_file()
+        a = raw.get("agent")
+        cfg = dict(AGENT_DEFAULTS)
+        if isinstance(a, dict):
+            cfg.update({k: a[k] for k in a if k in AGENT_DEFAULTS})
+        return cfg
+
+    def save_config(self, patch):
+        with self.lock:
+            raw = self._read_cfg_file()
+            cfg = self.load_config()
+            cfg.update({k: v for k, v in patch.items() if k in AGENT_DEFAULTS})
+            raw["agent"] = cfg
+            self.settings_path.write_text(
+                json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+        return cfg
+
+    def masked_config(self):
+        cfg = self.load_config()
+        key = str(cfg.get("api_key") or "")
+        return {
+            "provider": cfg.get("provider"),
+            "base_url": cfg.get("base_url"),
+            "model": cfg.get("model"),
+            "cli_cmd": cfg.get("cli_cmd"),
+            "max_steps": cfg.get("max_steps"),
+            "confirm_writes": bool(cfg.get("confirm_writes")),
+            "api_key_set": bool(key),
+            "api_key_hint": ("…" + key[-4:]) if len(key) >= 3 else "",
+        }
+
+    def brain_status(self):
+        cfg = self.load_config()
+        p = cfg.get("provider") or "openai"
+        if p == "openai":
+            ok = bool(cfg.get("api_key")) and bool(cfg.get("base_url")) and bool(cfg.get("model"))
+            host = ""
+            try:
+                host = urlparse.urlsplit(str(cfg.get("base_url") or "")).netloc
+            except Exception:
+                pass
+            return {"provider": p, "configured": ok,
+                    "label": f"{cfg.get('model') or '?'} @ {host or '?'}",
+                    "hint": "" if ok else "未填写 API Key：点“大脑设置”粘贴 DeepSeek 等 OpenAI 兼容 key"}
+        if p == "local":
+            st = self.local.status()
+            return {"provider": p, "configured": bool(st.get("ready")),
+                    "label": st.get("label") or "本地小模型",
+                    "hint": st.get("hint") or "", "local": st}
+        if p == "cli":
+            cmd = str(cfg.get("cli_cmd") or "").strip()
+            first = ""
+            try:
+                first = shlex.split(cmd, posix=False)[0].strip('"') if cmd else ""
+            except Exception:
+                first = cmd.split()[0] if cmd else ""
+            exists = bool(first) and (os.path.isfile(first) or shutil.which(first))
+            return {"provider": p, "configured": exists,
+                    "label": first or "未配置命令",
+                    "hint": "" if exists else "填写可用的命令行大脑，例如 codex exec --skip-git-repo-check -s read-only --ephemeral -"}
+        if p == "mock":
+            return {"provider": p, "configured": True, "label": "模拟后端（仅测试）", "hint": ""}
+        return {"provider": p, "configured": False, "label": p, "hint": "未知后端类型"}
+
+    def test_brain(self, patch):
+        """用表单里的临时配置探测模型接口，不落盘、不暴露 key。"""
+        cfg = self.load_config()
+        for k in ("provider", "base_url", "model", "cli_cmd"):
+            if patch.get(k) is not None:
+                cfg[k] = str(patch.get(k) or "").strip()
+        if patch.get("api_key"):
+            cfg["api_key"] = str(patch["api_key"]).strip()
+        p = cfg.get("provider") or "openai"
+        if p == "mock":
+            return {"ok": True, "detail": "模拟后端可用（仅测试，不做真实分析）", "latency": 0}
+        if p == "local":
+            if not self.local.status().get("ready"):
+                return {"ok": False, "detail": "本地模型未下载：在下方点“下载并启动”（约 0.5GB，仅首次）"}
+            t0 = time.time()
+            self.local.ensure()
+            self.local.chat([{"role": "user", "content": "只回复 pong"}], max_tokens=8)
+            latency = round(time.time() - t0, 2)
+            return {"ok": True, "detail": f"本地模型可用 · {latency}s · {self.local.status().get('model')}",
+                    "latency": latency}
+        if p == "cli":
+            cmd = str(cfg.get("cli_cmd") or "").strip()
+            if not cmd:
+                raise RuntimeError("未配置命令行大脑")
+            try:
+                first = shlex.split(cmd, posix=False)[0].strip('"')
+            except Exception:
+                first = cmd.split()[0]
+            exists = bool(first) and (os.path.isfile(first) or shutil.which(first))
+            if not exists:
+                return {"ok": False, "detail": f"找不到命令: {first}（检查路径或 PATH）"}
+            return {"ok": True, "detail": "命令存在；协议需实际发一条消息验证（每步会新起进程，可能较慢）"}
+        if p != "openai":
+            raise RuntimeError("provider 必须是 openai/local/cli/mock")
+        base = str(cfg.get("base_url") or "").strip().rstrip("/")
+        key = str(cfg.get("api_key") or "").strip()
+        model = str(cfg.get("model") or "").strip()
+        if not base:
+            raise RuntimeError("未配置 base_url（例如 https://api.deepseek.com/v1）")
+        if not key:
+            raise RuntimeError("未填写 API Key")
+        if not model:
+            raise RuntimeError("未填写模型名（例如 deepseek-chat）")
+        url = base if base.endswith("/chat/completions") else base + "/chat/completions"
+        body = {"model": model, "messages": [{"role": "user", "content": "只回复 pong"}],
+                "max_tokens": 8, "temperature": 0.1, "stream": False}
+        req = urlrequest.Request(
+            url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
+        t0 = time.time()
+        try:
+            with urlrequest.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urlerror.HTTPError as e:
+            detail = ""
+            try:
+                err = json.loads(e.read().decode("utf-8", "ignore"))
+                detail = (err.get("error") or {}).get("message") or ""
+            except Exception:
+                pass
+            hint = "（检查 API Key / 余额 / base_url）" if e.code in (401, 403) else ""
+            raise RuntimeError(f"接口 HTTP {e.code}{hint}: {detail or e.reason}")
+        except Exception as e:
+            raise RuntimeError(f"连接失败: {e}")
+        latency = round(time.time() - t0, 2)
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError("接口返回为空，可能 base_url 不是 OpenAI 兼容接口")
+        return {"ok": True,
+                "detail": f"连接成功 · {latency}s · 模型 {data.get('model') or model}",
+                "latency": latency}
+
+    # ---------------- state ----------------
+    def _event(self, kind, **fields):
+        with self.lock:
+            self.seq += 1
+            ev = {"seq": self.seq, "kind": kind, "ts": time.strftime("%H:%M:%S")}
+            ev.update(fields)
+            self.events.append(ev)
+            if len(self.events) > 400:
+                self.events = self.events[-400:]
+            return ev
+
+    def state(self, since=0):
+        with self.lock:
+            evs = [dict(e) for e in self.events if int(e.get("seq", 0)) > int(since)]
+            if int(since) <= 0 and len(evs) > 120:
+                evs = evs[-120:]
+            pending = None
+            if self.pending:
+                pending = {"id": self.pending["id"], "name": self.pending["name"],
+                           "args": self.pending["args"], "ts": self.pending["ts"]}
+            return {
+                "running": self.running,
+                "steps": self.steps,
+                "pending": pending,
+                "events": evs,
+                "seq": self.seq,
+                "config": self.masked_config(),
+                "brain": self.brain_status(),
+                "tools": [{"name": t["name"], "desc": t["desc"], "write": bool(t.get("write"))}
+                          for t in TOOL_SPECS],
+                "has_static": bool(self.static.meta),
+                "local": self.local.status(),
+            }
+
+    # ---------------- session control ----------------
+    def chat(self, text, selection=None):
+        text = (text or "").strip()
+        if not text:
+            raise RuntimeError("消息为空")
+        with self.lock:
+            if self.running:
+                raise RuntimeError("助手正在执行，请先停止或等待完成")
+            self.running = True
+            self.steps = 0
+            self.abort.clear()
+        ctx = self._context_text(selection or {})
+        visible = text
+        self._event("user", text=visible)
+        with self.lock:
+            self.msgs.append({"role": "user", "content": text + ("\n\n[工作台上下文]\n" + ctx if ctx else "")})
+        t = threading.Thread(target=self._run, name="takeapart-agent", daemon=True)
+        t.start()
+        return {"started": True}
+
+    def stop(self):
+        self.abort.set()
+        with self.lock:
+            item = self.pending
+        if item:
+            item["approved"] = False
+            item["event"].set()
+        return {"stopping": True}
+
+    def reset(self):
+        with self.lock:
+            if self.running:
+                raise RuntimeError("助手正在执行，无法清空")
+            self.events = []
+            self.msgs = []
+            self.pending = None
+        return {"reset": True}
+
+    def approve(self, aid, allow):
+        with self.lock:
+            item = self.pending
+            if not item or item.get("id") != aid:
+                raise RuntimeError("没有等待确认的操作（可能已超时或已处理）")
+            item["approved"] = bool(allow)
+            name = item["name"]
+        item["event"].set()
+        return {"approved": bool(allow), "name": name}
+
+    def _context_text(self, sel):
+        parts = []
+        meta = self.static.meta
+        if meta:
+            parts.append(
+                f"目标: {meta.get('path')} | 架构 {meta.get('proc') or '?'}/{meta.get('bits') or '?'} 位"
+                f" | 基址 {hex(int(meta.get('base') or 0))} | 入口 {hex(int(meta.get('entry') or 0))}")
+            if self.gdb.active:
+                try:
+                    st = self.gdb.snapshot(False)
+                    frames = st.get("frames") or []
+                    parts.append(
+                        f"调试器: active pid={st.get('pid') or '?'} stopped={bool(st.get('stopped'))}"
+                        f" pc={st.get('pc') or '?'} func={frames[0].get('func') if frames else '?'}"
+                        f" delta={hex(self.delta['value']) if self.delta.get('value') is not None else '未计算'}")
+                except Exception:
+                    parts.append("调试器: 状态读取失败")
+            else:
+                parts.append("调试器: 未加载")
+        elif self.hw is not None and getattr(self.hw, "path", ""):
+            pass
+        elif not self._model_data:
+            parts.append("尚未打开目标文件")
+        if self.hw is not None and getattr(self.hw, "path", ""):
+            try:
+                hst = self.hw.state()
+                summ = hst.get("summary") or {}
+                parts.append(
+                    f"硬件: {hst.get('kind')} {hst.get('name')} | "
+                    f"板框 {summ.get('board') or summ.get('size') or '?'} | "
+                    f"元件 {len(hst.get('components') or [])} 网络 {len(hst.get('nets') or [])}"
+                    f" 层 {len(hst.get('layers') or [])}")
+            except Exception:
+                parts.append(f"硬件: 已打开 {getattr(self.hw, 'path', '')}")
+        model = self._model_data
+        if model:
+            parts.append(
+                f"模型: {model.get('name')} | {model.get('format_name') or model.get('format')} | "
+                f"{model.get('size')} 字节 | 张量 {(model.get('counts') or {}).get('tensors', 0)}"
+                f" | 审计发现 {len(model.get('findings') or [])}")
+        if sel.get("func") or sel.get("addr"):
+            parts.append(f"界面选中: {sel.get('func') or '?'} @ {sel.get('addr') or '?'}"
+                         f"（视图 {sel.get('view') or '?'}）")
+        return "\n".join(parts)
+
+    # ---------------- agent loop ----------------
+    def _run(self):
+        cfg = self.load_config()
+        try:
+            max_steps = max(1, min(int(cfg.get("max_steps") or 16), 40))
+            for step in range(max_steps):
+                if self.abort.is_set():
+                    self._event("note", text="已停止")
+                    return
+                with self.lock:
+                    self.steps = step + 1
+                reply = self._complete(cfg)
+                calls = reply.get("tool_calls") or []
+                content = (reply.get("content") or "").strip()
+                if not calls:
+                    if not content:
+                        content = "（模型没有返回内容）"
+                    with self.lock:
+                        self.msgs.append({"role": "assistant", "content": content})
+                    self._event("assistant", text=content)
+                    return
+                with self.lock:
+                    self.msgs.append({"role": "assistant", "content": content, "tool_calls": calls})
+                if content:
+                    self._event("assistant", text=content)
+                for call in calls:
+                    if self.abort.is_set():
+                        break
+                    self._execute(call, cfg)
+                if self.abort.is_set():
+                    self._event("note", text="已停止")
+                    return
+            self._event("error", text=f"已达到最大步数 {max_steps}。可以继续发消息让我接着做，或在设置里提高步数上限。")
+        except Exception as e:
+            self._event("error", text=f"执行失败：{e}")
+        finally:
+            with self.lock:
+                self.running = False
+                self.steps = 0
+                self.pending = None
+
+    def _execute(self, call, cfg):
+        fn = call.get("function") or {}
+        name = str(fn.get("name") or "")
+        raw = fn.get("arguments")
+        args = {}
+        if isinstance(raw, dict):
+            args = raw
+        elif isinstance(raw, str) and raw.strip():
+            try:
+                args = json.loads(raw)
+            except Exception:
+                args = {"_parse_error": raw[:200]}
+        if not isinstance(args, dict):
+            args = {}
+        spec = self._tool_map.get(name)
+        started = time.time()
+        if spec and spec.get("write") and cfg.get("confirm_writes", True):
+            if not self._wait_approval(name, args):
+                text = json.dumps({"error": "用户拒绝或等待确认超时，本次写操作未执行"}, ensure_ascii=False)
+                with self.lock:
+                    self.msgs.append({"role": "tool", "tool_call_id": call.get("id") or name,
+                                      "name": name, "content": text})
+                self._event("tool", name=name, args=args, ok=False, denied=True,
+                            dur=round(time.time() - started, 2), text=text, write=True)
+                return
+        try:
+            if not spec:
+                raise RuntimeError(f"未知工具: {name}")
+            data = getattr(self, spec["fn"])(args)
+            ok = True
+            text = json.dumps(data, ensure_ascii=False, indent=1)
+        except Exception as e:
+            ok = False
+            text = json.dumps({"error": str(e)}, ensure_ascii=False)
+        dur = round(time.time() - started, 2)
+        with self.lock:
+            self.msgs.append({"role": "tool", "tool_call_id": call.get("id") or name,
+                              "name": name, "content": text[:16000]})
+        self._event("tool", name=name, args=args, ok=ok, dur=dur,
+                    text=text[:20000], write=bool(spec and spec.get("write")))
+
+    def _wait_approval(self, name, args):
+        ev = threading.Event()
+        item = {"id": uuid.uuid4().hex[:10], "name": name, "args": args,
+                "event": ev, "approved": None, "ts": time.strftime("%H:%M:%S")}
+        with self.lock:
+            self.pending = item
+        self._event("note", text=f"等待确认：{name}")
+        ev.wait(timeout=600)
+        with self.lock:
+            approved = bool(item.get("approved"))
+            self.pending = None
+        return approved
+
+    # ---------------- providers ----------------
+    def _wire_messages(self):
+        with self.lock:
+            msgs = [dict(m) for m in self.msgs]
+        while msgs and msgs[0].get("role") == "tool":
+            msgs.pop(0)
+        if len(msgs) > 60:
+            msgs = msgs[-60:]
+            while msgs and msgs[0].get("role") == "tool":
+                msgs.pop(0)
+        out = []
+        for m in msgs:
+            m = dict(m)
+            c = m.get("content")
+            if isinstance(c, str) and len(c) > 16000:
+                m["content"] = c[:16000] + "\n…[截断]"
+            out.append(m)
+        return [{"role": "system", "content": SYSTEM_PROMPT}] + out
+
+    def _complete(self, cfg):
+        provider = cfg.get("provider") or "openai"
+        if provider == "mock":
+            return self._complete_mock()
+        if provider == "local":
+            return self._complete_local(cfg)
+        if provider == "cli":
+            return self._complete_cli(cfg)
+        return self._complete_openai(cfg)
+
+    def _complete_openai(self, cfg):
+        base = str(cfg.get("base_url") or "").strip().rstrip("/")
+        key = str(cfg.get("api_key") or "").strip()
+        model = str(cfg.get("model") or "deepseek-chat")
+        if not base:
+            raise RuntimeError("未配置 base_url（分析助手 → 大脑设置）")
+        if not key:
+            raise RuntimeError("未填写 API Key（分析助手 → 大脑设置）")
+        url = base if base.endswith("/chat/completions") else base + "/chat/completions"
+        wire = []
+        for m in self._wire_messages():
+            if m.get("role") == "tool":
+                m = {"role": "tool", "tool_call_id": m.get("tool_call_id") or "",
+                     "content": m.get("content") or ""}
+            wire.append(m)
+        body = {
+            "model": model,
+            "messages": wire,
+            "temperature": float(cfg.get("temperature") or 0.2),
+            "stream": False,
+        }
+        tools = []
+        for t in TOOL_SPECS:
+            tools.append({"type": "function", "function": {
+                "name": t["name"], "description": t["desc"],
+                "parameters": _schema(t.get("params"), t.get("required")),
+            }})
+        if tools:
+            body["tools"] = tools
+        req = urlrequest.Request(
+            url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + key})
+        try:
+            with urlrequest.urlopen(req, timeout=240) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urlerror.HTTPError as e:
+            detail = ""
+            try:
+                err = json.loads(e.read().decode("utf-8", "ignore"))
+                detail = (err.get("error") or {}).get("message") or ""
+            except Exception:
+                pass
+            hint = "（检查 API Key / 余额 / base_url）" if e.code in (401, 403) else ""
+            raise RuntimeError(f"模型接口 HTTP {e.code}{hint}: {detail or e.reason}")
+        except Exception as e:
+            raise RuntimeError(f"连接模型接口失败: {e}")
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError("模型返回为空: " + json.dumps(data, ensure_ascii=False)[:400])
+        msg = choices[0].get("message") or {}
+        calls = []
+        for i, tc in enumerate(msg.get("tool_calls") or []):
+            fn = tc.get("function") or {}
+            args = fn.get("arguments")
+            if isinstance(args, dict):
+                args = json.dumps(args, ensure_ascii=False)
+            calls.append({
+                "id": tc.get("id") or f"call_{int(time.time() * 1000)}_{i}",
+                "type": "function",
+                "function": {"name": fn.get("name") or "", "arguments": args or "{}"},
+            })
+        return {"content": (msg.get("content") or "").strip(), "tool_calls": calls}
+
+    def _cli_prompt(self):
+        lines = [SYSTEM_PROMPT, "", "可用工具（name / 说明 / 参数 JSON Schema）："]
+        for t in TOOL_SPECS:
+            tag = " [写操作]" if t.get("write") else ""
+            lines.append(f"- {t['name']}{tag}: {t['desc']} "
+                         f"参数={json.dumps(_schema(t.get('params'), t.get('required')), ensure_ascii=False)}")
+        lines += [
+            "",
+            "输出协议：每一轮只输出一个 JSON 对象，不要输出其它文字、不要用 Markdown 代码块。",
+            '调用工具：{"thought":"简短理由","tool":"工具名","args":{...}}',
+            '结束任务：{"thought":"简短理由","final":"给用户的最终答复"}',
+            "不要使用你自己的 shell/文件工具；所有分析必须通过上面的工具完成。",
+            "",
+            "对话记录：",
+        ]
+        for m in self._wire_messages()[1:]:
+            role = m.get("role")
+            if role == "user":
+                lines.append(f"[用户] {m.get('content')}")
+            elif role == "assistant":
+                if m.get("content"):
+                    lines.append(f"[助手] {m.get('content')}")
+                for tc in m.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    lines.append(f"[助手调用] {fn.get('name')}({fn.get('arguments')})")
+            elif role == "tool":
+                lines.append(f"[工具结果 {m.get('name') or ''}] {str(m.get('content') or '')[:12000]}")
+        lines += ["", "请输出下一步 JSON："]
+        return "\n".join(lines)
+
+    def _complete_cli(self, cfg):
+        cmd = str(cfg.get("cli_cmd") or "").strip()
+        if not cmd:
+            raise RuntimeError("未配置命令行大脑（大脑设置里可填 Codex/Claude 命令）")
+        prompt = self._cli_prompt()
+        try:
+            proc = subprocess.run(
+                cmd, shell=True, input=prompt, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=300,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                cwd=str(self.base_dir))
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("命令行大脑超时（300 秒）")
+        out = (proc.stdout or "").strip()
+        if proc.returncode != 0 and not out:
+            raise RuntimeError(f"命令行大脑退出码 {proc.returncode}: {(proc.stderr or '')[-600:]}")
+        obj = _extract_json(out)
+        if isinstance(obj, dict):
+            thought = str(obj.get("thought") or obj.get("thinking") or "").strip()
+            if "final" in obj or "answer" in obj:
+                final = obj.get("final", obj.get("answer"))
+                return {"content": str(final or "").strip(), "tool_calls": []}
+            name = obj.get("tool") or obj.get("name")
+            args = obj.get("args") or obj.get("arguments") or {}
+            if name and isinstance(args, dict):
+                return {"content": thought, "tool_calls": [{
+                    "id": f"cli_{int(time.time() * 1000)}", "type": "function",
+                    "function": {"name": str(name), "arguments": json.dumps(args, ensure_ascii=False)},
+                }]}
+        return {"content": out or "（命令行大脑没有输出）", "tool_calls": []}
+
+    # ---------------- 本地小模型 ----------------
+    def _local_prompt(self):
+        head = ["可用工具（name(参数): 说明）："]
+        for name, argsl, desc in LOCAL_TOOLS:
+            head.append(f"- {name}({argsl}): {desc}")
+        head += [
+            "",
+            "输出规则：每轮只输出一个 JSON 对象，不要输出其它文字或代码块。",
+            '调用工具：{"tool":"工具名","args":{...}}',
+            '结束回答：{"final":"给用户的最终答复"}',
+            "",
+            "对话记录：",
+        ]
+        blocks = []
+        for m in self._wire_messages()[1:][-10:]:
+            role = m.get("role")
+            if role == "user":
+                blocks.append("[用户] " + str(m.get("content") or "")[:2000])
+            elif role == "assistant":
+                if m.get("content"):
+                    blocks.append("[助手] " + str(m.get("content"))[:1200])
+                for tc in m.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    blocks.append(f"[助手调用] {fn.get('name')}({fn.get('arguments')})"[:800])
+            elif role == "tool":
+                blocks.append(f"[工具结果 {m.get('name') or ''}] {str(m.get('content') or '')[:1200]}")
+        body, size = [], 0
+        for block in reversed(blocks):
+            if size + len(block) > 5000:
+                break
+            body.append(block)
+            size += len(block) + 1
+        body.reverse()
+        return "\n".join(head + body + ["", "请输出下一步 JSON："])
+
+    def _complete_local(self, cfg):
+        st = self.local.status()
+        if not st.get("ready"):
+            raise RuntimeError("本地模型还没准备好：请到“分析助手 → 大脑设置 → 本地模型”点“下载并启动”（约 0.5GB，仅首次）")
+        prompt = self._local_prompt()
+        text = self.local.chat(
+            [{"role": "system", "content": LOCAL_SYSTEM},
+             {"role": "user", "content": prompt}],
+            temperature=float(cfg.get("temperature") or 0.2), max_tokens=512)
+        obj = _extract_json(text)
+        if isinstance(obj, dict):
+            thought = str(obj.get("thought") or "").strip()
+            if "final" in obj or "answer" in obj:
+                final = obj.get("final", obj.get("answer"))
+                return {"content": str(final or "").strip() or thought, "tool_calls": []}
+            name = obj.get("tool") or obj.get("name")
+            args = obj.get("args") or obj.get("arguments") or {}
+            if name and isinstance(args, dict):
+                return {"content": thought, "tool_calls": [{
+                    "id": f"local_{int(time.time() * 1000)}", "type": "function",
+                    "function": {"name": str(name), "arguments": json.dumps(args, ensure_ascii=False)},
+                }]}
+        return {"content": text or "（本地模型没有输出）", "tool_calls": []}
+
+    def _mock_call(self, name, args):
+        return {"id": f"mock_{uuid.uuid4().hex[:6]}", "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+    def _complete_mock(self):
+        with self.lock:
+            msgs = list(self.msgs)
+        user = ""
+        start = 0
+        for i in range(len(msgs) - 1, -1, -1):
+            if msgs[i].get("role") == "user":
+                user = str(msgs[i].get("content") or "")
+                start = i
+                break
+        n = sum(1 for m in msgs[start:] if m.get("role") == "assistant" and m.get("tool_calls"))
+        if "写测试" in user:
+            if n == 0:
+                return {"content": "准备测试写操作审批流程。",
+                        "tool_calls": [self._mock_call("dbg_run", {"args": ""})]}
+            return {"content": "写测试流程结束：工具结果已返回（见工具事件）。", "tool_calls": []}
+        if n == 0:
+            return {"content": "先做总体侦察。", "tool_calls": [self._mock_call("recon", {})]}
+        if n == 1:
+            return {"content": "定位 verify 并反编译。",
+                    "tool_calls": [self._mock_call("decompile", {"target": "verify"})]}
+        return {"content": "已完成侦察与反编译，verify 的逻辑细节见上面的工具结果。", "tool_calls": []}
+
+    # ---------------- tool helpers ----------------
+    def _meta(self):
+        meta = self.static.meta
+        if not meta:
+            raise RuntimeError("尚未打开文件：请先在“静态分析”页打开目标")
+        return meta
+
+    def _target_ea(self, args, key="target"):
+        raw = str(args.get(key) or "").strip()
+        if not raw:
+            raise RuntimeError(f"缺少 {key}（函数名或地址）")
+        m = re.fullmatch(r"0x([0-9a-fA-F]+)", raw)
+        if m:
+            return int(m.group(1), 16)
+        if re.fullmatch(r"\d+", raw):
+            return int(raw)
+        self._meta()
+        d = self.static.call("lookup", {"name": raw}) or {}
+        if d.get("ea") is None:
+            raise RuntimeError(f"找不到符号: {raw}")
+        return int(d["ea"])
+
+    def _cached_static(self, kind, cmd, args):
+        meta = self._meta()
+        path = meta.get("path")
+        with self.lock:
+            if self._cache.get("path") != path:
+                self._cache = {"path": path}
+            if kind in self._cache:
+                return self._cache[kind]
+        data = self.static.call(cmd, args)
+        with self.lock:
+            if self._cache.get("path") == path:
+                self._cache[kind] = data
+        return data
+
+    def _functions(self):
+        return self._cached_static("functions", "functions", {"max": 60000}).get("functions") or []
+
+    def _imports(self):
+        return self._cached_static("imports", "imports", {}).get("imports") or []
+
+    def _strings(self):
+        return self._cached_static("strings", "strings", {"min_len": 3, "max": 20000}).get("strings") or []
+
+    def _segments(self):
+        return self._cached_static("segments", "segments", {}).get("segments") or []
+
+    # ---------------- tools: static ----------------
+    def tool_recon(self, args):
+        meta = self._meta()
+        funcs = self._functions()
+        imps = self._imports()
+        strs = self._strings()
+        segs = self._segments()
+        danger, seen = [], set()
+        for im in imps:
+            nm = im.get("name") or ""
+            if _is_dangerous_import(nm):
+                key = (im.get("module"), nm)
+                if key in seen:
+                    continue
+                seen.add(key)
+                danger.append({"module": im.get("module") or "", "name": nm,
+                               "ea": im.get("ea") or 0})
+        key_re = re.compile(r"(verify|licen|serial|check|auth|passw|valid|crack|flag)", re.I)
+        main_re = re.compile(r"(^|_)(main|winmain|wmain)(@|$)", re.I)
+        cands = []
+        for f in funcs:
+            if f.get("lib") or f.get("thunk"):
+                continue
+            n = f.get("name") or ""
+            if key_re.search(n):
+                cands.append((0, {"ea": f["ea"], "name": n, "size": f.get("size", 0)}))
+            elif main_re.search(n):
+                cands.append((1, {"ea": f["ea"], "name": n, "size": f.get("size", 0)}))
+        cands.sort(key=lambda x: (x[0], x[1]["name"].lower()))
+        interesting = []
+        pat = re.compile(
+            r"(licen|serial|key|passw|passwd|password|flag|correct|wrong|invalid|denied|accept|"
+            r"congrat|success|fail|error|注册|激活|授权|序列号|密钥|密码|正确|错误|失败|成功)", re.I)
+        for s in strs:
+            t = s.get("text") or ""
+            if len(t) > 160 or not t.strip():
+                continue
+            if pat.search(t):
+                interesting.append({"ea": s.get("ea"), "text": t})
+        return {
+            "file": meta.get("path"),
+            "arch": {"proc": meta.get("proc"), "bits": meta.get("bits")},
+            "base": hex(int(meta.get("base") or 0)),
+            "entry": hex(int(meta.get("entry") or 0)),
+            "counts": {"functions": len(funcs), "imports": len(imps), "strings": len(strs)},
+            "segments": [{"name": s.get("name"), "start": hex(int(s["start"])),
+                          "end": hex(int(s["end"])), "perm": s.get("perm")}
+                         for s in segs[:40]],
+            "candidate_functions": [c[1] for c in cands[:20]],
+            "dangerous_imports": danger[:40],
+            "interesting_strings": interesting[:30],
+            "mitigations": mitigating_info(meta.get("path")),
+            "notes": ["地址为静态地址；动态调试时运行地址 = 静态地址 + delta。"],
+        }
+
+    def tool_list_functions(self, args):
+        self._meta()
+        flt = str(args.get("filter") or "").strip().lower()
+        cap = max(1, min(int(args.get("max") or 80), 500))
+        out = []
+        truncated = False
+        for f in self._functions():
+            if f.get("lib") or f.get("thunk"):
+                continue
+            n = f.get("name") or ""
+            if flt and flt not in n.lower():
+                continue
+            out.append({"ea": f["ea"], "name": n, "size": f.get("size", 0)})
+            if len(out) >= cap:
+                truncated = True
+                break
+        return {"count": len(out), "functions": out, "truncated": truncated}
+
+    def tool_decompile(self, args):
+        ea = self._target_ea(args)
+        d = self.static.call("decompile", {"ea": ea}) or {}
+        return {"ea": d.get("ea", ea), "name": d.get("name") or "",
+                "text": (d.get("text") or "")[:60000]}
+
+    def tool_disasm(self, args):
+        ea = self._target_ea(args)
+        cap = max(4, min(int(args.get("max") or 80), 300))
+        d = self.static.call("disasm", {"ea": ea, "max": cap}) or {}
+        return {"name": d.get("name") or "", "start": d.get("start", ea),
+                "end": d.get("end"), "count": len(d.get("lines") or []),
+                "lines": [{"ea": l.get("ea"), "text": l.get("text"), "bytes": l.get("bytes")}
+                          for l in d.get("lines") or []]}
+
+    def tool_pseudo(self, args):
+        ea = self._target_ea(args)
+        cap = max(100, min(int(args.get("max") or 800), 2000))
+        return self.static.call("pseudo", {"ea": ea, "max": cap, "any": False})
+
+    def tool_xrefs(self, args):
+        ea = self._target_ea(args)
+        direction = str(args.get("direction") or "to").lower()
+        if direction not in ("to", "from"):
+            direction = "to"
+        d = self.static.call("xrefs", {"ea": ea, "dir": direction}) or {}
+        items = [{"ea": it.get("ea"), "func": it.get("func"), "text": it.get("text"),
+                  "code": it.get("code")} for it in (d.get("items") or [])[:200]]
+        return {"target": ea, "direction": direction, "count": len(items), "items": items}
+
+    def tool_relations(self, args):
+        ea = self._target_ea(args)
+        d = self.static.call("func_rel", {"ea": ea}) or {}
+        return {"func": d.get("func"),
+                "callers": [{"ea": c.get("ea"), "name": c.get("name")} for c in (d.get("callers") or [])],
+                "callees": [{"ea": c.get("ea"), "name": c.get("name")} for c in (d.get("callees") or [])]}
+
+    def tool_strings_search(self, args):
+        self._meta()
+        q = str(args.get("query") or "").strip().lower()
+        cap = max(1, min(int(args.get("max") or 60), 300))
+        out = []
+        for s in self._strings():
+            t = s.get("text") or ""
+            if q and q not in t.lower():
+                continue
+            out.append({"ea": s.get("ea"), "text": t[:300]})
+            if len(out) >= cap:
+                break
+        return {"count": len(out), "strings": out}
+
+    def tool_imports_info(self, args):
+        self._meta()
+        only_danger = bool(args.get("dangerous_only"))
+        items, by_mod, danger = [], {}, 0
+        for im in self._imports():
+            nm = im.get("name") or ""
+            d = _is_dangerous_import(nm)
+            mod = im.get("module") or "(unknown)"
+            by_mod[mod] = by_mod.get(mod, 0) + 1
+            if d:
+                danger += 1
+            if only_danger and not d:
+                continue
+            items.append({"module": mod, "name": nm, "ea": im.get("ea") or 0, "dangerous": d})
+            if len(items) >= 500:
+                break
+        return {"count": len(items), "dangerous": danger,
+                "modules": [{"module": k, "count": v} for k, v in sorted(by_mod.items())],
+                "imports": items}
+
+    def tool_segments_info(self, args):
+        self._meta()
+        return {"segments": [{"name": s.get("name"), "start": hex(int(s["start"])),
+                              "end": hex(int(s["end"])), "perm": s.get("perm"),
+                              "cls": s.get("cls")} for s in self._segments()]}
+
+    def tool_read_hex(self, args):
+        self._meta()
+        ea = self._target_ea(args, key="ea")
+        size = max(1, min(int(args.get("size") or 256), 4096))
+        d = self.static.call("hex", {"ea": ea, "size": size}) or {}
+        return {"ea": d.get("ea", ea), "size": d.get("size"),
+                "lines": (d.get("lines") or [])[:256],
+                "hex": (d.get("hex") or "")[:8192]}
+
+    def tool_search_bytes(self, args):
+        self._meta()
+        pattern = str(args.get("pattern") or "").strip()
+        if not pattern:
+            raise RuntimeError("缺少字节模式")
+        cap = max(1, min(int(args.get("max") or 50), 200))
+        d = self.static.call("search", {"pattern": pattern, "max": cap}) or {}
+        return {"pattern": pattern, "results": [hex(int(x)) for x in d.get("results") or []],
+                "truncated": bool(d.get("truncated"))}
+
+    def tool_find_gadgets(self, args):
+        self._meta()
+        d = self.static.call("gadget_scan", {
+            "filter": str(args.get("filter") or ""),
+            "max": max(1, min(int(args.get("max") or 80), 300)),
+        }) or {}
+        return {"arch": d.get("arch"), "scanned": d.get("scanned"),
+                "truncated": d.get("truncated"), "note": d.get("note"),
+                "hits": [{"ea": hex(int(h["ea"])), "text": h.get("text"), "seg": h.get("seg")}
+                         for h in d.get("hits") or []]}
+
+    # ---------------- tools: debug ----------------
+    def _require_debug(self):
+        if not self.gdb.active:
+            raise RuntimeError("调试会话未启动：先到“动态调试”页加载目标并运行")
+        return self.gdb
+
+    def tool_dbg_status(self, args):
+        st = self.gdb.snapshot(False) if self.gdb.active else {}
+        frames = st.get("frames") or []
+        return {
+            "active": bool(self.gdb.active),
+            "stopped": bool(st.get("stopped")),
+            "running": bool(st.get("running")),
+            "exited": bool(st.get("exited")),
+            "pid": st.get("pid"),
+            "reason": st.get("reason"),
+            "pc": st.get("pc"),
+            "func": frames[0].get("func") if frames else "",
+            "delta": hex(self.delta["value"]) if self.delta.get("value") is not None else None,
+            "breakpoints": [{"number": b.get("number"), "addr": b.get("addr"),
+                             "func": b.get("func"), "enabled": b.get("enabled"),
+                             "kind": b.get("kind"), "cond": b.get("cond")}
+                            for b in st.get("breakpoints") or []],
+            "threads": len(st.get("threads") or []),
+            "console_tail": (st.get("console") or [])[-6:],
+        }
+
+    def tool_dbg_eval(self, args):
+        self._require_debug()
+        expr = str(args.get("expr") or "").strip()
+        if not expr:
+            raise RuntimeError("缺少表达式")
+        return {"expr": expr, "value": str(self.gdb.evaluate(expr))[:4000]}
+
+    def tool_dbg_mem(self, args):
+        self._require_debug()
+        addr = str(args.get("addr") or "").strip()
+        if not addr:
+            raise RuntimeError("缺少地址")
+        n = max(16, min(int(args.get("len") or 128), 4096))
+        d = self.gdb.mem_read(addr, n)
+        return {"addr": hex(int(d.get("addr") or 0)), "size": d.get("size"),
+                "lines": (d.get("lines") or [])[:200]}
+
+    def tool_dbg_break(self, args):
+        self._require_debug()
+        spec = str(args.get("spec") or "").strip()
+        if not spec:
+            raise RuntimeError("缺少断点位置")
+        return self.gdb.break_insert(spec)
+
+    def tool_dbg_run(self, args):
+        self._require_debug()
+        return self.gdb.run(str(args.get("args") or ""), "", stop_at_main=True,
+                            stdin_file=str(args.get("stdin") or ""))
+
+    def tool_dbg_continue(self, args):
+        self._require_debug()
+        return self.gdb.cont()
+
+    def tool_dbg_step(self, args):
+        self._require_debug()
+        mode = str(args.get("mode") or "over").lower()
+        if mode not in ("in", "over", "out"):
+            raise RuntimeError("mode 必须是 in/over/out")
+        return self.gdb.step(mode)
+
+    def tool_dbg_mem_write(self, args):
+        self._require_debug()
+        addr = str(args.get("addr") or "").strip()
+        data = str(args.get("data") or "").strip()
+        if not addr or not data:
+            raise RuntimeError("缺少写入地址或数据")
+        return self.gdb.mem_write(addr, data)
+
+    # ---------------- tools: firmware ----------------
+    def _fw_path(self, args):
+        path = str(args.get("path") or "").strip()
+        if not path:
+            raise RuntimeError("缺少固件文件路径")
+        return path
+
+    def tool_fw_scan(self, args):
+        from .firmware import scan_firmware
+        maxn = max(1, min(int(args.get("max") or 120), 300))
+        r = scan_firmware(self._fw_path(args), int(args.get("offset") or 0))
+        hits = r.get("hits") or []
+        return {
+            "path": r["path"], "file_size": r["file_size"], "scanned": r["scanned"],
+            "truncated": r["truncated"], "entropy": r["entropy"],
+            "hit_total": len(hits), "hits": hits[:maxn],
+            "hit_truncated": bool(r.get("hit_truncated")) or len(hits) > maxn,
+            "engine": "fast",
+        }
+
+    def tool_fw_deep(self, args):
+        from .firmware import deep_scan_firmware, DEFAULT_DEEP
+        maxn = max(1, min(int(args.get("max") or 120), 400))
+        size = int(args.get("size") or 0) or DEFAULT_DEEP
+        return deep_scan_firmware(self._fw_path(args), int(args.get("offset") or 0), size, maxn)
+
+    # ---------------- tools: hardware ----------------
+    def _require_hw(self):
+        if self.hw is None or not self.hw.path:
+            raise RuntimeError("尚未打开硬件文件；请先调用 hw_open，或在“硬件分析”页打开 .SchDoc/.PcbDoc")
+        return self.hw
+
+    def _hw_model(self):
+        return self._require_hw().model
+
+    def tool_hw_open(self, args):
+        path = str(args.get("path") or "").strip()
+        if not path:
+            raise RuntimeError("缺少硬件文件路径")
+        state = self.hw.open(path) if self.hw is not None else None
+        if state is None:
+            raise RuntimeError("硬件引擎未初始化")
+        return state
+
+    def tool_hw_info(self, args):
+        st = self._require_hw().state()
+        return {
+            "path": st.get("path"), "kind": st.get("kind"),
+            "summary": st.get("summary"), "stats": st.get("stats"),
+            "extents": st.get("extents"), "warnings": st.get("warnings"),
+            "documents": st.get("documents"),
+        }
+
+    def tool_hw_components(self, args):
+        m = self._hw_model()
+        flt = str(args.get("filter") or "").lower()
+        n = max(1, min(int(args.get("max") or 120), 600))
+        items = []
+        for c in m.get("components") or []:
+            blob = ("%s %s %s" % (c.get("designator", ""), c.get("pattern", ""),
+                                   c.get("comment", ""))).lower()
+            if flt and flt not in blob:
+                continue
+            items.append({
+                "位号": c.get("designator"), "封装": c.get("pattern"),
+                "型号/值": c.get("comment"),
+                "x(mm)": round(float(c.get("x") or 0), 3),
+                "y(mm)": round(float(c.get("y") or 0), 3),
+                "层": c.get("layer"), "旋转": c.get("rotation"),
+            })
+            if len(items) >= n:
+                break
+        return {"count": len(items), "total": len(m.get("components") or []), "components": items}
+
+    def tool_hw_nets(self, args):
+        m = self._hw_model()
+        flt = str(args.get("filter") or "").lower()
+        n = max(1, min(int(args.get("max") or 120), 600))
+        counts = {}
+        for key in ("tracks", "vias", "arcs", "fills", "pads", "regions", "polygons"):
+            for p in m.get(key) or []:
+                name = p.get("net_name") or ""
+                if name:
+                    counts[name] = counts.get(name, 0) + 1
+        items = []
+        for net in m.get("nets") or []:
+            name = net.get("name") or ""
+            if not name:
+                continue
+            if flt and flt not in name.lower():
+                continue
+            items.append({"网络": name, "图元数": counts.get(name, 0),
+                          "pads": net.get("pads")})
+            if len(items) >= n:
+                break
+        return {"count": len(items), "total": len(m.get("nets") or []), "nets": items}
+
+    def tool_hw_layers(self, args):
+        m = self._hw_model()
+        counts = {}
+        for key in ("tracks", "arcs", "fills", "pads", "regions", "texts", "polygons"):
+            for p in m.get(key) or []:
+                counts[p.get("layer")] = counts.get(p.get("layer"), 0) + 1
+        items = []
+        for l in m.get("layers") or []:
+            items.append({"层": l.get("name"), "id": l.get("id"),
+                          "类型": l.get("kind"), "颜色": l.get("color"),
+                          "图元数": counts.get(l.get("id"), 0)})
+        return {"count": len(items), "layers": items}
+
+    def tool_hw_query(self, args):
+        m = self._hw_model()
+        net = str(args.get("net") or "").lower()
+        comp = str(args.get("component") or "").lower()
+        kind = str(args.get("kind") or "all")
+        n = max(1, min(int(args.get("max") or 80), 400))
+        comp_idx = {}
+        for c in m.get("components") or []:
+            if c.get("index") is not None:
+                comp_idx[c["index"]] = c.get("designator") or ""
+        out = []
+        def take(items, typ, fields):
+            for p in items:
+                if len(out) >= n:
+                    return
+                if net and net not in (p.get("net_name") or "").lower():
+                    continue
+                if comp:
+                    cname = comp_idx.get(p.get("component"), "")
+                    if comp not in (cname or "").lower():
+                        continue
+                row = {"type": typ}
+                for k in fields:
+                    v = p.get(k)
+                    if isinstance(v, float):
+                        v = round(v, 4)
+                    row[k] = v
+                if p.get("component") in comp_idx:
+                    row["designator"] = comp_idx[p.get("component")]
+                if p.get("net_name"):
+                    row["net"] = p["net_name"]
+                out.append(row)
+        if kind in ("tracks", "all"):
+            take(m.get("tracks") or [], "track", ("layer", "x1", "y1", "x2", "y2", "width"))
+        if kind in ("vias", "all"):
+            take(m.get("vias") or [], "via", ("x", "y", "diameter", "hole"))
+        if kind in ("pads", "all"):
+            take(m.get("pads") or [], "pad", ("name", "layer", "x", "y", "w", "h", "hole", "shape"))
+        if kind in ("texts", "all"):
+            take(m.get("texts") or [], "text", ("layer", "x", "y", "height", "text"))
+        return {"count": len(out), "items": out}
+
+    # ---------------- tools: model files ----------------
+    def _require_model(self):
+        data = getattr(self, "_model_data", None)
+        if not data:
+            raise RuntimeError("尚未打开模型文件；请先调用 model_open，或在“模型分析”页打开")
+        return data
+
+    def _model_brief(self, data):
+        findings = data.get("findings") or []
+        return {
+            "path": data.get("path"),
+            "name": data.get("name"),
+            "format": data.get("format"),
+            "format_name": data.get("format_name"),
+            "size": data.get("size"),
+            "counts": data.get("counts"),
+            "summary": (data.get("summary") or [])[:12],
+            "findings": len(findings),
+            "notes": (data.get("notes") or [])[:8],
+            "truncated": data.get("truncated"),
+            "tensor_preview": [
+                {"name": t.get("name"), "dtype": t.get("dtype"),
+                 "shape": t.get("shape"), "params": t.get("params")}
+                for t in (data.get("tensors") or [])[:20]
+            ],
+        }
+
+    def tool_model_open(self, args):
+        path = str(args.get("path") or "").strip()
+        if not path:
+            raise RuntimeError("缺少模型文件路径")
+        p = Path(path).expanduser()
+        if not p.is_file():
+            raise RuntimeError(f"文件不存在：{path}")
+        data = modelfmt.analyze(str(p))
+        self._model_data = data
+        return self._model_brief(data)
+
+    def tool_model_info(self, args):
+        return self._model_brief(self._require_model())
+
+    def tool_model_tensors(self, args):
+        data = self._require_model()
+        flt = str(args.get("filter") or "").lower()
+        n = max(1, min(int(args.get("max") or 120), 600))
+        rows = []
+        for t in data.get("tensors") or []:
+            blob = f"{t.get('name')} {t.get('dtype')}".lower()
+            if flt and flt not in blob:
+                continue
+            rows.append({k: t.get(k) for k in ("name", "dtype", "shape", "params", "offset", "bytes")})
+            if len(rows) >= n:
+                break
+        total = len(data.get("tensors") or [])
+        return {"count": len(rows), "total": total, "truncated": len(rows) < total, "tensors": rows}
+
+    def tool_model_security(self, args):
+        data = self._require_model()
+        n = max(1, min(int(args.get("max") or 60), 200))
+        return {
+            "format": data.get("format"),
+            "findings": (data.get("findings") or [])[:n],
+            "globals": (data.get("globals") or [])[:n],
+            "events": (data.get("events") or [])[:n],
+            "storages": (data.get("storages") or [])[:n],
+        }
+
+    def tool_model_strings(self, args):
+        data = self._require_model()
+        min_len = max(3, min(int(args.get("min_len") or 5), 40))
+        limit = max(1, min(int(args.get("max") or 200), 2000))
+        max_bytes = max(4096, min(int(args.get("max_bytes") or 8 * 1024 * 1024), 64 * 1024 * 1024))
+        res = modelfmt.extract_strings(data["path"], max_bytes, limit)
+        hits = [s for s in (res.get("strings") or []) if len(s.get("text") or "") >= min_len]
+        return {"count": len(hits), "scanned": res.get("scanned"),
+                "truncated": res.get("truncated"), "strings": hits[:limit]}
+
+    def tool_model_hex(self, args):
+        data = self._require_model()
+        offset = max(0, int(args.get("offset") or 0))
+        size = max(16, min(int(args.get("size") or 256), 4096))
+        return modelfmt.read_hex(data["path"], offset, size)
+
+    # ---------------- tools: mcp ----------------
+    def tool_mcp_status(self, args):
+        if self.mcp is None:
+            raise RuntimeError("MCP 管理器未初始化")
+        data = self.mcp.status()
+        out = []
+        for s in data.get("servers") or []:
+            out.append({
+                "name": s.get("name"), "status": s.get("status"),
+                "available": s.get("available"), "tool_count": s.get("tool_count"),
+                "note": s.get("note"), "hint": s.get("hint"), "error": s.get("error"),
+            })
+        return {"servers": out, "config": data.get("config")}
+
+    def tool_mcp_tools(self, args):
+        if self.mcp is None:
+            raise RuntimeError("MCP 管理器未初始化")
+        name = str(args.get("server") or "").strip()
+        flt = str(args.get("filter") or "").lower()
+        names = [name] if name else [n for n, s in self.mcp.servers.items() if s.status == "ready"]
+        if not names:
+            raise RuntimeError("没有已启动的 MCP 服务；请先在分析助手 → MCP/REA 卡片点“启动”")
+        out = {}
+        for n in names:
+            srv = self.mcp.servers.get(n)
+            if not srv:
+                raise RuntimeError("没有这个 MCP 服务：%s" % n)
+            if srv.status != "ready":
+                raise RuntimeError("%s 尚未启动（状态：%s%s）" %
+                                   (n, srv.status, ("，" + srv.error) if srv.error else ""))
+            tools = []
+            for t in srv.tools:
+                blob = (t.get("name") or "") + " " + (t.get("description") or "")
+                if flt and flt not in blob.lower():
+                    continue
+                tools.append({"name": t.get("name"), "description": t.get("description"),
+                              "read_only": t.get("read_only")})
+                if len(tools) >= 200:
+                    break
+            out[n] = tools
+        return {"servers": out}
+
+    def tool_mcp_call(self, args):
+        if self.mcp is None:
+            raise RuntimeError("MCP 管理器未初始化")
+        server = str(args.get("server") or "").strip()
+        tool = str(args.get("tool") or "").strip()
+        if not server or not tool:
+            raise RuntimeError("缺少 server 或 tool")
+        info = self.mcp.tool_info(server, tool)
+        if info is None:
+            raise RuntimeError("服务 %s 没有工具 %s（可先调用 mcp_tools 查看）" % (server, tool))
+        if not info.get("read_only"):
+            cfg = self.load_config()
+            if cfg.get("confirm_writes", True) and not self._wait_approval("mcp_call", args):
+                raise RuntimeError("用户拒绝或等待确认超时，本次 MCP 调用未执行")
+        arguments = args.get("arguments")
+        if not isinstance(arguments, dict):
+            arguments = {}
+        return self.mcp.call(server, tool, arguments)
+
+    # ---------------- tools: editing ----------------
+    def tool_rename_symbol(self, args):
+        ea = self._target_ea(args)
+        name = str(args.get("name") or "").strip()
+        if not name:
+            raise RuntimeError("缺少新名称")
+        d = self.static.call("rename", {"ea": ea, "name": name})
+        with self.lock:
+            self._cache.pop("functions", None)
+        return d
+
+    def tool_add_comment(self, args):
+        ea = self._target_ea(args)
+        text = str(args.get("text") or "")
+        return self.static.call("comment", {"ea": ea, "text": text})
+
+    def tool_patch_bytes(self, args):
+        self._meta()
+        ea = self._target_ea(args, key="ea")
+        raw = str(args.get("bytes") or "").strip()
+        if not raw:
+            raise RuntimeError("缺少补丁字节")
+        if self.static.busy():
+            raise RuntimeError("静态分析正在进行，请稍候")
+        return self.static.call("patch", {"ea": ea, "bytes": raw, "file": bool(args.get("file"))})
+
+    def tool_save_report(self, args):
+        text = str(args.get("markdown") or "").strip()
+        if not text:
+            raise RuntimeError("报告内容为空")
+        title = str(args.get("title") or "").strip()
+        path = self._write_report(title or self._report_stem(), text[:400000])
+        return {"path": str(path), "size": path.stat().st_size}
+
+    # ---------------- reports / quick overview ----------------
+    def _report_stem(self):
+        meta = self.static.meta or {}
+        stem = Path(str(meta.get("path") or "program")).stem or "program"
+        return stem + "_analysis"
+
+    def _write_report(self, stem, text):
+        self.reports_dir.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^0-9A-Za-z_\u4e00-\u9fff.-]", "_", stem).strip("._") or "report"
+        path = self.reports_dir / f"{safe[:60]}_{time.strftime('%Y%m%d_%H%M%S')}.md"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def quick_overview(self):
+        with self.lock:
+            if self.running:
+                raise RuntimeError("助手正在执行，请稍后再试")
+        meta = self.static.meta
+        if not meta:
+            if self.hw is not None and getattr(self.hw, "path", ""):
+                return self._hw_overview()
+            raise RuntimeError("尚未打开文件：请先在“静态分析”页打开目标（硬件文件用“硬件分析”页）")
+        data = self.tool_recon({})
+        previews = []
+        for cand in (data.get("candidate_functions") or [])[:2]:
+            try:
+                d = self.static.call("decompile", {"ea": cand["ea"]}) or {}
+                code = (d.get("text") or "").strip()
+                if code:
+                    previews.append((cand, code[:1800]))
+            except Exception:
+                pass
+        text = self._overview_markdown(meta, data, previews)
+        path = self._write_report(Path(str(meta.get("path") or "program")).stem + "_overview", text)
+        self._event("assistant", source="quick",
+                    text=text + f"\n\n---\n报告已保存：`{path}`")
+        return {"path": str(path), "size": path.stat().st_size, "text": text}
+
+    def _hw_overview(self):
+        st = self.hw.state()
+        summ = st.get("summary") or {}
+        stats = st.get("stats") or {}
+        nets = st.get("nets") or []
+        comps = st.get("components") or []
+        lines = [
+            "# TakeApart 快速剖析（硬件）",
+            "",
+            f"- 文件：`{st.get('path')}`",
+            f"- 类型：{summ.get('type') or st.get('kind')}　"
+            f"板框/图幅：{summ.get('board') or summ.get('sheet') or summ.get('size') or '?'}",
+            f"- 规模：元件 {len(comps)} / 网络 {len(nets)} / 图层 {len(st.get('layers') or [])}",
+            f"- 图元：{json.dumps(stats, ensure_ascii=False)}",
+        ]
+        warns = st.get("warnings") or []
+        if warns:
+            lines += ["", "## 提示"] + [f"- {w}" for w in warns]
+        lines += ["", "## 网络"]
+        if nets:
+            for n in nets[:20]:
+                lines.append(f"- {n.get('name')}（图元 {n.get('pads') or n.get('count') or '?'}）")
+        else:
+            lines.append("- 没有解析到网络标签")
+        lines += ["", "## 元件"]
+        if comps:
+            for c in comps[:20]:
+                lines.append(f"- {c.get('designator') or '?'}　{c.get('pattern') or ''}　{c.get('comment') or ''}".rstrip())
+        else:
+            lines.append("- 没有解析到元件（可能是封装库或原理图）")
+        text = "\n".join(lines)
+        path = self._write_report(Path(str(st.get("path") or "hardware")).stem + "_hw_overview", text)
+        self._event("assistant", source="quick",
+                    text=text + f"\n\n---\n报告已保存：`{path}`")
+        return {"path": str(path), "size": path.stat().st_size, "text": text}
+
+    def _overview_markdown(self, meta, d, previews):
+        mit = d.get("mitigations") or {}
+        lines = [
+            "# TakeApart 快速剖析",
+            "",
+            f"- 文件：`{meta.get('path')}`",
+            f"- 架构：{d['arch'].get('proc') or '?'} / {d['arch'].get('bits') or '?'} 位",
+            f"- 基址：{d['base']}　入口：{d['entry']}",
+            f"- 规模：函数 {d['counts']['functions']} / 导入 {d['counts']['imports']} / 字符串 {d['counts']['strings']}",
+            "",
+            "## 保护属性",
+        ]
+        for k, v in mit.items():
+            lines.append(f"- {k}：{v}")
+        lines += ["", "## 候选校验 / 关键函数"]
+        cands = d.get("candidate_functions") or []
+        if cands:
+            for c in cands[:12]:
+                lines.append(f"- `{c['name']}` @ {hex(int(c['ea']))}（{c.get('size', 0)} B）")
+        else:
+            lines.append("- 未发现命名明显的校验函数，建议从 main 与输入处理路径跟起")
+        lines += ["", "## 危险导入"]
+        danger = d.get("dangerous_imports") or []
+        if danger:
+            for im in danger[:15]:
+                ea = hex(int(im["ea"])) if im.get("ea") else "?"
+                lines.append(f"- {im['name']}（{im.get('module') or '?'}）@ {ea}")
+        else:
+            lines.append("- 未命中常见危险导入（也可能通过动态解析调用）")
+        lines += ["", "## 值得关注的字符串"]
+        strs = d.get("interesting_strings") or []
+        if strs:
+            for s in strs[:20]:
+                txt = str(s.get("text") or "").replace("`", "'")[:120]
+                lines.append(f"- {hex(int(s['ea']))}：`{txt}`")
+        else:
+            lines.append("- 无")
+        for cand, code in previews:
+            lines += ["", f"## 反编译预览：{cand['name']} @ {hex(int(cand['ea']))}", "```c", code, "```"]
+        lines += [
+            "",
+            "## 建议下一步",
+            "1. 到“分析助手”里让我逐段解释候选函数的校验逻辑，并给出通过条件。",
+            "2. 到“动态调试”页加载程序，让我生成断点 / 观察点计划（写操作会二次确认）。",
+            "3. 需要全量代码时用“导出 C”生成整个程序的 Ghidra 反编译。",
+        ]
+        return "\n".join(lines)

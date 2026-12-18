@@ -1,0 +1,751 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TakeApart · 逆向工作台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23151a21'/%3E%3Cpath d='M8 21l5-10 3 6 2-3 6 7z' fill='%235cc98a'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+<header id="topbar">
+  <div class="brand">
+    <div class="logo">T</div>
+    <div class="brandtext">
+      <div class="title">TakeApart</div>
+      <div class="sub">静态分析 · 动态调试 · 固件 · 硬件</div>
+    </div>
+  </div>
+  <div class="openbar">
+    <input id="filePath" spellcheck="false" placeholder="输入路径，或直接把文件拖进窗口（PE / ELF / 固件 / Altium / 模型）">
+    <button id="btnBrowse" class="ghost" title="浏览文件">浏览</button>
+    <button id="btnOpen">打开</button>
+    <button id="btnSaveDb" class="ghost" title="把当前静态分析数据库另存到 TakeApart/data/db">保存数据库</button>
+  </div>
+  <div class="topstatus">
+    <span id="fileChip" class="chip gray">未打开文件</span>
+    <span id="jobChip" class="chip hidden"></span>
+    <button id="btnFwScan" class="ghost" title="切换到固件分析工作区">固件扫描</button>
+    <button id="btnSettings" class="ghost">设置</button>
+  </div>
+</header>
+
+<nav id="wsbar">
+  <button data-ws="static" class="active">静态分析</button>
+  <button data-ws="debug">动态调试</button>
+  <button data-ws="firmware">固件分析</button>
+  <button data-ws="hardware">硬件分析</button>
+  <button data-ws="model">模型分析</button>
+  <button data-ws="agent">分析助手</button>
+  <span class="wsspace"></span>
+  <span class="dim small" id="wsHint">逆向工作区 · 顶部切换</span>
+</nav>
+
+<main>
+  <!-- ==================== 静态分析 ==================== -->
+  <section id="wsStatic" class="workspace active">
+    <aside id="left">
+      <div class="tabs" id="leftTabs">
+        <button data-tab="funcs" class="active">函数</button>
+        <button data-tab="names">名称</button>
+        <button data-tab="strings">字符串</button>
+        <button data-tab="imports">导入</button>
+        <button data-tab="segments">段</button>
+        <button data-tab="bookmarks">书签</button>
+      </div>
+      <div class="tabbody">
+        <div id="paneFuncs" class="pane active">
+          <input id="funcFilter" class="filter" spellcheck="false" placeholder="过滤函数名 / 地址…">
+          <div id="funcList" class="list"></div>
+          <div id="funcCount" class="listfoot"></div>
+        </div>
+        <div id="paneNames" class="pane">
+          <input id="nameFilter" class="filter" spellcheck="false" placeholder="过滤名称（函数 / 标号 / 数据）…">
+          <div id="nameList" class="list"></div>
+          <div id="nameCount" class="listfoot"></div>
+        </div>
+        <div id="paneStrings" class="pane">
+          <div class="panehint">按地址排序，点击跳转十六进制视图</div>
+          <div id="strList" class="list"></div>
+        </div>
+        <div id="paneImports" class="pane"><div id="impList" class="list"></div></div>
+        <div id="paneSegments" class="pane"><div id="segList" class="list"></div></div>
+        <div id="paneBookmarks" class="pane">
+          <div class="panehint">书签按文件保存在本机；点击行跳转</div>
+          <div id="bmList" class="list"></div>
+          <div class="listfoot"><button id="btnBmClear" class="ghost small">清空书签</button></div>
+        </div>
+      </div>
+    </aside>
+
+    <section id="center">
+      <div class="ctoolbar">
+        <div class="tabs" id="viewTabs">
+          <button data-view="disasm" class="active">反汇编</button>
+          <button data-view="decomp">反编译</button>
+          <button data-view="pseudo">伪C</button>
+          <button data-view="hex">十六进制</button>
+        </div>
+        <input id="gotoAddr" class="goto" spellcheck="false" placeholder="地址 / 函数名（Ctrl+G）">
+        <button id="btnGoto" class="ghost">跳转</button>
+        <span class="sep"></span>
+        <button id="btnXrefs" class="ghost" title="查看选中地址的交叉引用">引用</button>
+        <button id="btnRel" class="ghost" title="调用者 / 被调用函数">调用关系</button>
+        <button id="btnDecompSel" class="ghost">反编译选中</button>
+        <button id="btnBpSel" class="ghost" title="在选中地址设置调试断点（需调试会话已暂停）">断点</button>
+        <button id="btnExport" class="ghost" title="导出当前反汇编 / 反编译 / 伪C / 十六进制">导出</button>
+        <button id="btnExportC" class="ghost" title="把全部函数反编译成 C 导出为单个文件（Ghidra 反编译优先，失败回落启发式伪 C）">导出 C</button>
+        <span id="curLoc" class="curloc"></span>
+      </div>
+      <div id="editbar" class="editbar hidden">
+        <span class="pill" id="selAddr">-</span>
+        <input id="renameInput" spellcheck="false" placeholder="函数/符号名">
+        <button id="btnRename" class="ghost">重命名</button>
+        <input id="commentInput" spellcheck="false" placeholder="注释">
+        <button id="btnComment" class="ghost">写注释</button>
+        <button id="btnBmToggle" class="ghost" title="把当前地址加入/移出书签">☆ 书签</button>
+      </div>
+      <div id="xrefBox" class="xrefbox hidden"></div>
+      <div class="viewwrap">
+        <div id="paneDisasm" class="viewpane active">
+          <div id="welcome" class="welcome">
+            <div class="wlogo">T</div>
+            <h1>TakeApart</h1>
+            <p>Ghidra 静态 + GDB 动态 + 固件 / Altium 硬件 / AI 模型分析 + 助手，六个工作区一体的逆向工作台。</p>
+            <ol>
+              <li>把文件<b>直接拖进窗口</b>即可打开（PE / ELF / 固件 / .SchDoc / .gguf 等会自动分流到对应工作区）。</li>
+              <li>左侧选函数 / 名称 / 字符串 / 导入 / 段 / 书签 → 中间看反汇编、反编译、十六进制。</li>
+              <li>顶部可切换到“动态调试”“固件分析”“硬件分析”“模型分析”“分析助手”。</li>
+            </ol>
+            <p class="dim">全部在本机运行，服务只监听 127.0.0.1。</p>
+            <details class="fwload">
+              <summary>固件 / 裸机（Bare-metal）载入（可选）</summary>
+              <div class="row">
+                <select id="fwArch" title="处理器类型">
+                  <option value="">自动识别</option>
+                  <option value="ARM:ARMv7-M">ARM Cortex-M（Thumb）</option>
+                  <option value="ARM:ARMv7">ARM 32 位（ARMv7）</option>
+                  <option value="ARM:ARMv8-A">ARM64（ARMv8-A）</option>
+                  <option value="mipsl">MIPS 32 小端</option>
+                  <option value="mipsb">MIPS 32 大端</option>
+                  <option value="ppc">PowerPC 32 大端</option>
+                  <option value="ppc64">PowerPC 64 大端</option>
+                  <option value="riscv">RISC-V（RV64）</option>
+                  <option value="XTENSA">Xtensa（ESP32 等）</option>
+                  <option value="8051">8051</option>
+                  <option value="AVR">AVR</option>
+                  <option value="msp430">MSP430</option>
+                  <option value="TRICORE">TriCore</option>
+                </select>
+                <input id="fwBase" spellcheck="false" placeholder="载入基址 0x08000000（.bin 必填）">
+                <input id="fwEntry" spellcheck="false" placeholder="入口地址（可空）">
+              </div>
+              <div class="dim small">裸固件（.bin/.img）需要选择架构和基址；MIPS/PPC 会自动套 ELF 头以确定位宽与端序（相应反编译器随包携带）。Cortex-M 未填入口时自动读向量表；ELF/PE 保持“自动识别”。</div>
+            </details>
+          </div>
+          <div id="disasm" class="code hidden"></div>
+        </div>
+        <div id="paneDecomp" class="viewpane">
+          <div id="decomp" class="code decomp"></div>
+        </div>
+        <div id="panePseudo" class="viewpane">
+          <div id="pseudo" class="code decomp"></div>
+        </div>
+        <div id="paneHex" class="viewpane">
+          <div class="hextools">
+            <input id="hexAddr" spellcheck="false" placeholder="地址 0x…">
+            <input id="hexLen" spellcheck="false" value="512" placeholder="字节数">
+            <button id="btnHexRead" class="ghost">读取</button>
+            <span class="dim small">支持在“跳转”框输入地址后切到本页</span>
+          </div>
+          <div class="hextools patchbar">
+            <span class="dim small">补丁</span>
+            <input id="patchAddr" spellcheck="false" placeholder="地址 0x…">
+            <input id="patchBytes" spellcheck="false" placeholder="十六进制，如 90 90">
+            <button id="btnPatch" class="ghost">写入数据库</button>
+            <button id="btnPatchFile" class="ghost" title="保留原文件，写入同名 .patched 副本">生成 .patched 副本</button>
+          </div>
+          <div id="hex" class="code"></div>
+        </div>
+      </div>
+    </section>
+  </section>
+
+  <!-- ==================== 动态调试 ==================== -->
+  <section id="wsDebug" class="workspace">
+    <div class="dbghead">
+      <div class="dbgtitle">
+        <span>动态调试</span>
+        <span id="gdbPath" class="mono small dim" title="GDB 命令">自动检测…</span>
+        <span class="grow"></span>
+        <span id="dbgStatus" class="chip gray">未连接</span>
+        <button id="btnAttach" class="ghost small" title="附加到已运行的进程">附加进程</button>
+      </div>
+      <div class="row">
+        <input id="dbgArgs" spellcheck="false" placeholder="程序参数（可空）">
+        <input id="dbgRemote" spellcheck="false" placeholder="远程目标 主机:端口，如 127.0.0.1:1234（可空）">
+      </div>
+      <div class="row">
+        <input id="dbgStdin" spellcheck="false" placeholder="标准输入文件（可空；选择后运行时重定向输入）">
+        <button id="btnDbgStdin" class="ghost small" title="选择 stdin 文件">…</button>
+      </div>
+      <div class="row btns">
+        <button id="btnDbgLoad">加载</button>
+        <button id="btnDbgRun">运行</button>
+        <button id="btnDbgPause" class="ghost">暂停</button>
+        <button id="btnDbgStepIn" class="ghost">单步</button>
+        <button id="btnDbgStepOver" class="ghost">步过</button>
+        <button id="btnDbgStepOut" class="ghost">跳出</button>
+        <button id="btnDbgStop" class="ghost danger">结束</button>
+      </div>
+    </div>
+
+    <div class="dbggrid">
+      <aside class="dbgcol">
+        <div class="card">
+          <div class="cardhead">断点 / 观察点</div>
+          <div class="row cardrow">
+            <input id="bpInput" spellcheck="false" placeholder="地址 0x… 或函数名">
+            <button id="btnBpAdd">添加</button>
+          </div>
+          <div class="row cardrow">
+            <input id="watchInput" spellcheck="false" placeholder="观察表达式，如 *(int*)0x401000">
+            <select id="watchKind" title="观察类型">
+              <option value="write">写</option>
+              <option value="read">读</option>
+              <option value="access">读写</option>
+            </select>
+            <button id="btnWatchAdd" class="ghost">观察</button>
+          </div>
+          <div id="bpList" class="list"></div>
+        </div>
+        <div class="card">
+          <div class="cardhead">监视表达式</div>
+          <div class="row cardrow">
+            <input id="watchExpr" spellcheck="false" placeholder="如 $rip / argc / *(int*)$rsp">
+            <button id="btnWatchExpr" class="ghost">添加</button>
+          </div>
+          <div id="watchList" class="list"></div>
+        </div>
+      </aside>
+
+      <section class="dbgcol">
+        <div class="card disasmcard">
+          <div class="cardhead">
+            <span>动态反汇编</span>
+            <span id="dbgPc" class="mono small dim"></span>
+            <span class="grow"></span>
+            <div class="tabs small dbgviewtabs" id="dbgViewTabs">
+              <button data-dview="asm" class="active">反汇编</button>
+              <button data-dview="pseudo" title="用内置 Ghidra 按运行时地址反编译，也可回退为启发式伪 C">伪C</button>
+            </div>
+            <button id="btnRunTo" class="ghost small" title="在选中指令设临时断点并继续">运行到光标</button>
+            <button id="btnFollowPc" class="ghost small hidden">同步指令</button>
+            <button id="btnRefreshDbg" class="ghost small">刷新</button>
+          </div>
+          <div id="dbgDisasm" class="code"></div>
+          <div id="dbgPseudo" class="code decomp hidden"></div>
+        </div>
+        <div class="card stackcard">
+          <div class="cardhead">调用栈</div>
+          <div id="frameList" class="frames"></div>
+          <div id="stackHex" class="code mini"></div>
+        </div>
+        <div class="card memcard">
+          <div class="cardhead">
+            <span>内存</span>
+            <input id="memAddr" spellcheck="false" placeholder="地址 0x… / $rsp" value="0x0">
+            <input id="memLen" spellcheck="false" value="256" placeholder="长度">
+            <button id="btnMemRead" class="ghost small">读取</button>
+            <button id="btnMemDis" class="ghost small">反汇编</button>
+          </div>
+          <div class="membody">
+            <div id="memDump" class="code mini"></div>
+            <div id="memDisasm" class="code mini memdis hidden"></div>
+          </div>
+          <div class="row cardrow">
+            <input id="memWrAddr" spellcheck="false" placeholder="写地址 0x…">
+            <input id="memWrData" spellcheck="false" placeholder="十六进制，如 90 90">
+            <button id="btnMemWrite" class="ghost danger">写入</button>
+          </div>
+        </div>
+      </section>
+
+      <aside class="dbgcol">
+        <div class="tabs small" id="dbgTabs">
+          <button data-dtab="regs" class="active">寄存器</button>
+          <button data-dtab="threads">线程模块</button>
+          <button data-dtab="console">控制台</button>
+        </div>
+        <div class="dbgbody">
+          <div id="dpRegs" class="dpane active"><div id="regTable" class="regtable"></div></div>
+          <div id="dpThreads" class="dpane">
+            <div class="panehint">点击线程可切换当前调试线程</div>
+            <div id="threadList" class="list"></div>
+            <div class="panehint">模块</div>
+            <div id="modList" class="list smalllist"></div>
+          </div>
+          <div id="dpConsole" class="dpane"><div id="console" class="console"></div></div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ==================== 固件分析 ==================== -->
+  <section id="wsFirmware" class="workspace">
+    <div class="fwhead">
+      <div class="fwtitle">固件 / 容器分析</div>
+      <div class="row">
+        <input id="fwPath" spellcheck="false" class="grow" placeholder="固件 / 升级包路径（.bin/.img/.tar.gz/.uImage 等）">
+        <button id="btnFwBrowse" class="ghost">浏览</button>
+        <button id="btnFwGo">扫描</button>
+        <button id="btnFwDeep" class="ghost" title="内置 binwalk 2.4.3 魔数库（470 条签名），按右侧范围扫描，可识别更多格式">深度扫描</button>
+        <select id="fwDepth" title="深度扫描范围；范围越大越慢，32 MB 约需数十秒">
+          <option value="8388608">范围 8 MB</option>
+          <option value="16777216">范围 16 MB</option>
+          <option value="33554432">范围 32 MB</option>
+        </select>
+        <button id="btnFwStrings" class="ghost" title="提取可打印字符串（ASCII / UTF-16LE）">提取字符串</button>
+      </div>
+      <div id="fwSummary" class="dim small"></div>
+    </div>
+    <div class="fwmain">
+      <div class="card fwresults">
+        <div class="cardhead">扫描结果 <span class="dim small">uImage 可看头部、DTB 可还原设备树</span></div>
+        <div id="fwResults" class="list"></div>
+      </div>
+      <div class="card fwtextcard">
+        <div class="cardhead">
+          <span>详情 / 字符串</span>
+          <span id="fwTextInfo" class="dim small"></span>
+          <span class="grow"></span>
+          <button id="btnFwSaveText" class="ghost small">导出文本</button>
+        </div>
+        <div id="fwText" class="code fwtext"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== 硬件分析 ==================== -->
+  <section id="wsHardware" class="workspace">
+    <div class="hwhead">
+      <div class="hwtitle">
+        <span>硬件 / 开发板分析</span>
+        <span id="hwKindChip" class="chip gray">未打开</span>
+        <span id="hwSummary" class="dim small"></span>
+      </div>
+      <div class="row">
+        <input id="hwPath" spellcheck="false" class="grow" placeholder="Altium 文件（.SchDoc / .PcbDoc / .PcbLib / .PrjPcb）">
+        <button id="btnHwBrowse" class="ghost">浏览</button>
+        <button id="btnHwOpen">打开</button>
+        <button id="btnHwClose" class="ghost">关闭</button>
+      </div>
+    </div>
+    <div class="hwmain">
+      <aside class="hwside">
+        <div class="tabs" id="hwTabs">
+          <button data-hwtab="layers" class="active">图层</button>
+          <button data-hwtab="comps">元件</button>
+          <button data-hwtab="nets">网络</button>
+          <button data-hwtab="stats">概况</button>
+        </div>
+        <div class="tabbody">
+          <div id="hwPaneLayers" class="pane active">
+            <div class="row hwtools">
+              <input id="hwLayerFilter" class="filter" spellcheck="false" placeholder="过滤图层…">
+              <button id="btnHwAllLayers" class="ghost small">全开</button>
+              <button id="btnHwNoLayers" class="ghost small">全关</button>
+            </div>
+            <div id="hwLayers" class="list"></div>
+          </div>
+          <div id="hwPaneComps" class="pane">
+            <input id="hwCompFilter" class="filter" spellcheck="false" placeholder="过滤位号 / 封装 / 型号…">
+            <div id="hwComps" class="list"></div>
+            <div id="hwCompCount" class="listfoot"></div>
+          </div>
+          <div id="hwPaneNets" class="pane">
+            <input id="hwNetFilter" class="filter" spellcheck="false" placeholder="过滤网络名…">
+            <div id="hwNets" class="list"></div>
+            <div id="hwNetCount" class="listfoot"></div>
+          </div>
+          <div id="hwPaneStats" class="pane">
+            <div id="hwStats" class="hwstats"></div>
+          </div>
+        </div>
+      </aside>
+      <section class="hwstagecol">
+        <div class="card hwstagecard">
+          <div class="cardhead">
+            <span id="hwViewTitle">板卡视图</span>
+            <span id="hwViewInfo" class="dim small"></span>
+            <span class="grow"></span>
+            <button id="btnHwPreview" class="ghost small hidden">原理图预览</button>
+            <button id="btnHwVector" class="ghost small hidden">矢量视图</button>
+            <button id="btnHwFit" class="ghost small" title="适应窗口">适应</button>
+            <button id="btnHwZoomIn" class="ghost small" title="放大">＋</button>
+            <button id="btnHwZoomOut" class="ghost small" title="缩小">－</button>
+            <button id="btnHwZoomReset" class="ghost small" title="原始大小">100%</button>
+          </div>
+          <div id="hwStage" class="hwstage">
+            <div id="hwEmpty" class="hwempty">
+              <div class="hwemptytitle">打开 Altium 硬件文件</div>
+              <div>支持 .SchDoc 原理图 / .PcbDoc PCB / .PcbLib 封装库 / .PrjPcb 工程</div>
+              <div class="dim small">完全离线解析，不需要安装 Altium Designer</div>
+            </div>
+            <div id="hwViewport" class="hwviewport hidden"></div>
+            <img id="hwPreviewImg" class="hwpreview hidden" alt="原理图内嵌预览">
+          </div>
+          <div id="hwStatusLine" class="hwstatusline"></div>
+        </div>
+      </section>
+      <aside class="hwside hwinfoside">
+        <div class="card hwcard">
+          <div class="cardhead">选中详情</div>
+          <div id="hwSelection" class="hwselection dim">点击图层 / 元件 / 网络查看详情</div>
+        </div>
+        <div class="card hwcard">
+          <div class="cardhead">结构统计</div>
+          <div id="hwQuickStats" class="hwstats"></div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ==================== 模型分析 ==================== -->
+  <section id="wsModel" class="workspace">
+    <div class="mdlhead">
+      <div class="mdltitle">
+        <span>模型文件分析</span>
+        <span id="mdlFormatChip" class="chip gray">未打开</span>
+        <span id="mdlInfo" class="dim small"></span>
+      </div>
+      <div class="row">
+        <input id="mdlPath" spellcheck="false" class="grow" placeholder="模型文件（.gguf / .safetensors / .onnx / .pt / .pkl / .rknn / .tflite / .pdmodel / .npy …）">
+        <button id="btnMdlBrowse" class="ghost">浏览</button>
+        <button id="btnMdlOpen">打开</button>
+        <button id="btnMdlClose" class="ghost">关闭</button>
+      </div>
+    </div>
+    <div class="mdlmain">
+      <aside class="mdlside">
+        <div class="tabs" id="mdlTabs">
+          <button data-mtab="summary" class="active">概览</button>
+          <button data-mtab="tensors">张量</button>
+          <button data-mtab="metadata">元数据</button>
+          <button data-mtab="security">安全</button>
+          <button data-mtab="strings">字符串</button>
+          <button data-mtab="run">试跑</button>
+        </div>
+        <div class="tabbody">
+          <div id="mdlPaneSummary" class="pane active">
+            <div class="mdlscroll">
+              <div id="mdlSummaryList" class="mdlkvlist"></div>
+              <div class="mdlsub">张量类型分布</div>
+              <div id="mdlTypes" class="list"></div>
+            </div>
+          </div>
+          <div id="mdlPaneTensors" class="pane">
+            <input id="mdlTensorFilter" class="filter" spellcheck="false" placeholder="过滤张量名 / dtype…">
+            <div id="mdlTensorList" class="list mdlscroll"></div>
+            <div id="mdlTensorCount" class="listfoot"></div>
+          </div>
+          <div id="mdlPaneMetadata" class="pane">
+            <input id="mdlMetaFilter" class="filter" spellcheck="false" placeholder="过滤键 / 值…">
+            <div id="mdlMetaList" class="list mdlscroll"></div>
+          </div>
+          <div id="mdlPaneSecurity" class="pane">
+            <div class="mdlscroll">
+              <div id="mdlSecurityList"></div>
+              <div class="mdlsub">全局 / 外部引用</div>
+              <div id="mdlGlobals" class="list"></div>
+              <div class="mdlsub">持久化存储</div>
+              <div id="mdlStorages" class="list"></div>
+            </div>
+          </div>
+          <div id="mdlPaneStrings" class="pane">
+            <div class="row" style="padding:8px 8px 0;gap:8px;align-items:center;">
+              <button id="btnMdlStrings" class="ghost small">扫描字符串</button>
+              <span id="mdlStringsInfo" class="dim small">按需扫描，默认读取前 8MB</span>
+            </div>
+            <div id="mdlStringList" class="list mdlscroll"></div>
+          </div>
+          <div id="mdlPaneRun" class="pane">
+            <div class="mdlscroll" style="padding:0 8px 10px;">
+              <label class="checkline"><input id="mdlRunEnable" type="checkbox"> 启用试跑（默认关闭，仅本机）</label>
+              <div id="mdlRunHint" class="panehint" style="border:none;padding:4px 0 8px;">未启用。需要一个本地推理运行器（如 llama.cpp 的 llama-cli），不会下载任何东西。</div>
+              <label class="small dim">运行器命令 <span class="dim">（占位符：{model} {prompt} {input} {max_tokens} {ctx} {threads}）</span></label>
+              <input id="mdlRunCmd" class="mdlinput" spellcheck="false" placeholder='llama-cli -m "{model}" -p "{prompt}" -n {max_tokens} -c {ctx} -t {threads}'>
+              <div class="mdlrunopts">
+                <label>线程 <input id="mdlRunThreads" type="number" value="4" min="1" max="64" class="mdlmini"></label>
+                <label>上下文 <input id="mdlRunCtx" type="number" value="512" min="64" max="131072" class="mdlmini"></label>
+                <label>最大输出 <input id="mdlRunMax" type="number" value="64" min="1" max="4096" class="mdlmini"></label>
+                <label>超时(s) <input id="mdlRunTimeout" type="number" value="120" min="5" max="3600" class="mdlmini"></label>
+              </div>
+              <label class="small dim">输入文件 <span class="dim">（图片 / 音频，可选；传给 {input}，用你的运行器解释）</span></label>
+              <input id="mdlRunInput" class="mdlinput" spellcheck="false" placeholder="C:\...\input.png">
+              <label class="small dim">提示词 / 对话</label>
+              <textarea id="mdlRunPrompt" rows="4" class="mdlinput" spellcheck="false">你好，请用一句话介绍你自己。</textarea>
+              <div class="row" style="gap:8px;align-items:center;margin-top:8px;">
+                <button id="btnMdlRun" class="ghost small">运行</button>
+                <span id="mdlRunInfo" class="dim small"></span>
+              </div>
+              <pre id="mdlRunOut" class="mdlrunout"></pre>
+            </div>
+          </div>
+        </div>
+      </aside>
+      <section class="mdlstagecol">
+        <div class="card mdlhexcard">
+          <div class="cardhead">
+            <span>十六进制视图</span>
+            <input id="mdlHexAddr" class="mdlmini" spellcheck="false" placeholder="0x0" title="文件偏移（支持 0x 十六进制）">
+            <input id="mdlHexLen" class="mdlmini" type="number" min="16" max="65536" step="16" value="512" title="读取字节数">
+            <button id="btnMdlHex" class="ghost small">跳转</button>
+            <span class="grow"></span>
+            <span id="mdlHexInfo" class="dim small"></span>
+            <button id="btnMdlSelfTest" class="ghost small" title="重新解析当前文件并做结构自检">自检</button>
+            <button id="btnMdlEdit" class="ghost small" title="编辑并另存为新文件（原文件不动）">编辑 / 另存</button>
+            <button id="btnMdlExport" class="ghost small" title="导出分析报告到 data/exports">导出报告</button>
+          </div>
+          <div id="mdlHex" class="code mdlhex"></div>
+        </div>
+        <div class="card mdldetailcard">
+          <div class="cardhead" id="mdlDetailTitle">详情</div>
+          <div id="mdlDetail" class="mdldetail dim">点击张量 / 字符串 / 全局引用查看详情，并可跳转十六进制</div>
+        </div>
+      </section>
+    </div>
+  </section>
+
+  <!-- ==================== 分析助手 ==================== -->
+  <section id="wsAgent" class="workspace">
+    <div class="aghead">
+      <div class="agtitle">
+        <span>分析助手</span>
+        <span id="agBrain" class="chip gray">未配置</span>
+        <span id="agBrainText" class="dim small"></span>
+      </div>
+      <div class="row">
+        <button id="btnAgSettings" class="ghost small">大脑设置</button>
+        <button id="btnAgQuick" class="ghost small" title="不调用大模型，直接跑内置剖析流程">快速剖析</button>
+        <button id="btnAgReset" class="ghost small">清空对话</button>
+      </div>
+    </div>
+    <div class="agmain">
+      <div class="agchatcol">
+        <div id="agChat" class="agchat"></div>
+        <div class="agcompose">
+          <div class="agquick">
+            <button class="ghost small" data-agq="overview">目标总览</button>
+            <button class="ghost small" data-agq="verify">找校验逻辑</button>
+            <button class="ghost small" data-agq="pwn">保护与危险函数</button>
+            <button class="ghost small" data-agq="debug">断点验证计划</button>
+            <button class="ghost small" data-agq="report">汇总报告</button>
+          </div>
+          <textarea id="agInput" rows="3" spellcheck="false" placeholder="例如：找到校验函数，用证据解释逻辑并给出通过条件（Enter 发送，Shift+Enter 换行）"></textarea>
+          <div class="agrow">
+            <span id="agCtx" class="dim small"></span>
+            <span class="grow"></span>
+            <button id="btnAgStop" class="ghost danger small hidden">停止</button>
+            <button id="btnAgSend">发送</button>
+          </div>
+        </div>
+      </div>
+      <aside class="agside">
+        <div class="card">
+          <div class="cardhead">会话</div>
+          <div id="agInfo" class="aginfo"></div>
+        </div>
+        <div class="card agpendcard hidden" id="agPendCard">
+          <div class="cardhead">待确认操作</div>
+          <div id="agPend" class="agpend"></div>
+        </div>
+        <div class="card agmcpcard">
+          <div class="cardhead">
+            <span>MCP / REA</span>
+            <span id="agMcpCount" class="dim small"></span>
+            <span class="grow"></span>
+            <button id="btnMcpReload" class="ghost small" title="重新读取 data/mcp.json">重载</button>
+          </div>
+          <div id="agMcp" class="agmcp"></div>
+        </div>
+        <div class="card agtoolscard">
+          <div class="cardhead">可用工具 <span id="agToolCount" class="dim small"></span></div>
+          <div id="agTools" class="agtools"></div>
+        </div>
+      </aside>
+    </div>
+  </section>
+</main>
+
+<footer id="statusbar">
+  <span id="statusMsg">就绪</span>
+  <span id="statusRight"></span>
+</footer>
+
+<div id="toasts"></div>
+
+<div id="dropOverlay" class="hidden">
+  <div class="dropcard">
+    <div class="dropicon">⇩</div>
+    <div class="droptitle">松开鼠标打开文件</div>
+    <div class="dropmsg">PE / ELF / 固件 / Altium / 模型文件，拖入后会复制到 data\drops 再打开</div>
+    <div class="dropbar"><span></span></div>
+  </div>
+</div>
+
+<div id="settingsModal" class="modal hidden">
+  <div class="modalbox">
+    <div class="modalhead"><span>设置</span><button class="ghost close" data-close="settingsModal">×</button></div>
+    <div class="modalbody">
+      <label>GDB 命令 <span class="dim small">（MinGW gdb 用于本机 PE；ELF/pwn 可指向 Linux gdb 或改用远程目标）</span></label>
+      <input id="setGdb" spellcheck="false">
+      <label>默认远程目标 <span class="dim small">主机:端口，可空；填写后每次“加载”自动连接 gdbserver</span></label>
+      <input id="setRemote" spellcheck="false">
+      <div class="hint" id="idaHint">Ghidra 引擎：检查中…</div>
+      <div class="modalfoot"><button id="btnSaveSettings">保存</button></div>
+    </div>
+  </div>
+</div>
+
+<div id="browseModal" class="modal hidden">
+  <div class="modalbox wide">
+    <div class="modalhead"><span>选择文件</span><button class="ghost close" data-close="browseModal">×</button></div>
+    <div class="modalbody">
+      <div class="row"><input id="browsePath" spellcheck="false" class="grow"><button id="btnBrowseGo" class="ghost">转到</button></div>
+      <div id="browseDrives" class="drives"></div>
+      <div id="browseList" class="browse-list"></div>
+      <div class="modalfoot">
+        <input id="browseSelected" spellcheck="false" class="grow" placeholder="选中的文件">
+        <button id="btnBrowseOpen">打开</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="mdlEditModal" class="modal hidden">
+  <div class="modalbox mdlbox">
+    <div class="modalhead"><span>编辑模型 — 另存为新文件（原文件不动）</span><button class="ghost close" data-close="mdlEditModal">×</button></div>
+    <div class="modalbody mdlmodalbody">
+      <label>输出路径 <span class="dim small">（必须与原文件不同；已存在会先确认覆盖）</span></label>
+      <div class="row">
+        <input id="mdlEditOut" class="grow" spellcheck="false">
+        <button id="btnMdlEditOut" class="ghost small">浏览</button>
+      </div>
+      <div id="mdlEditStruct">
+        <div class="mdlsub">元数据 <span id="mdlEditMetaNote" class="dim small"></span></div>
+        <div id="mdlEditMeta" class="mdleditlist"></div>
+        <div class="mdlsub">张量改名 / 删除 <span class="dim small">（最多显示 300 项，可过滤；改名留空表示不变）</span></div>
+        <input id="mdlEditTensorFilter" class="filter" spellcheck="false" placeholder="过滤张量名…">
+        <div id="mdlEditTensors" class="mdleditlist"></div>
+      </div>
+      <div class="mdlsub">字节补丁 <span class="dim small">（按当前文件偏移覆盖十六进制；与结构化编辑二选一）</span></div>
+      <div id="mdlEditPatches"></div>
+      <button id="btnMdlAddPatch" class="ghost small">＋ 添加补丁行</button>
+      <div class="hint" id="mdlEditHint">保存后会重新解析新文件并做自检（结构 + 抽样哈希），然后自动打开它。</div>
+      <div class="modalfoot">
+        <span id="mdlEditMsg" class="small"></span>
+        <span class="grow"></span>
+        <button id="btnMdlEditCancel" class="ghost">取消</button>
+        <button id="btnMdlEditSave">保存并自检</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="relModal" class="modal hidden">
+  <div class="modalbox wide">
+    <div class="modalhead"><span>调用关系</span><button class="ghost close" data-close="relModal">×</button></div>
+    <div class="modalbody">
+      <div id="relSummary" class="dim small"></div>
+      <div class="relcols">
+        <div class="relcol">
+          <div class="xrefsec">调用者（谁调用它）</div>
+          <div id="relCallers" class="rel-list"></div>
+        </div>
+        <div class="relcol">
+          <div class="xrefsec">被调用（它调用谁）</div>
+          <div id="relCallees" class="rel-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="attachModal" class="modal hidden">
+  <div class="modalbox wide">
+    <div class="modalhead"><span>附加到进程</span><button class="ghost close" data-close="attachModal">×</button></div>
+    <div class="modalbody">
+      <div class="row">
+        <input id="procFilter" spellcheck="false" class="grow" placeholder="按进程名 / PID 过滤">
+        <button id="btnProcRefresh" class="ghost">刷新</button>
+      </div>
+      <div class="panehint">先在本页“加载”与目标同名的可执行文件以取得符号；附加后目标会被暂停。</div>
+      <div id="procList" class="browse-list proc-list"></div>
+    </div>
+  </div>
+</div>
+
+<div id="agentModal" class="modal hidden">
+  <div class="modalbox">
+    <div class="modalhead"><span>分析助手 · 大脑设置</span><button class="ghost close" data-close="agentModal">×</button></div>
+    <div class="modalbody">
+      <label>后端</label>
+      <select id="agProvider">
+        <option value="openai">OpenAI 兼容接口（推荐：DeepSeek / 通义 / Kimi / 本地 vLLM）</option>
+        <option value="local">本地内置小模型（llama.cpp · Qwen2.5-0.5B · 约 0.5GB）</option>
+        <option value="cli">命令行大脑（Codex / Claude Code）</option>
+        <option value="mock">模拟后端（测试用）</option>
+      </select>
+      <div class="agset" id="agOpenaiFields">
+        <label>服务商预设 <span class="dim small">（选中后自动填 base_url / 模型，可再改）</span></label>
+        <select id="agPreset">
+          <option value="deepseek">DeepSeek（deepseek-chat）</option>
+          <option value="dashscope">通义千问（qwen-plus）</option>
+          <option value="kimi">Kimi / Moonshot（kimi-latest）</option>
+          <option value="zhipu">智谱 GLM（glm-4-flash）</option>
+          <option value="openai">OpenAI（gpt-4o-mini）</option>
+          <option value="ollama">本地 Ollama（qwen2.5-coder）</option>
+          <option value="custom">自定义 / 其他 OpenAI 兼容接口</option>
+        </select>
+        <label>接口地址 base_url</label>
+        <input id="agBaseUrl" spellcheck="false" placeholder="https://api.deepseek.com/v1">
+        <label>模型</label>
+        <input id="agModel" spellcheck="false" placeholder="deepseek-chat">
+        <label>API Key <span id="agKeyHint" class="dim small"></span></label>
+        <div class="row">
+          <input id="agApiKey" type="password" spellcheck="false" class="grow" placeholder="留空表示保持不变（只保存在本机 data/config.json）">
+          <button id="btnAgClearKey" class="ghost small hidden" type="button">清除 Key</button>
+        </div>
+        <div class="hint" id="agKeyHelp"></div>
+      </div>
+      <div class="agset hidden" id="agLocalFields">
+        <div class="hint" id="agLocalState">本地模型未下载。</div>
+        <div class="row">
+          <button id="btnAgLocalPrep" class="ghost small" type="button">下载并启动（约 0.5GB）</button>
+          <button id="btnAgLocalStop" class="ghost small hidden" type="button">停止本地模型</button>
+        </div>
+        <div class="hint">本地模型 Qwen2.5-0.5B-Instruct（Q4_K_M）+ llama.cpp：纯 CPU 推理、全程离线，常驻内存约 0.7GB。小模型只适合简单问答与短片段解释；复杂分析建议切回云端 API。</div>
+      </div>
+      <div class="agset hidden" id="agCliFields">
+        <label>命令行 <span class="dim small">（提示词经 stdin 传入，输出须为约定的 JSON 协议）</span></label>
+        <input id="agCliCmd" spellcheck="false" placeholder="codex exec --skip-git-repo-check -s read-only --ephemeral -">
+        <div class="hint">CLI 后端为实验性：每一步都会新起一个进程，需要本机网络可达对应服务，并消耗你自己的订阅额度。</div>
+      </div>
+      <label>最大自动步数 <span class="dim small">（1-40）</span></label>
+      <input id="agMaxSteps" type="number" min="1" max="40" value="16">
+      <label class="checkline"><input id="agConfirmWrites" type="checkbox"> 写操作需要我确认（补丁 / 内存写 / 断点 / 运行 / 重命名）</label>
+      <div class="modalfoot">
+        <button id="btnAgTest" class="ghost">测试连接</button>
+        <span id="agTestMsg" class="small"></span>
+        <span class="grow"></span>
+        <button id="btnAgSave">保存</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/static/js/app.js"></script>
+<script src="/static/js/model.js"></script>
+</body>
+</html>

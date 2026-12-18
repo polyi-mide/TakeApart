@@ -1,0 +1,2045 @@
+"""模型文件通用静态解析（只读，纯标准库，不执行模型中的任何代码）。
+
+覆盖 GGUF / safetensors / ONNX / Pickle / PyTorch zip / TFLite / RKNN /
+ncnn / HDF5 / NPY / NPZ / Paddle / CoreML / 旧版 GGML，未知格式走通用探测
+（熵、内嵌签名、字符串）。所有读取都有边界检查。
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import io
+import json
+import math
+import mmap
+import os
+import pickletools
+import re
+import struct
+import zipfile
+from collections import Counter
+from pathlib import Path
+
+MAX_TENSOR_ROWS = 30000
+MAX_META_ROWS = 4000
+MAX_FINDINGS = 200
+MAX_EVENTS = 300
+MAX_GLOBALS = 300
+MAX_STORAGES = 5000
+
+_FORMAT_LABELS = {
+    "gguf": "GGUF 模型（llama.cpp）",
+    "ggml": "GGML 旧格式（llama.cpp 早期）",
+    "safetensors": "Safetensors 权重",
+    "onnx": "ONNX 计算图",
+    "pickle": "Python Pickle（反序列化可执行代码）",
+    "torch_zip": "PyTorch 检查点（zip）",
+    "tflite": "TensorFlow Lite",
+    "rknn": "Rockchip RKNN",
+    "ncnn_param": "ncnn 模型参数",
+    "ncnn_bin": "ncnn 权重",
+    "hdf5": "HDF5 / Keras",
+    "npy": "NumPy 数组",
+    "npz": "NumPy 压缩包",
+    "paddle_proto": "PaddlePaddle 模型（protobuf）",
+    "protobuf": "Protobuf 容器",
+    "zip": "ZIP 容器",
+    "unknown": "未识别二进制",
+}
+
+GGUF_META_TYPES = {
+    0: "UINT8", 1: "INT8", 2: "UINT16", 3: "INT16", 4: "UINT32",
+    5: "INT32", 6: "FLOAT32", 7: "BOOL", 8: "STRING", 9: "ARRAY",
+    10: "UINT64", 11: "INT64", 12: "FLOAT64",
+}
+GGUF_META_FMT = {
+    0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
+    6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d",
+}
+
+GGML_TYPES = {
+    0: ("F32", 1, 4), 1: ("F16", 1, 2), 2: ("Q4_0", 32, 18), 3: ("Q4_1", 32, 20),
+    6: ("Q5_0", 32, 22), 7: ("Q5_1", 32, 24), 8: ("Q8_0", 32, 34), 9: ("Q8_1", 32, 36),
+    10: ("Q2_K", 256, 84), 11: ("Q3_K", 256, 110), 12: ("Q4_K", 256, 144),
+    13: ("Q5_K", 256, 176), 14: ("Q6_K", 256, 210), 15: ("Q8_K", 256, 292),
+    16: ("IQ2_XXS", 256, 66), 17: ("IQ2_XS", 256, 74), 18: ("IQ3_XXS", 256, 98),
+    19: ("IQ1_S", 256, 50), 20: ("IQ4_NL", 32, 18), 21: ("IQ3_S", 256, 110),
+    22: ("IQ2_S", 256, 82), 23: ("IQ4_XS", 256, 136), 24: ("I8", 1, 1),
+    25: ("I16", 1, 2), 26: ("I32", 1, 4), 27: ("I64", 1, 8), 28: ("F64", 1, 8),
+    29: ("IQ1_M", 256, 56), 30: ("BF16", 1, 2),
+    31: ("Q4_0_4_4", 32, 18), 32: ("Q4_0_4_8", 32, 18), 33: ("Q4_0_8_8", 32, 18),
+    34: ("TQ1_0", 256, 54), 35: ("TQ2_0", 256, 66),
+    36: ("IQ4_NL_4_4", 32, 18), 37: ("IQ4_NL_4_8", 32, 18), 38: ("IQ4_NL_8_8", 32, 18),
+}
+
+GGUF_FTYPE = {
+    0: "ALL_F32", 1: "MOSTLY_F16", 2: "MOSTLY_Q4_0", 3: "MOSTLY_Q4_1",
+    7: "MOSTLY_Q8_0", 8: "MOSTLY_Q5_0", 9: "MOSTLY_Q5_1", 10: "MOSTLY_Q2_K",
+    11: "MOSTLY_Q3_K_S", 12: "MOSTLY_Q3_K_M", 13: "MOSTLY_Q3_K_L",
+    14: "MOSTLY_Q4_K_S", 15: "MOSTLY_Q4_K_M", 16: "MOSTLY_Q5_K_S",
+    17: "MOSTLY_Q5_K_M", 18: "MOSTLY_Q6_K", 19: "MOSTLY_IQ2_XXS",
+    20: "MOSTLY_IQ2_XS", 21: "MOSTLY_Q2_K_S", 22: "MOSTLY_IQ3_XS",
+    23: "MOSTLY_IQ3_XXS", 24: "MOSTLY_IQ1_S", 25: "MOSTLY_IQ4_NL",
+    26: "MOSTLY_IQ3_S", 27: "MOSTLY_IQ3_M", 28: "MOSTLY_IQ2_S",
+    29: "MOSTLY_IQ2_M", 30: "MOSTLY_IQ4_XS", 31: "MOSTLY_IQ1_M",
+    32: "MOSTLY_BF16",
+}
+
+ONNX_DTYPES = {
+    1: ("FLOAT", 4), 2: ("UINT8", 1), 3: ("INT8", 1), 4: ("UINT16", 2),
+    5: ("INT16", 2), 6: ("INT32", 4), 7: ("INT64", 8), 8: ("STRING", 0),
+    9: ("BOOL", 1), 10: ("FLOAT16", 2), 11: ("DOUBLE", 8), 12: ("UINT32", 4),
+    13: ("UINT64", 8), 14: ("COMPLEX64", 8), 15: ("COMPLEX128", 16),
+    16: ("BFLOAT16", 2), 17: ("FLOAT8E4M3FN", 1), 18: ("FLOAT8E4M3FNUZ", 1),
+    19: ("FLOAT8E5M2", 1), 20: ("FLOAT8E5M2FNUZ", 1),
+}
+
+_DANGEROUS_EXACT = {
+    "os.system", "os.popen", "os.execv", "os.execve", "os.execvp", "os.execvpe",
+    "os.spawnl", "os.spawnle", "os.spawnlp", "os.spawnlpe", "os.spawnv",
+    "os.spawnve", "os.spawnvp", "os.spawnvpe", "os.startfile", "os.fork",
+    "posix.system", "posix.popen", "posix.execv", "posix.execve",
+    "subprocess.Popen", "subprocess.call", "subprocess.run",
+    "subprocess.check_call", "subprocess.check_output",
+    "subprocess.getoutput", "subprocess.getstatusoutput",
+    "eval", "exec", "compile", "__import__",
+    "builtins.eval", "builtins.exec", "builtins.compile", "builtins.__import__",
+    "importlib.import_module", "importlib.__import__",
+    "runpy.run_path", "runpy.run_module", "runpy._run_module_code",
+    "pty.spawn", "commands.getoutput", "commands.getstatusoutput",
+    "platform.popen", "platform.system",
+    "idlelib.run.Executive.runcode",
+}
+_DANGEROUS_PREFIX = (
+    "os.exec", "os.spawn", "posix.exec", "subprocess.",
+    "importlib.", "runpy.", "pty.", "command.",
+)
+_SUSPICIOUS_EXACT = {
+    "builtins.getattr", "builtins.setattr", "builtins.globals", "builtins.locals",
+    "builtins.vars", "getattr", "setattr", "globals", "locals", "vars",
+    "operator.methodcaller", "operator.attrgetter", "operator.itemgetter",
+    "functools.reduce", "functools.partial", "types.FunctionType",
+    "types.CodeType", "ctypes.CDLL", "ctypes.WinDLL", "ctypes.cdll",
+    "ctypes.LoadLibrary", "socket.socket", "socket.create_connection",
+    "marshal.loads", "codecs.decode", "pickle.loads", "pickle.load",
+    "torch.load", "joblib.load", "dill.loads",
+}
+_SUSPICIOUS_ROOTS = {
+    "socket", "ctypes", "multiprocessing", "pty", "commands", "importlib",
+    "runpy", "operator", "functools", "msvcrt", "winreg", "shutil",
+}
+_ALLOW_ROOTS = {
+    "torch", "numpy", "scipy", "collections", "builtins", "_codecs",
+    "argparse", "datetime", "pathlib", "enum", "functools", "itertools",
+    "copy", "copyreg", "types", "pickle", "pandas", "sklearn", "transformers",
+    "google", "tensorflow", "paddle", "six", "typing", "abc", "io", "re",
+    "json", "decimal", "fractions", "uuid", "random", "string", "struct",
+    "codecs", "warnings", "contextlib", "dataclasses", "os", "posix",
+    "sys", "time", "_io", "_pickle", "pkg_resources", "packaging",
+}
+_SAFE_BUILTINS = {
+    "set", "slice", "bytes", "bytearray", "complex", "dict", "frozenset",
+    "list", "tuple", "int", "float", "str", "bool", "object", "range",
+}
+_ALLOW_ROOTS = _ALLOW_ROOTS - {"os", "posix", "sys"}
+
+
+def _clip(s, n=400):
+    s = str(s)
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _prod(seq):
+    n = 1
+    for x in seq:
+        n *= max(0, int(x))
+    return n
+
+
+def _align(n, a):
+    return ((n + a - 1) // a) * a
+
+
+def _fmt_bytes(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+
+
+def _entropy(data):
+    if not data:
+        return 0.0
+    counts = Counter(data)
+    total = len(data)
+    h = 0.0
+    for c in counts.values():
+        p = c / total
+        h -= p * math.log2(p)
+    return round(h, 3)
+
+
+# ------------------------------ 探测 ------------------------------
+
+def _read_head(path, n=65536):
+    with open(path, "rb") as f:
+        return f.read(n)
+
+
+def _zip_kind(p):
+    try:
+        with zipfile.ZipFile(p) as zf:
+            names = zf.namelist()
+    except Exception:
+        return None
+    lower = [n.lower() for n in names]
+    if any(n.endswith("data.pkl") or n.endswith("constants.pkl") for n in lower):
+        return "torch_zip"
+    if any(n.endswith(".npy") for n in lower):
+        return "npz"
+    return "zip"
+
+
+def _looks_like_safetensors(head, size):
+    if len(head) < 10:
+        return False
+    hlen = struct.unpack_from("<Q", head, 0)[0]
+    if hlen <= 2 or hlen > 100 * 1024 * 1024 or hlen > size - 8:
+        return False
+    return head[8:9] == b"{"
+
+
+def _detect(p: Path, size: int):
+    """返回 (format_id, label, is_model)。"""
+    head = _read_head(p)
+    if head[:4] == b"GGUF":
+        return "gguf", _FORMAT_LABELS["gguf"], True
+    if head[:4] in (b"ggml", b"ggjt", b"ggmf", b"ggla"):
+        return "ggml", _FORMAT_LABELS["ggml"], True
+    if head[:4] == b"RKNN":
+        return "rknn", _FORMAT_LABELS["rknn"], True
+    if len(head) >= 8 and head[4:8] == b"TFL3":
+        return "tflite", _FORMAT_LABELS["tflite"], True
+    if head[:8] == b"\x89HDF\r\n\x1a\n":
+        return "hdf5", _FORMAT_LABELS["hdf5"], True
+    if head[:6] == b"\x93NUMPY":
+        return "npy", _FORMAT_LABELS["npy"], True
+    if head[:4] == b"PK\x03\x04":
+        kind = _zip_kind(p)
+        if kind:
+            return kind, _FORMAT_LABELS[kind], kind == "torch_zip"
+    if head[:1] == b"\x80":
+        return "pickle", _FORMAT_LABELS["pickle"], True
+    if _looks_like_safetensors(head, size):
+        return "safetensors", _FORMAT_LABELS["safetensors"], True
+    first_line = head.split(b"\n", 1)[0].strip()
+    if first_line == b"7767517":
+        return "ncnn_param", _FORMAT_LABELS["ncnn_param"], True
+    if p.suffix.lower() == ".bin" and p.with_suffix(".param").is_file():
+        return "ncnn_bin", _FORMAT_LABELS["ncnn_bin"], True
+    if _onnx_probe(p, size):
+        return "onnx", _FORMAT_LABELS["onnx"], True
+    suffix = p.suffix.lower()
+    if suffix in (".pdmodel", ".mlmodel", ".caffemodel"):
+        label = {"paddle_proto": _FORMAT_LABELS["paddle_proto"],
+                 "protobuf": _FORMAT_LABELS["protobuf"]}[
+                     "paddle_proto" if suffix == ".pdmodel" else "protobuf"]
+        return ("paddle_proto" if suffix == ".pdmodel" else "protobuf"), label, True
+    if suffix == ".pdparams":
+        return "pickle", _FORMAT_LABELS["pickle"], True
+    if suffix in (".h5", ".hdf5"):
+        return "hdf5", _FORMAT_LABELS["hdf5"], True
+    if suffix == ".param":
+        return "unknown", _FORMAT_LABELS["unknown"], False
+    return "unknown", _FORMAT_LABELS["unknown"], False
+
+
+def probe(path):
+    p = Path(path)
+    st = p.stat()
+    if p.is_dir():
+        return {"format": "unknown", "label": "目录（请选择文件）", "size": 0, "model": False}
+    fmt, label, model = _detect(p, st.st_size)
+    return {"format": fmt, "label": label, "size": st.st_size, "model": model}
+
+
+# ------------------------------ 通用读取 ------------------------------
+
+def read_hex(path, offset, size):
+    offset = max(0, int(offset))
+    size = max(16, min(int(size), 65536))
+    with open(path, "rb") as f:
+        f.seek(offset)
+        data = f.read(size)
+    lines = []
+    for i in range(0, len(data), 16):
+        chunk = data[i:i + 16]
+        lines.append({
+            "addr": offset + i,
+            "hex": " ".join(f"{b:02x}" for b in chunk),
+            "ascii": "".join(chr(b) if 32 <= b < 127 else "." for b in chunk),
+        })
+    return {"offset": offset, "size": len(data), "file_size": os.path.getsize(path), "lines": lines}
+
+
+_ASCII_RE = re.compile(rb"[\x20-\x7e]{4,}")
+_UTF16_RE = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
+
+
+def extract_strings(path, max_bytes=8 * 1024 * 1024, limit=3000):
+    size = os.path.getsize(path)
+    max_bytes = max(65536, min(int(max_bytes), 64 * 1024 * 1024))
+    limit = max(1, min(int(limit), 20000))
+    with open(path, "rb") as f:
+        data = f.read(max_bytes)
+    rows = []
+    seen = set()
+    for m in _ASCII_RE.finditer(data):
+        s = m.group().decode("latin-1")
+        if s in seen:
+            continue
+        seen.add(s)
+        rows.append({"offset": m.start(), "text": _clip(s, 300), "enc": "ascii"})
+        if len(rows) >= limit:
+            break
+    if len(rows) < limit:
+        for m in _UTF16_RE.finditer(data):
+            try:
+                s = m.group().decode("utf-16le")
+            except UnicodeDecodeError:
+                continue
+            if s in seen:
+                continue
+            seen.add(s)
+            rows.append({"offset": m.start(), "text": _clip(s, 300), "enc": "utf16le"})
+            if len(rows) >= limit:
+                break
+    return {"scanned": len(data), "file_size": size, "truncated": size > len(data), "strings": rows}
+
+
+# ------------------------------ GGUF ------------------------------
+
+class _GGUFArray:
+    __slots__ = ("etype", "count", "samples")
+
+    def __init__(self, etype, count, samples):
+        self.etype = etype
+        self.count = count
+        self.samples = samples
+
+
+class _Cur:
+    def __init__(self, f, size):
+        self.f = f
+        self.size = size
+        self.pos = 0
+
+    def read(self, n):
+        if n < 0 or self.pos + n > self.size:
+            raise ValueError(f"读取越界 @ {self.pos}（需要 {n} 字节）")
+        b = self.f.read(n)
+        if len(b) != n:
+            raise ValueError("文件被截断")
+        self.pos += n
+        return b
+
+    def u32(self):
+        return struct.unpack("<I", self.read(4))[0]
+
+    def u64(self):
+        return struct.unpack("<Q", self.read(8))[0]
+
+    def s(self, maxlen=32 * 1024 * 1024):
+        n = self.u64()
+        if n > maxlen:
+            raise ValueError(f"字符串长度异常: {n}")
+        return self.read(n).decode("utf-8", "replace")
+
+
+def _gguf_read_value(cur, vtype, depth=0):
+    if vtype == 8:
+        return cur.s()
+    if vtype == 9:
+        if depth > 0:
+            raise ValueError("不支持嵌套数组")
+        etype = cur.u32()
+        count = cur.u64()
+        if count > 50_000_000:
+            raise ValueError(f"数组长度异常: {count}")
+        samples = []
+        for i in range(count):
+            v = _gguf_read_value(cur, etype, depth + 1)
+            if i < 8:
+                samples.append(_clip(v if isinstance(v, str) else str(v), 90))
+        return _GGUFArray(GGUF_META_TYPES.get(etype, f"TYPE_{etype}"), count, samples)
+    fmt = GGUF_META_FMT.get(vtype)
+    if not fmt:
+        raise ValueError(f"未知 GGUF 元数据类型 {vtype}")
+    return struct.unpack(fmt, cur.read(struct.calcsize(fmt)))[0]
+
+
+def _gguf_preview(v):
+    if isinstance(v, _GGUFArray):
+        head = f"[{v.etype} × {v.count}]"
+        if v.samples:
+            head += " " + ", ".join(v.samples[:6])
+            if v.count > len(v.samples[:6]):
+                head += " …"
+        return head
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float):
+        return f"{v:.6g}"
+    return _clip(v)
+
+
+def _analyze_gguf(p: Path):
+    size = p.stat().st_size
+    notes = []
+    meta_rows = []
+    meta_map = {}
+    findings = []
+    with open(p, "rb") as f:
+        cur = _Cur(f, size)
+        magic = cur.read(4)
+        if magic != b"GGUF":
+            raise ValueError("不是 GGUF 文件")
+        version = cur.u32()
+        if version not in (2, 3):
+            notes.append(f"GGUF 版本 {version} 不在已知范围（2/3），按 v3 结构尝试解析")
+        tensor_count = cur.u64()
+        kv_count = cur.u64()
+        if kv_count > 2_000_000 or tensor_count > 2_000_000:
+            raise ValueError("头部的 KV / 张量数量异常")
+        for _ in range(kv_count):
+            key = cur.s(1 * 1024 * 1024)
+            vtype = cur.u32()
+            value = _gguf_read_value(cur, vtype)
+            if isinstance(value, (str, int, float, bool)) and not isinstance(value, _GGUFArray):
+                if not isinstance(value, str) or len(value) <= 1024:
+                    meta_map[key] = value
+            if len(meta_rows) < MAX_META_ROWS:
+                meta_rows.append({"key": key, "type": GGUF_META_TYPES.get(vtype, str(vtype)),
+                                  "value": _gguf_preview(value)})
+        infos = []
+        for _ in range(tensor_count):
+            name = cur.s(4096)
+            nd = cur.u32()
+            if nd > 8:
+                raise ValueError(f"张量 {name} 维数异常: {nd}")
+            dims = [cur.u64() for _ in range(nd)]
+            ttype = cur.u32()
+            off = cur.u64()
+            infos.append((name, dims, ttype, off))
+        alignment = meta_map.get("general.alignment") or 32
+        if not isinstance(alignment, int) or alignment <= 0 or alignment > (1 << 24):
+            alignment = 32
+        data_start = _align(cur.pos, alignment)
+
+    tensors = []
+    type_hist = Counter()
+    type_bytes = Counter()
+    total_params = 0
+    total_bytes = 0
+    bad = 0
+    intervals = []
+    for name, dims, ttype, off in infos:
+        tname, blocks, tsize = GGML_TYPES.get(ttype, (f"TYPE_{ttype}", 0, 0))
+        n = _prod(dims)
+        total_params += n
+        if blocks:
+            b = ((n + blocks - 1) // blocks) * tsize
+        else:
+            b = 0
+        abs_off = data_start + off
+        type_hist[tname] += 1
+        type_bytes[tname] += b
+        total_bytes += b
+        if b and (abs_off + b > size or abs_off < data_start):
+            bad += 1
+        if len(tensors) < MAX_TENSOR_ROWS:
+            tensors.append({"name": name, "dtype": tname, "shape": dims, "params": n,
+                            "bytes": b, "offset": abs_off})
+            intervals.append((abs_off, abs_off + b, name))
+    tensors.sort(key=lambda t: t["offset"])
+    truncated = len(infos) > len(tensors)
+
+    if bad:
+        findings.append({"level": "high",
+                         "title": f"{bad} 个张量的数据区间越界",
+                         "detail": "张量偏移/尺寸超出文件范围，文件可能被截断或被构造过。"})
+    intervals.sort()
+    prev_end, prev_name = -1, ""
+    for s, e, n in intervals:
+        if s < prev_end:
+            findings.append({"level": "high", "title": "张量数据区间重叠",
+                             "detail": f"{n} 与 {prev_name} 的数据区间重叠，偏移表不可信。"})
+            break
+        if e > prev_end:
+            prev_end, prev_name = e, n
+    if alignment != 32:
+        notes.append(f"数据对齐 general.alignment = {alignment}")
+
+    arch = meta_map.get("general.architecture") or ""
+    ftype = meta_map.get("general.file_type")
+    ftype_s = GGUF_FTYPE.get(ftype, str(ftype)) if ftype is not None else "?"
+    summary = [["版本", f"GGUF v{version}"], ["架构", arch or "?"],
+               ["名称", meta_map.get("general.name", "?")],
+               ["量化类型", ftype_s], ["张量数", tensor_count],
+               ["参数量", f"{total_params:,}"],
+               ["权重字节", _fmt_bytes(total_bytes)],
+               ["数据起始", f"0x{data_start:x}（对齐 {alignment}）"]]
+    for key, label in (("context_length", "上下文长度"), ("block_count", "层数"),
+                       ("embedding_length", "嵌入维度"), ("feed_forward_length", "FFN 维度"),
+                       ("attention.head_count", "注意力头数"),
+                       ("attention.head_count_kv", "KV 头数"),
+                       ("vocab_size", "词表大小")):
+        k = f"{arch}.{key}" if arch else key
+        if k in meta_map:
+            summary.append([label, meta_map[k]])
+    if "tokenizer.ggml.model" in meta_map:
+        summary.append(["分词器", meta_map["tokenizer.ggml.model"]])
+    if "tokenizer.chat_template" in meta_map:
+        summary.append(["聊天模板", "已内嵌"])
+
+    hist_rows = [[k, f"{type_hist[k]} 个 / {_fmt_bytes(type_bytes[k])}"]
+                 for k in sorted(type_hist, key=lambda x: -type_bytes[x])]
+    return {"summary": summary, "metadata": meta_rows, "tensors": tensors,
+            "tensor_types": hist_rows, "findings": findings, "notes": notes,
+            "truncated": truncated, "counts": {"tensors": tensor_count}}
+
+
+# ------------------------------ safetensors ------------------------------
+
+def _analyze_safetensors(p: Path):
+    size = p.stat().st_size
+    with open(p, "rb") as f:
+        prefix = f.read(16)
+        if len(prefix) < 8:
+            raise ValueError("文件过短")
+        hlen = struct.unpack("<Q", prefix[:8])[0]
+        if not _looks_like_safetensors(prefix, size):
+            raise ValueError(f"头部长度异常: {hlen}")
+        f.seek(8)
+        raw = f.read(hlen)
+    try:
+        head = json.loads(raw.decode("utf-8", "replace"))
+    except Exception as e:
+        raise ValueError(f"头部 JSON 解析失败: {e}")
+    if not isinstance(head, dict):
+        raise ValueError("头部不是 JSON 对象")
+    data_len = size - 8 - hlen
+    meta_rows = []
+    md = head.pop("__metadata__", None)
+    if isinstance(md, dict):
+        for k, v in list(md.items())[:MAX_META_ROWS]:
+            meta_rows.append({"key": str(k), "type": "string", "value": _clip(v, 400)})
+    tensors = []
+    type_hist = Counter()
+    type_bytes = Counter()
+    total_params = 0
+    total_bytes = 0
+    intervals = []
+    bad = 0
+    findings = []
+    for name, info in head.items():
+        if not isinstance(info, dict):
+            bad += 1
+            continue
+        dtype = str(info.get("dtype") or "?")
+        try:
+            shape = [int(x) for x in (info.get("shape") or [])][:12]
+        except Exception:
+            shape = []
+        offs = info.get("data_offsets") or [0, 0]
+        try:
+            s, e = int(offs[0]), int(offs[1])
+        except Exception:
+            s, e = 0, 0
+        n = _prod(shape)
+        b = max(0, e - s)
+        total_params += n
+        total_bytes += b
+        type_hist[dtype] += 1
+        type_bytes[dtype] += b
+        if s < 0 or e < s or e > data_len:
+            bad += 1
+        if len(tensors) < MAX_TENSOR_ROWS:
+            tensors.append({"name": str(name), "dtype": dtype, "shape": shape,
+                            "params": n, "bytes": b, "offset": 8 + hlen + s})
+            intervals.append((s, e, str(name)))
+    tensors.sort(key=lambda t: t["offset"])
+    truncated = len(head) > len(tensors)
+    if bad:
+        findings.append({"level": "high",
+                         "title": f"{bad} 个张量头信息异常",
+                         "detail": "shape / data_offsets 超出数据段范围，文件可能被截断或构造过。"})
+    intervals.sort()
+    prev_end, prev_name = -1, ""
+    for s, e, n in intervals:
+        if s < prev_end:
+            findings.append({"level": "high", "title": "张量数据区间重叠",
+                             "detail": f"{n} 与 {prev_name} 的区间重叠。"})
+            break
+        if e > prev_end:
+            prev_end, prev_name = e, n
+    if prev_end > data_len:
+        findings.append({"level": "high", "title": "数据段被截断",
+                         "detail": f"头部声明的数据长度 {prev_end} 超过实际 {data_len}。"})
+    hist_rows = [[k, f"{type_hist[k]} 个 / {_fmt_bytes(type_bytes[k])}"]
+                 for k in sorted(type_hist, key=lambda x: -type_bytes[x])]
+    summary = [["格式", "Safetensors"], ["头部长度", f"{hlen} B"],
+               ["张量数", len(head)], ["参数量", f"{total_params:,}"],
+               ["数据字节", _fmt_bytes(data_len)],
+               ["元数据键", len(meta_rows)],
+               ["数据起始", f"0x{8 + hlen:x}"]]
+    notes = []
+    if "format" in {str(k) for k in (md or {})}:
+        notes.append(f"training format = {md.get('format')}")
+    return {"summary": summary, "metadata": meta_rows, "tensors": tensors,
+            "tensor_types": hist_rows, "findings": findings, "notes": notes,
+            "truncated": truncated, "counts": {"tensors": len(head)}}
+
+
+# ------------------------------ Protobuf ------------------------------
+
+class _PBError(Exception):
+    pass
+
+
+def _pb_varint(buf, pos, end):
+    shift = 0
+    val = 0
+    while pos < end and shift < 70:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return val, pos
+        shift += 7
+    raise _PBError("varint 越界")
+
+
+def _pb_fields(buf, start, end):
+    pos = start
+    while pos < end:
+        key_pos = pos
+        key, pos = _pb_varint(buf, pos, end)
+        fn = key >> 3
+        wt = key & 7
+        if fn <= 0 or fn > 536870911:
+            raise _PBError(f"字段号异常: {key}")
+        if wt == 0:
+            val, pos = _pb_varint(buf, pos, end)
+        elif wt == 1:
+            if pos + 8 > end:
+                raise _PBError("fixed64 越界")
+            val = struct.unpack_from("<Q", buf, pos)[0]
+            pos += 8
+        elif wt == 2:
+            ln, pos = _pb_varint(buf, pos, end)
+            if ln < 0 or pos + ln > end:
+                raise _PBError("长度越界")
+            val = (pos, pos + ln)
+            pos += ln
+        elif wt == 5:
+            if pos + 4 > end:
+                raise _PBError("fixed32 越界")
+            val = struct.unpack_from("<I", buf, pos)[0]
+            pos += 4
+        else:
+            raise _PBError(f"不支持的 wire type {wt}")
+        yield fn, wt, val, key_pos
+
+
+def _pb_text(buf, span, cap=200000):
+    a, b = span
+    if b - a > cap:
+        return bytes(buf[a:a + cap]).decode("utf-8", "replace") + "…"
+    return bytes(buf[a:b]).decode("utf-8", "replace")
+
+
+def _onnx_probe(p, size):
+    if size < 16:
+        return False
+    try:
+        with open(p, "rb") as f:
+            mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            try:
+                ir = 0
+                graph = None
+                fields = 0
+                for fn, wt, val, _ in _pb_fields(mm, 0, size):
+                    fields += 1
+                    if fields > 64:
+                        return False
+                    if fn == 1 and wt == 0:
+                        ir = val
+                    elif fn == 7 and wt == 2:
+                        graph = val
+                if not graph or not (1 <= ir <= 100):
+                    return False
+                nodes = 0
+                op_hits = 0
+                inits = 0
+                for fn, wt, val, _ in _pb_fields(mm, graph[0], graph[1]):
+                    if fn == 1 and wt == 2:
+                        nodes += 1
+                        if nodes <= 8:
+                            for f2, w2, v2, _ in _pb_fields(mm, val[0], val[1]):
+                                if f2 == 4 and w2 == 2:
+                                    op_hits += 1
+                                    break
+                    elif fn == 5 and wt == 2:
+                        inits += 1
+                    if nodes > 8 and inits:
+                        break
+                return op_hits > 0 or inits > 0
+            finally:
+                mm.close()
+    except Exception:
+        return False
+
+
+def _onnx_tensor(mm, span):
+    dims = []
+    dtype = 0
+    name = ""
+    raw = None
+    ext = []
+    for fn, wt, val, _ in _pb_fields(mm, span[0], span[1]):
+        if fn == 1:
+            if wt == 0:
+                dims.append(val)
+            elif wt == 2:
+                pos = val[0]
+                while pos < val[1] and len(dims) < 16:
+                    v, pos = _pb_varint(mm, pos, val[1])
+                    dims.append(v)
+        elif fn == 2 and wt == 0:
+            dtype = val
+        elif fn == 8 and wt == 2:
+            name = _pb_text(mm, val, 1000)
+        elif fn == 9 and wt == 2:
+            raw = val
+        elif fn == 13 and wt == 2:
+            k = v = ""
+            for f2, w2, v2, _ in _pb_fields(mm, val[0], val[1]):
+                if f2 == 1 and w2 == 2:
+                    k = _pb_text(mm, v2, 300)
+                elif f2 == 2 and w2 == 2:
+                    v = _pb_text(mm, v2, 300)
+            ext.append((k, v))
+    return {"name": name, "dims": dims[:16], "dtype": dtype, "raw": raw, "ext": ext}
+
+
+def _onnx_value_info(mm, span):
+    name = ""
+    etype = 0
+    dims = []
+    try:
+        for fn, wt, val, _ in _pb_fields(mm, span[0], span[1]):
+            if fn == 1 and wt == 2:
+                name = _pb_text(mm, val, 500)
+            elif fn == 2 and wt == 2:
+                for f2, w2, v2, _ in _pb_fields(mm, val[0], val[1]):
+                    if f2 == 1 and w2 == 2:
+                        for f3, w3, v3, _ in _pb_fields(mm, v2[0], v2[1]):
+                            if f3 == 1 and w3 == 0:
+                                etype = v3
+                            elif f3 == 2 and w3 == 2:
+                                for f4, w4, v4, _ in _pb_fields(mm, v3[0], v3[1]):
+                                    if f4 == 1 and w4 == 2 and len(dims) < 12:
+                                        dv = None
+                                        dp = ""
+                                        for f5, w5, v5, _ in _pb_fields(mm, v4[0], v4[1]):
+                                            if f5 == 1 and w5 == 0:
+                                                dv = v5
+                                            elif f5 == 2 and w5 == 2:
+                                                dp = _pb_text(mm, v5, 100)
+                                        dims.append(dv if dv is not None else (dp or "?"))
+    except _PBError:
+        pass
+    return {"name": name, "dtype": ONNX_DTYPES.get(etype, (f"TYPE_{etype}", 0))[0], "shape": dims}
+
+
+def _analyze_onnx(p: Path, size: int):
+    if size < 16:
+        raise ValueError("文件过短")
+    notes = []
+    findings = []
+    with open(p, "rb") as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            ir = 0
+            producer = ""
+            producer_ver = ""
+            domain = ""
+            graph = None
+            opsets = []
+            for fn, wt, val, _ in _pb_fields(mm, 0, size):
+                if fn == 1 and wt == 0:
+                    ir = val
+                elif fn == 2 and wt == 2:
+                    producer = _pb_text(mm, val, 500)
+                elif fn == 3 and wt == 2:
+                    producer_ver = _pb_text(mm, val, 200)
+                elif fn == 4 and wt == 2:
+                    domain = _pb_text(mm, val, 200)
+                elif fn == 7 and wt == 2:
+                    graph = val
+                elif fn == 8 and wt == 2 and len(opsets) < 16:
+                    od, ov = "", 0
+                    for f2, w2, v2, _ in _pb_fields(mm, val[0], val[1]):
+                        if f2 == 1 and w2 == 2:
+                            od = _pb_text(mm, v2, 200)
+                        elif f2 == 2 and w2 == 0:
+                            ov = v2
+                    opsets.append((od or "ai.onnx", ov))
+            if not graph:
+                raise ValueError("缺少计算图（graph）")
+
+            gname = ""
+            nodes = 0
+            ops = Counter()
+            init_count = 0
+            init_rows = []
+            total_bytes = 0
+            total_params = 0
+            external = 0
+            inputs = []
+            outputs = []
+            for fn, wt, val, _ in _pb_fields(mm, graph[0], graph[1]):
+                if fn == 1 and wt == 2:
+                    nodes += 1
+                    op = ""
+                    ndomain = ""
+                    for f2, w2, v2, _ in _pb_fields(mm, val[0], val[1]):
+                        if f2 == 4 and w2 == 2:
+                            op = _pb_text(mm, v2, 200)
+                        elif f2 == 7 and w2 == 2:
+                            ndomain = _pb_text(mm, v2, 200)
+                    ops[(ndomain + "::" if ndomain and ndomain != "ai.onnx" else "") + (op or "?")] += 1
+                elif fn == 2 and wt == 2:
+                    gname = _pb_text(mm, val, 500)
+                elif fn == 5 and wt == 2:
+                    init_count += 1
+                    ti = _onnx_tensor(mm, val)
+                    esize = ONNX_DTYPES.get(ti["dtype"], ("?", 0))[1]
+                    n = _prod(ti["dims"])
+                    b = (ti["raw"][1] - ti["raw"][0]) if ti["raw"] else n * esize
+                    total_params += n
+                    total_bytes += b
+                    if ti["ext"]:
+                        external += 1
+                    if len(init_rows) < MAX_TENSOR_ROWS:
+                        init_rows.append({
+                            "name": ti["name"] or f"initializer_{init_count}",
+                            "dtype": ONNX_DTYPES.get(ti["dtype"], (f"TYPE_{ti['dtype']}", 0))[0],
+                            "shape": ti["dims"], "params": n, "bytes": b,
+                            "offset": ti["raw"][0] if ti["raw"] else 0,
+                        })
+                elif fn == 11 and wt == 2 and len(inputs) < 64:
+                    inputs.append(_onnx_value_info(mm, val))
+                elif fn == 12 and wt == 2 and len(outputs) < 64:
+                    outputs.append(_onnx_value_info(mm, val))
+            init_rows.sort(key=lambda t: t["offset"])
+            if external:
+                findings.append({"level": "warn", "title": f"{external} 个张量使用外部权重文件",
+                                 "detail": "external_data 引用了同目录数据文件，分析时需要一并提供。"})
+            custom = [o for o in ops if "::" in o]
+            if custom:
+                notes.append(f"自定义算子域: {', '.join(sorted({o.split('::')[0] for o in custom})[:6])}")
+            if init_count > len(init_rows):
+                notes.append(f"初始值张量过多，仅列出前 {len(init_rows)} 个")
+            top_ops = [[k, v] for k, v in ops.most_common(40)]
+            summary = [["格式", "ONNX"], ["IR 版本", ir],
+                       ["生成器", (producer + (" " + producer_ver if producer_ver else "")).strip() or "?"],
+                       ["opset", ", ".join(f"{d}:{v}" for d, v in opsets) or "?"],
+                       ["计算图", gname or "?"],
+                       ["节点数", nodes], ["初始值张量", init_count],
+                       ["权重字节", _fmt_bytes(total_bytes)],
+                       ["输入 / 输出", f"{len(inputs)} / {len(outputs)}"],
+                       ["外部权重", "是" if external else "否"]]
+            io_summary = []
+            for item in inputs[:16]:
+                io_summary.append(f"入 {item['name']}  {item['dtype']}{item['shape']}")
+            for item in outputs[:16]:
+                io_summary.append(f"出 {item['name']}  {item['dtype']}{item['shape']}")
+            if io_summary:
+                summary.append(["IO 预览", "\n".join(io_summary)])
+            return {"summary": summary, "metadata": [], "tensors": init_rows,
+                    "tensor_types": top_ops, "findings": findings, "notes": notes,
+                    "graph": {"nodes": nodes, "ops": top_ops, "inputs": inputs, "outputs": outputs},
+                    "truncated": init_count > len(init_rows), "counts": {"tensors": init_count}}
+        finally:
+            mm.close()
+
+
+# ------------------------------ Pickle 审计 ------------------------------
+
+class _Obj:
+    __slots__ = ("desc",)
+
+    def __init__(self, desc):
+        self.desc = desc
+
+
+_MARK = object()
+
+
+def _sname(arg):
+    if not isinstance(arg, str):
+        return ""
+    return arg.replace(" ", ".", 1) if " " in arg else arg
+
+
+def _classify(name):
+    root = name.split(".")[0]
+    if name in _DANGEROUS_EXACT or any(name.startswith(p) for p in _DANGEROUS_PREFIX):
+        return "danger"
+    if name in _SUSPICIOUS_EXACT or root in _SUSPICIOUS_ROOTS:
+        return "warn"
+    if root == "builtins" and name.split(".")[-1] in _SAFE_BUILTINS:
+        return "ok"
+    if root in _ALLOW_ROOTS:
+        return "ok"
+    return "external"
+
+
+def _audit_pickle(fp, max_ops=2_000_000):
+    stack = []
+    memo = {}
+    calls = []
+    events = []
+    global_hits = Counter()
+    global_pos = {}
+    pids = []
+    ext_ops = []
+    ops = 0
+    error = None
+    truncated = False
+    dirty = False
+
+    def push(v):
+        nonlocal dirty
+        if len(stack) > 20000:
+            stack.clear()
+            dirty = True
+        stack.append(v)
+
+    def pop():
+        return stack.pop() if stack else None
+
+    def pop_to_mark():
+        if _MARK not in stack:
+            return []
+        i = len(stack) - 1
+        while i >= 0 and stack[i] is not _MARK:
+            i -= 1
+        if i < 0:
+            return []
+        items = stack[i + 1:]
+        del stack[i:]
+        return items
+
+    def note_global(name, pos):
+        if not name:
+            return
+        global_hits[name] += 1
+        global_pos.setdefault(name, pos)
+        if len(events) < MAX_EVENTS:
+            events.append({"pos": pos, "op": "GLOBAL", "detail": name})
+
+    try:
+        for op, arg, pos in pickletools.genops(fp):
+            ops += 1
+            if ops > max_ops:
+                truncated = True
+                break
+            n = op.name
+            try:
+                if n in ("PROTO", "FRAME", "STOP", "PUT", "POP", "POP_MARK", "CLEAR"):
+                    if n == "POP_MARK":
+                        pop_to_mark()
+                elif n == "MARK":
+                    push(_MARK)
+                elif n in ("EMPTY_TUPLE",):
+                    push(())
+                elif n in ("EMPTY_LIST", "EMPTY_DICT", "EMPTY_SET", "FROZENSET"):
+                    push(_Obj(n.lower()))
+                elif n in ("BINUNICODE", "SHORT_BINUNICODE", "UNICODE", "STRING"):
+                    push(_clip(arg, 200))
+                elif n in ("BINBYTES", "SHORT_BINBYTES", "BINBYTES8", "BYTEARRAY8"):
+                    push(_Obj("bytes"))
+                elif n in ("BININT", "BININT1", "BININT2", "LONG", "LONG1", "LONG4", "INT"):
+                    push(int(arg) if arg is not None else 0)
+                elif n in ("BINFLOAT", "FLOAT"):
+                    push(float(arg))
+                elif n == "BOOL":
+                    push(bool(arg))
+                elif n in ("NONE",):
+                    push(None)
+                elif n in ("GLOBAL", "INST"):
+                    name = _sname(arg)
+                    note_global(name, pos)
+                    push(_Obj(name))
+                elif n == "STACK_GLOBAL":
+                    name = pop()
+                    module = pop()
+                    full = ""
+                    if isinstance(name, str) and isinstance(module, str):
+                        full = module + "." + name
+                    elif isinstance(module, _Obj) and isinstance(name, str):
+                        full = module.desc + "." + name
+                    note_global(full, pos)
+                    push(_Obj(full or "STACK_GLOBAL"))
+                elif n in ("REDUCE", "NEWOBJ", "NEWOBJ_EX", "OBJ"):
+                    if n == "REDUCE":
+                        args = pop()
+                        func = pop()
+                        fname = func.desc if isinstance(func, _Obj) else (func if isinstance(func, str) else "?")
+                        if len(calls) < MAX_EVENTS:
+                            calls.append({"pos": pos, "op": n, "callable": fname,
+                                          "arg": _clip(repr(args) if args is not _MARK else "?", 180)})
+                            events.append({"pos": pos, "op": n, "detail": fname})
+                        push(_Obj(f"result<{fname}>"))
+                    elif n == "NEWOBJ":
+                        args = pop()
+                        cls = pop()
+                        cname = cls.desc if isinstance(cls, _Obj) else "?"
+                        events.append({"pos": pos, "op": n, "detail": cname})
+                        push(_Obj(f"new<{cname}>"))
+                    elif n == "NEWOBJ_EX":
+                        pop()
+                        pop()
+                        cls = pop()
+                        cname = cls.desc if isinstance(cls, _Obj) else "?"
+                        events.append({"pos": pos, "op": n, "detail": cname})
+                        push(_Obj(f"new<{cname}>"))
+                    else:
+                        pop_to_mark()
+                        push(_Obj("obj"))
+                elif n == "BUILD":
+                    pop()
+                elif n in ("BINPERSID", "PERSID"):
+                    pid = pop() if n == "BINPERSID" else arg
+                    if isinstance(pid, tuple) and pid and pid[0] == "storage" and len(pid) >= 5:
+                        ptype = pid[1].desc if isinstance(pid[1], _Obj) else str(pid[1])
+                        pids.append({"key": str(pid[2]), "dtype": ptype,
+                                     "numel": int(pid[4]) if isinstance(pid[4], int) else 0})
+                        if len(pids) <= 300:
+                            events.append({"pos": pos, "op": n,
+                                           "detail": f"storage {pid[2]} {pid[1]} numel={pid[4]}"})
+                    push(_Obj("persid"))
+                elif n in ("TUPLE", "LIST"):
+                    items = pop_to_mark()
+                    push(tuple(items[:64]) if n == "TUPLE" else _Obj("list"))
+                elif n in ("TUPLE1", "TUPLE2", "TUPLE3"):
+                    k = {"TUPLE1": 1, "TUPLE2": 2, "TUPLE3": 3}[n]
+                    items = [pop() for _ in range(k)][::-1]
+                    push(tuple(items))
+                elif n == "DICT":
+                    pop_to_mark()
+                    push(_Obj("dict"))
+                elif n in ("APPEND", "SETITEM", "ADDITEMS"):
+                    if n == "SETITEM":
+                        pop(); pop()
+                    else:
+                        pop()
+                elif n in ("APPENDS", "SETITEMS"):
+                    pop_to_mark()
+                elif n in ("MEMOIZE", "BINPUT", "LONG_BINPUT"):
+                    idx = arg if arg is not None else (len(memo) if n == "MEMOIZE" else 0)
+                    if n == "MEMOIZE":
+                        idx = len(memo)
+                    if stack:
+                        memo[idx] = stack[-1]
+                elif n in ("BINGET", "LONG_BINGET", "GET"):
+                    push(memo.get(arg))
+                elif n == "DUP":
+                    if stack:
+                        push(stack[-1])
+                elif n in ("EXT1", "EXT2", "EXT4"):
+                    ext_ops.append({"pos": pos, "op": n, "detail": str(arg)})
+                    events.append({"pos": pos, "op": n, "detail": f"copyreg 扩展 {arg}"})
+                    push(_Obj("ext"))
+                elif n == "READONLY_BUFFER":
+                    pass
+                else:
+                    push(_Obj(n.lower()))
+            except (IndexError, TypeError, ValueError):
+                dirty = True
+                stack.clear()
+    except Exception as e:
+        error = _clip(str(e), 200)
+
+    rows = []
+    for name, count in global_hits.most_common(MAX_GLOBALS):
+        rows.append({"name": name, "level": _classify(name), "count": count,
+                     "pos": global_pos.get(name, 0)})
+    store = {}
+    for pid in pids:
+        ent = store.setdefault(pid["key"], {"key": pid["key"], "dtype": pid["dtype"],
+                                           "numel": pid["numel"], "count": 0})
+        ent["count"] += 1
+    return {"ops": ops, "error": error, "truncated": truncated, "dirty": dirty,
+            "globals": rows, "events": events[:MAX_EVENTS], "calls": calls[:MAX_EVENTS],
+            "pids": list(store.values())[:MAX_STORAGES], "ext": ext_ops[:50]}
+
+
+def _pickle_findings(audit, where=""):
+    findings = []
+    by_level = {"danger": [], "warn": [], "external": []}
+    for g in audit["globals"]:
+        by_level.setdefault(g["level"], []).append(g)
+        if len(findings) >= MAX_FINDINGS:
+            break
+    for g in by_level["danger"][:20]:
+        findings.append({"level": "high", "title": f"危险全局：{g['name']}",
+                         "detail": f"{where}反序列化时可能被调用（{g['count']} 次，位置 0x{g['pos']:x}）。"})
+    for g in by_level["warn"][:20]:
+        findings.append({"level": "warn", "title": f"可疑全局：{g['name']}",
+                         "detail": f"{where}可用于构造代码执行链（{g['count']} 次）。"})
+    ext = [g for g in by_level["external"] if g["name"]]
+    if ext:
+        names = ", ".join(g["name"] for g in ext[:8])
+        findings.append({"level": "info",
+                         "title": f"{len(ext)} 个外部/自定义全局引用",
+                         "detail": f"{where}示例：{names}。需结合来源判断是否可信。"})
+    if audit["ext"]:
+        findings.append({"level": "warn", "title": "使用了 copyreg 扩展注册（EXT）",
+                         "detail": f"{where}扩展码可在反序列化时动态解析 callable。"})
+    if audit["error"]:
+        findings.append({"level": "warn", "title": "pickle 流解析未完成",
+                         "detail": f"{where}解析器报错：{audit['error']}。扫描器可能被刻意绕过，需人工复核。"})
+    if audit["dirty"]:
+        findings.append({"level": "info", "title": "pickle 栈语义不完整",
+                         "detail": f"{where}存在非常规操作码组合，静态追踪只覆盖常量层。"})
+    return findings
+
+
+def _analyze_pickle(p: Path):
+    with open(p, "rb") as fp:
+        audit = _audit_pickle(fp)
+    findings = _pickle_findings(audit)
+    dangerous = sum(1 for g in audit["globals"] if g["level"] == "danger")
+    warn = sum(1 for g in audit["globals"] if g["level"] == "warn")
+    summary = [["格式", "Python Pickle"], ["操作码数", audit["ops"]],
+               ["全局引用", len(audit["globals"])],
+               ["危险 / 可疑", f"{dangerous} / {warn}"],
+               ["持久化存储 ID", len(audit["pids"])],
+               ["解析状态", "完成" if not audit["error"] and not audit["truncated"] else "不完整"]]
+    if not dangerous and not warn:
+        findings.insert(0, {"level": "ok", "title": "未发现已知危险全局",
+                            "detail": "静态审计只覆盖常见危险调用；加载未知来源的 pickle 仍有风险。"})
+    return {"summary": summary, "metadata": [], "tensors": [], "tensor_types": [],
+            "findings": findings, "globals": audit["globals"], "events": audit["events"],
+            "storages": audit["pids"], "notes": [], "counts": {"ops": audit["ops"]}}
+
+
+def _analyze_torch_zip(p: Path):
+    size = p.stat().st_size
+    findings = []
+    notes = []
+    with zipfile.ZipFile(p) as zf:
+        infos = zf.infolist()
+        members = [{"name": i.filename, "size": i.file_size, "packed": i.compress_size}
+                   for i in infos[:MAX_TENSOR_ROWS]]
+        names = [i.filename for i in infos]
+        pickles = [n for n in names if n.lower().endswith(".pkl")]
+        version = ""
+        if "version" in names:
+            try:
+                version = zf.read("version", 64).decode("utf-8", "replace").strip()
+            except Exception:
+                pass
+        audits = []
+        for name in pickles[:6]:
+            try:
+                with zf.open(name) as fp:
+                    audits.append((name, _audit_pickle(fp)))
+            except Exception as e:
+                findings.append({"level": "warn", "title": f"无法审计 {name}",
+                                 "detail": _clip(str(e), 200)})
+        datablobs = [i for i in infos if i.filename.startswith("data/") and i.filename != "data.pkl"]
+        tensor_script = any(n.startswith("code/") for n in names)
+    all_pids = []
+    seen = set()
+    global_rows = {}
+    events = []
+    for label, a in audits:
+        for g in a["globals"]:
+            row = global_rows.setdefault(g["name"], {"name": g["name"],
+                                                     "level": g["level"], "count": 0, "pos": g["pos"]})
+            row["count"] += g["count"]
+        for ev in a["events"]:
+            if len(events) < MAX_EVENTS:
+                events.append({"pos": ev["pos"], "op": ev["op"], "detail": f"[{label}] {ev['detail']}"})
+        for pid in a["pids"]:
+            if pid["key"] not in seen:
+                seen.add(pid["key"])
+                all_pids.append(pid)
+        findings.extend(_pickle_findings(a, where=f"{label}："))
+    globals_rows = sorted(global_rows.values(), key=lambda r: ({"danger": 0, "warn": 1, "external": 2, "ok": 3}.get(r["level"], 4), -r["count"]))
+    storages = []
+    if datablobs:
+        size_by_name = {i.filename: i.file_size for i in infos}
+        for pid in all_pids[:MAX_STORAGES]:
+            member = f"data/{pid['key']}"
+            storages.append({"key": pid["key"], "dtype": pid["dtype"], "numel": pid["numel"],
+                             "member": member, "bytes": size_by_name.get(member, 0)})
+    summary = [["格式", "PyTorch 检查点" + ("（TorchScript）" if tensor_script else "")],
+               ["ZIP 成员", len(infos)], ["pickle 成员", ", ".join(pickles) or "无"],
+               ["版本文件", version or "?"],
+               ["权重存储块", len(datablobs)],
+               ["持久化存储", len(all_pids)],
+               ["总大小", _fmt_bytes(size)]]
+    if not pickles:
+        notes.append("未发现 pickle 成员，可能不是标准 torch.save 产物")
+    return {"summary": summary, "metadata": [{"key": "成员", "type": "zip", "value": m["name"]}
+                                             for m in members[:500]],
+            "tensors": [], "tensor_types": [], "findings": findings[:MAX_FINDINGS],
+            "globals": globals_rows, "events": events, "storages": storages,
+            "members": members, "notes": notes, "counts": {"members": len(infos)}}
+
+
+# ------------------------------ TFLite ------------------------------
+
+def _fb_u32(mm, o, size):
+    if o < 0 or o + 4 > size:
+        raise ValueError("flatbuffer 越界")
+    return struct.unpack_from("<I", mm, o)[0]
+
+
+def _fb_u16(mm, o, size):
+    if o < 0 or o + 2 > size:
+        raise ValueError("flatbuffer 越界")
+    return struct.unpack_from("<H", mm, o)[0]
+
+
+def _fb_table(mm, pos, size):
+    if pos + 4 > size:
+        raise ValueError("flatbuffer table 越界")
+    soff = struct.unpack_from("<i", mm, pos)[0]
+    vt = pos - soff
+    if vt < 0 or vt + 4 > size:
+        raise ValueError("flatbuffer vtable 越界")
+    vlen = _fb_u16(mm, vt, size)
+    return vt, vlen
+
+
+def _fb_field(mm, table, idx, size):
+    vt, vlen = _fb_table(mm, table, size)
+    off_pos = vt + 4 + idx * 2
+    if off_pos + 2 > vt + vlen:
+        return None
+    off = _fb_u16(mm, off_pos, size)
+    return None if off == 0 else table + off
+
+
+def _fb_string(mm, pos, size):
+    tgt = pos + _fb_u32(mm, pos, size)
+    ln = _fb_u32(mm, tgt, size)
+    if ln > 1_000_000 or tgt + 4 + ln > size:
+        return ""
+    return bytes(mm[tgt + 4:tgt + 4 + ln]).decode("utf-8", "replace")
+
+
+def _fb_vec_len(mm, pos, size):
+    tgt = pos + _fb_u32(mm, pos, size)
+    return _fb_u32(mm, tgt, size)
+
+
+def _analyze_tflite(p: Path, size: int):
+    with open(p, "rb") as f:
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            if bytes(mm[4:8]) != b"TFL3":
+                raise ValueError("不是 TFLite flatbuffer")
+            root = _fb_u32(mm, 0, size)
+            vt, vlen = _fb_table(mm, root, size)
+            version = 0
+            desc = ""
+            counts = {}
+            for idx, name in ((1, "operator_codes"), (2, "subgraphs"), (4, "buffers")):
+                pos = _fb_field(mm, root, idx, size)
+                if pos is not None:
+                    counts[name] = _fb_vec_len(mm, pos, size)
+            ver_pos = _fb_field(mm, root, 0, size)
+            if ver_pos is not None:
+                version = _fb_u32(mm, ver_pos, size)
+            desc_pos = _fb_field(mm, root, 3, size)
+            if desc_pos is not None:
+                desc = _fb_string(mm, desc_pos, size)
+            summary = [["格式", "TensorFlow Lite"], ["模型版本", version],
+                       ["算子码", counts.get("operator_codes", "?")],
+                       ["子图数", counts.get("subgraphs", "?")],
+                       ["缓冲区数", counts.get("buffers", "?")],
+                       ["描述", desc or "?"], ["文件大小", _fmt_bytes(size)]]
+            return {"summary": summary, "metadata": [], "tensors": [], "tensor_types": [],
+                    "findings": [], "notes": ["深层算子/张量解析未展开（v1 结构级）"],
+                    "counts": counts}
+        finally:
+            mm.close()
+
+
+# ------------------------------ RKNN / HDF5 / NPY / NPZ / ncnn / protobuf ------------------------------
+
+def _analyze_rknn(p: Path, size: int):
+    head = _read_head(p, 4096)
+    u32s = []
+    for i in range(4, min(len(head) - 3, 64), 4):
+        u32s.append(f"0x{struct.unpack_from('<I', head, i)[0]:08x}")
+    ascii_head = "".join(chr(b) if 32 <= b < 127 else "." for b in head[:32])
+    findings = [{"level": "info", "title": "RKNN 容器：头部级识别",
+                 "detail": "Rockchip 各版本内部布局不同，v1 不做权重索引；可结合字符串与十六进制人工分析。"}]
+    summary = [["格式", "Rockchip RKNN"], ["文件大小", _fmt_bytes(size)],
+               ["头部 ASCII", ascii_head], ["头 16 字节", " ".join(f"{b:02x}" for b in head[:16])],
+               ["u32 候选", " ".join(u32s)]]
+    return {"summary": summary, "metadata": [], "tensors": [], "tensor_types": [],
+            "findings": findings, "notes": [], "counts": {}}
+
+
+def _analyze_hdf5(p: Path, size: int):
+    head = _read_head(p, 512)
+    ver = head[8] if len(head) > 8 else 0
+    rel = list(head[9:12]) if len(head) >= 12 else []
+    summary = [["格式", "HDF5 / Keras"], ["超级块版本", ver],
+               ["文件大小", _fmt_bytes(size)],
+               ["头 16 字节", " ".join(f"{b:02x}" for b in head[:16])]]
+    notes = ["HDF5 深层结构（数据集/属性）v1 未展开；可用字符串视图查看层名"]
+    if rel:
+        notes.append(f"超级块版本字节: {rel}")
+    return {"summary": summary, "metadata": [], "tensors": [], "tensor_types": [],
+            "findings": [], "notes": notes, "counts": {}}
+
+
+def _analyze_npy(p: Path, size: int):
+    with open(p, "rb") as f:
+        head = f.read(512)
+        if head[:6] != b"\x93NUMPY":
+            raise ValueError("不是 .npy")
+        ver = (head[6], head[7])
+        if ver[0] == 1:
+            hlen = struct.unpack_from("<H", head, 8)[0]
+            hstart = 10
+        else:
+            hlen = struct.unpack_from("<I", head, 8)[0]
+            hstart = 12
+        if hlen > 100000 or hstart + hlen > size:
+            raise ValueError("npy 头长度异常")
+        f.seek(hstart)
+        htext = f.read(hlen).decode("latin-1", "replace")
+    try:
+        d = ast.literal_eval(htext.strip())
+    except Exception as e:
+        raise ValueError(f"npy 头解析失败: {e}")
+    descr = str(d.get("descr", "?"))
+    shape = [int(x) for x in d.get("shape", [])]
+    m = re.match(r"[<>|=]?([a-zA-Z])(\d+)", descr)
+    itemsize = int(m.group(2)) if m else 1
+    if descr in ("|O", "|S") or "V" in descr:
+        itemsize = 8
+    n = _prod(shape)
+    b = n * itemsize
+    summary = [["格式", "NumPy .npy"], ["dtype", descr], ["shape", str(shape)],
+               ["元素数", f"{n:,}"], ["数据字节", _fmt_bytes(b)],
+               ["存储顺序", "Fortran" if d.get("fortran_order") else "C"],
+               ["头部长度", hlen]]
+    row = {"name": p.stem, "dtype": descr, "shape": shape, "params": n, "bytes": b,
+           "offset": hstart + hlen}
+    return {"summary": summary, "metadata": [], "tensors": [row], "tensor_types": [[descr, f"1 个 / {_fmt_bytes(b)}"]],
+            "findings": [], "notes": [], "counts": {"tensors": 1}}
+
+
+def _npy_header_from_bytes(blob):
+    if len(blob) < 12 or blob[:6] != b"\x93NUMPY":
+        return None
+    ver = (blob[6], blob[7])
+    if ver[0] == 1:
+        hlen = struct.unpack_from("<H", blob, 8)[0]
+        hstart = 10
+    else:
+        if len(blob) < 16:
+            return None
+        hlen = struct.unpack_from("<I", blob, 8)[0]
+        hstart = 12
+    if hlen > 200000 or hstart + hlen > len(blob):
+        return None
+    try:
+        return ast.literal_eval(blob[hstart:hstart + hlen].decode("latin-1", "replace").strip())
+    except Exception:
+        return None
+
+
+def _analyze_npz(p: Path, size: int):
+    rows = []
+    findings = []
+    with zipfile.ZipFile(p) as zf:
+        infos = [i for i in zf.infolist() if i.filename.lower().endswith(".npy")]
+        for i in infos[:MAX_TENSOR_ROWS]:
+            h = None
+            try:
+                with zf.open(i.filename) as fp:
+                    h = _npy_header_from_bytes(fp.read(1024))
+            except Exception:
+                pass
+            shape = []
+            descr = "?"
+            if isinstance(h, dict):
+                descr = str(h.get("descr", "?"))
+                try:
+                    shape = [int(x) for x in h.get("shape", [])]
+                except Exception:
+                    shape = []
+            rows.append({"name": i.filename, "dtype": descr, "shape": shape,
+                         "params": _prod(shape), "bytes": i.file_size, "offset": 0})
+    summary = [["格式", "NumPy .npz"], ["数组数", len(rows)], ["文件大小", _fmt_bytes(size)]]
+    return {"summary": summary, "metadata": [], "tensors": rows,
+            "tensor_types": [], "findings": findings, "notes": [], "counts": {"tensors": len(rows)}}
+
+
+def _analyze_ncnn_param(p: Path, size: int):
+    with open(p, "rb") as f:
+        raw = f.read(min(size, 32 * 1024 * 1024))
+    text = raw.decode("utf-8", "replace")
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "7767517":
+        raise ValueError("不是 ncnn param 文件")
+    layer_count = blob_count = 0
+    if len(lines) > 1:
+        parts = lines[1].split()
+        if len(parts) >= 2:
+            layer_count, blob_count = int(parts[0]), int(parts[1])
+    rows = []
+    type_hist = Counter()
+    for line in lines[2:2 + layer_count]:
+        t = line.split()
+        if len(t) < 4:
+            continue
+        ltype, lname = t[0], t[1]
+        try:
+            nb, nt = int(t[2]), int(t[3])
+        except ValueError:
+            continue
+        bottoms = t[4:4 + nb]
+        tops = t[4 + nb:4 + nb + nt]
+        params = t[4 + nb + nt:]
+        type_hist[ltype] += 1
+        rows.append({"name": lname, "dtype": ltype, "shape": [len(bottoms), len(tops)],
+                     "params": None, "bytes": 0, "offset": 0,
+                     "bottoms": bottoms, "tops": tops, "params_text": _clip(" ".join(params), 200)})
+    types = [[k, f"{v} 层"] for k, v in type_hist.most_common(30)]
+    summary = [["格式", "ncnn param"], ["层数", layer_count], ["Blob 数", blob_count],
+               ["实际解析层", len(rows)], ["文件大小", _fmt_bytes(size)]]
+    notes = []
+    sibling = p.with_suffix(".bin")
+    if sibling.is_file():
+        notes.append(f"权重文件: {sibling.name}（{_fmt_bytes(sibling.stat().st_size)}）")
+    return {"summary": summary, "metadata": [], "tensors": rows, "layers": rows,
+            "tensor_types": types, "findings": [], "notes": notes,
+            "counts": {"layers": layer_count}}
+
+
+def _analyze_ncnn_bin(p: Path, size: int):
+    param = p.with_suffix(".param")
+    summary = [["格式", "ncnn 权重"], ["文件大小", _fmt_bytes(size)]]
+    notes = []
+    if param.is_file():
+        try:
+            with open(param, "rb") as f:
+                first = f.read(64).decode("latin-1", "replace").splitlines()
+            summary.append(["参数文件", param.name])
+            if len(first) > 1:
+                summary.append(["参数头", first[1].strip()])
+        except Exception:
+            pass
+    else:
+        notes.append("未找到同名 .param 参数文件")
+    return {"summary": summary, "metadata": [], "tensors": [], "tensor_types": [],
+            "findings": [], "notes": notes, "counts": {}}
+
+
+def _analyze_protobuf(p: Path, size: int):
+    head = _read_head(p, 65536)
+    printable = sum(1 for b in head if 32 <= b < 127 or b in (9, 10, 13))
+    ratio = printable / max(1, len(head))
+    summary = [["格式", "Protobuf 容器"], ["文件大小", _fmt_bytes(size)],
+               ["头部可打印比例", f"{ratio:.0%}"],
+               ["头 16 字节", " ".join(f"{b:02x}" for b in head[:16])]]
+    notes = ["未识别具体 protobuf 架构（可能是 CoreML / Caffe / Paddle 等）；v1 做容器级探测，可查看字符串与十六进制"]
+    return {"summary": summary, "metadata": [], "tensors": [], "tensor_types": [],
+            "findings": [], "notes": notes, "counts": {}}
+
+
+def _analyze_unknown(p: Path, size: int):
+    head = _read_head(p, min(size, 8 * 1024 * 1024))
+    ent = _entropy(head)
+    hits = []
+    for sig, name in ((b"GGUF", "GGUF"), (b"RKNN", "RKNN"), (b"TFL3", "TFLite"),
+                      (b"PK\x03\x04", "ZIP"), (b"\x89HDF\r\n\x1a\n", "HDF5"),
+                      (b"\x93NUMPY", "NPY"), (b"ggml", "GGML")):
+        off = head.find(sig)
+        if off >= 0:
+            hits.append(f"{name} @ 0x{off:x}")
+    summary = [["格式", "未识别二进制"], ["文件大小", _fmt_bytes(size)],
+               ["熵（头部 8MB）", ent], ["内嵌签名", "、".join(hits) or "无"]]
+    findings = []
+    if ent > 7.5:
+        findings.append({"level": "info", "title": "高熵数据",
+                         "detail": "接近压缩/加密数据的熵值，可能是量化权重或加密容器。"})
+    return {"summary": summary, "metadata": [], "tensors": [], "tensor_types": [],
+            "findings": findings, "notes": ["未知格式：可用字符串 / 十六进制进行人工分析"],
+            "counts": {}}
+
+
+def _analyze_ggml_legacy(p: Path, size: int):
+    head = _read_head(p, 256)
+    magic = head[:4].decode("latin-1", "replace")
+    summary = [["格式", f"GGML 旧格式（{magic}）"], ["文件大小", _fmt_bytes(size)],
+               ["头 16 字节", " ".join(f"{b:02x}" for b in head[:16])]]
+    return {"summary": summary, "metadata": [], "tensors": [], "tensor_types": [],
+            "findings": [], "notes": ["早期 llama.cpp 格式，建议转换为 GGUF 后分析"],
+            "counts": {}}
+
+
+# ============================ 编辑 / 自检 ============================
+# 所有写操作只输出到新文件；结构化编辑仅支持 GGUF / safetensors，
+# 其他格式可用字节补丁（同样只写新文件）。全部为流式复制，不整文件载入内存。
+
+_GGUF_EDIT_TYPES = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12}
+_COPY_CHUNK = 4 << 20
+
+
+def _write_gguf_str(buf, s):
+    b = str(s).encode("utf-8")
+    buf.write(struct.pack("<Q", len(b)))
+    buf.write(b)
+
+
+def _gguf_coerce(vtype, raw):
+    try:
+        if vtype == 8:
+            return str(raw)
+        if vtype == 7:
+            if isinstance(raw, bool):
+                return raw
+            return str(raw).strip().lower() in ("1", "true", "yes", "on", "是")
+        if vtype in (6, 12):
+            return float(raw)
+        s = str(raw).strip()
+        try:
+            return int(s, 0)
+        except ValueError:
+            return int(float(s))
+    except Exception:
+        raise ValueError(f"值不合法: {raw!r}")
+
+
+def _write_gguf_scalar(buf, vtype, value):
+    if vtype == 8:
+        _write_gguf_str(buf, value)
+        return
+    fmt = GGUF_META_FMT.get(vtype)
+    if not fmt:
+        raise ValueError(f"未知元数据类型 {vtype}")
+    try:
+        buf.write(struct.pack(fmt, value))
+    except struct.error:
+        raise ValueError(f"数值超出 {GGUF_META_TYPES.get(vtype)} 范围: {value}")
+
+
+def _gguf_scan(f, size):
+    cur = _Cur(f, size)
+    if cur.read(4) != b"GGUF":
+        raise ValueError("不是 GGUF 文件")
+    version = cur.u32()
+    tensor_count = cur.u64()
+    kv_count = cur.u64()
+    if kv_count > 2_000_000 or tensor_count > 2_000_000:
+        raise ValueError("头部的 KV / 张量数量异常")
+    kvs = []
+    for _ in range(kv_count):
+        key = cur.s(1 << 20)
+        start = cur.pos
+        vtype = cur.u32()
+        value = _gguf_read_value(cur, vtype)
+        kvs.append({"key": key, "vtype": vtype, "start": start, "end": cur.pos,
+                    "value": value if not isinstance(value, _GGUFArray) else None})
+    infos = []
+    for _ in range(tensor_count):
+        name = cur.s(4096)
+        nd = cur.u32()
+        if nd > 8:
+            raise ValueError(f"张量 {name} 维数异常")
+        dims = [cur.u64() for _ in range(nd)]
+        infos.append({"name": name, "dims": dims, "ttype": cur.u32(), "off": cur.u64()})
+    header_end = cur.pos
+    alignment = 32
+    for kv in kvs:
+        if kv["key"] == "general.alignment" and isinstance(kv["value"], int) \
+                and 0 < kv["value"] <= (1 << 24):
+            alignment = kv["value"]
+    return version, kvs, infos, header_end, _align(header_end, alignment), alignment
+
+
+def rewrite_gguf(src, dst, meta_updates=None, meta_delete=None,
+                 tensor_rename=None, tensor_delete=None):
+    meta_updates = dict(meta_updates or {})
+    meta_delete = set(meta_delete or [])
+    tensor_rename = {str(k): str(v) for k, v in (tensor_rename or {}).items()}
+    tensor_delete = set(tensor_delete or [])
+    src, dst = Path(src), Path(dst)
+    size = src.stat().st_size
+    stats = {"format": "gguf", "tensors": 0, "removed": 0, "renamed": 0,
+             "meta_edited": 0, "meta_deleted": 0}
+    with open(src, "rb") as f:
+        version, kvs, infos, _header_end, data_start, alignment = _gguf_scan(f, size)
+        by_name = {t["name"]: t for t in infos}
+        for old in list(tensor_rename) + list(tensor_delete):
+            if old not in by_name:
+                raise ValueError(f"张量不存在: {old}")
+        known_kv = {kv["key"] for kv in kvs}
+        for key in meta_updates:
+            if key not in known_kv:
+                raise ValueError(f"元数据键不存在: {key}")
+
+        order = sorted(infos, key=lambda t: t["off"])
+        spans = {}
+        for i, t in enumerate(order):
+            abs_off = data_start + t["off"]
+            nxt = data_start + order[i + 1]["off"] if i + 1 < len(order) else size
+            if abs_off < data_start or abs_off > size or nxt < abs_off:
+                raise ValueError(f"张量 {t['name']} 的数据区间异常，拒绝编辑")
+            spans[t["name"]] = (abs_off, nxt - abs_off)
+
+        kept = []
+        seen = set()
+        for t in infos:
+            if t["name"] in tensor_delete:
+                continue
+            new_name = tensor_rename.get(t["name"], t["name"])
+            if not new_name or len(new_name.encode("utf-8")) > 4095 or new_name in seen:
+                raise ValueError(f"张量名冲突或非法: {new_name!r}")
+            seen.add(new_name)
+            kept.append({**t, "new_name": new_name})
+
+        rows = []
+        for kv in kvs:
+            key = kv["key"]
+            if key in meta_delete:
+                continue
+            if key in meta_updates:
+                if kv["vtype"] not in _GGUF_EDIT_TYPES:
+                    raise ValueError(f"{key} 为数组/复合类型，暂不支持编辑")
+                rows.append({"key": key, "vtype": kv["vtype"],
+                             "value": _gguf_coerce(kv["vtype"], meta_updates[key])})
+            else:
+                rows.append({"key": key, "raw": (kv["start"], kv["end"])})
+
+        def build_header(offsets):
+            buf = io.BytesIO()
+            buf.write(b"GGUF")
+            buf.write(struct.pack("<I", version))
+            buf.write(struct.pack("<Q", len(kept)))
+            buf.write(struct.pack("<Q", len(rows)))
+            for r in rows:
+                _write_gguf_str(buf, r["key"])
+                if "raw" in r:
+                    f.seek(r["raw"][0])
+                    buf.write(f.read(r["raw"][1] - r["raw"][0]))
+                else:
+                    buf.write(struct.pack("<I", r["vtype"]))
+                    _write_gguf_scalar(buf, r["vtype"], r["value"])
+            for t in kept:
+                _write_gguf_str(buf, t["new_name"])
+                buf.write(struct.pack("<I", len(t["dims"])))
+                for d in t["dims"]:
+                    buf.write(struct.pack("<Q", d))
+                buf.write(struct.pack("<I", t["ttype"]))
+                buf.write(struct.pack("<Q", offsets.get(t["name"], 0)))
+            return buf.getvalue()
+
+        tmp_hdr = build_header({})
+        new_data_start = _align(len(tmp_hdr), alignment)
+        offsets = {}
+        cursor = new_data_start
+        for t in order:
+            if t["name"] in tensor_delete:
+                continue
+            cursor = _align(cursor, alignment)
+            offsets[t["name"]] = cursor - new_data_start
+            cursor += spans[t["name"]][1]
+        hdr = build_header(offsets)
+        if len(hdr) != len(tmp_hdr):
+            raise ValueError("内部错误：头部长度不一致")
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with open(dst, "wb") as out:
+            out.write(hdr)
+            pad = new_data_start - len(hdr)
+            if pad:
+                out.write(b"\x00" * pad)
+            pos = new_data_start
+            for t in order:
+                if t["name"] in tensor_delete:
+                    continue
+                target = new_data_start + offsets[t["name"]]
+                if target > pos:
+                    out.write(b"\x00" * (target - pos))
+                    pos = target
+                off, ln = spans[t["name"]]
+                f.seek(off)
+                remain = ln
+                while remain > 0:
+                    chunk = f.read(min(_COPY_CHUNK, remain))
+                    if not chunk:
+                        raise ValueError("源文件提前结束")
+                    out.write(chunk)
+                    remain -= len(chunk)
+                    pos += len(chunk)
+    stats["tensors"] = len(kept)
+    stats["removed"] = len(tensor_delete)
+    stats["renamed"] = sum(1 for t in kept if t["new_name"] != t["name"])
+    stats["meta_edited"] = len(meta_updates)
+    stats["meta_deleted"] = len(meta_delete)
+    stats["size"] = dst.stat().st_size
+    return stats
+
+
+def rewrite_safetensors(src, dst, meta_updates=None, meta_delete=None,
+                        tensor_rename=None, tensor_delete=None):
+    meta_updates = {str(k): str(v) for k, v in (meta_updates or {}).items()}
+    meta_delete = set(meta_delete or [])
+    tensor_rename = {str(k): str(v) for k, v in (tensor_rename or {}).items()}
+    tensor_delete = set(tensor_delete or [])
+    src, dst = Path(src), Path(dst)
+    size = src.stat().st_size
+    with open(src, "rb") as f:
+        prefix = f.read(16)
+        if len(prefix) < 9 or prefix[8:9] != b"{":
+            raise ValueError("不是 safetensors 文件")
+        hlen = struct.unpack("<Q", prefix[:8])[0]
+        if hlen <= 2 or hlen > 100 * 1024 * 1024 or hlen > size - 8:
+            raise ValueError("头部长度异常")
+        f.seek(8)
+        head = json.loads(f.read(hlen).decode("utf-8", "replace"))
+        if not isinstance(head, dict):
+            raise ValueError("头部不是 JSON 对象")
+        had_md = "__metadata__" in head
+        md = head.pop("__metadata__", None) or {}
+        if not isinstance(md, dict):
+            md = {}
+        entries = []
+        for name, info in head.items():
+            if not isinstance(info, dict):
+                raise ValueError(f"张量 {name} 头信息异常")
+            try:
+                s, e = (int(info["data_offsets"][0]), int(info["data_offsets"][1]))
+            except Exception:
+                raise ValueError(f"张量 {name} 的 data_offsets 异常")
+            if s < 0 or e < s or 8 + hlen + e > size:
+                raise ValueError(f"张量 {name} 的数据区间越界")
+            entries.append({"name": str(name), "dtype": str(info.get("dtype") or "?"),
+                            "shape": info.get("shape") or [], "s": s, "e": e})
+        by_name = {x["name"]: x for x in entries}
+        for old in list(tensor_rename) + list(tensor_delete):
+            if old not in by_name:
+                raise ValueError(f"张量不存在: {old}")
+
+        new_md = {str(k): str(v) for k, v in md.items()}
+        for k in meta_delete:
+            new_md.pop(str(k), None)
+        new_md.update(meta_updates)
+
+        layout = []
+        new_head = {}
+        if had_md or new_md:
+            new_head["__metadata__"] = new_md
+        cursor = 0
+        seen = set()
+        renamed = 0
+        for t in sorted(entries, key=lambda x: x["s"]):
+            if t["name"] in tensor_delete:
+                continue
+            new_name = tensor_rename.get(t["name"], t["name"])
+            if not new_name or new_name == "__metadata__" or new_name in seen:
+                raise ValueError(f"张量名冲突或非法: {new_name!r}")
+            seen.add(new_name)
+            if new_name != t["name"]:
+                renamed += 1
+            n = t["e"] - t["s"]
+            new_head[new_name] = {"dtype": t["dtype"], "shape": t["shape"],
+                                  "data_offsets": [cursor, cursor + n]}
+            layout.append((t, cursor, n))
+            cursor += n
+
+        raw = json.dumps(new_head, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        raw += b" " * ((-(8 + len(raw))) % 8)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with open(dst, "wb") as out:
+            out.write(struct.pack("<Q", len(raw)))
+            out.write(raw)
+            base = 8 + hlen
+            for t, _noff, n in layout:
+                f.seek(base + t["s"])
+                remain = n
+                while remain > 0:
+                    chunk = f.read(min(_COPY_CHUNK, remain))
+                    if not chunk:
+                        raise ValueError("源文件提前结束")
+                    out.write(chunk)
+                    remain -= len(chunk)
+    return {"format": "safetensors", "tensors": len(layout),
+            "removed": len(tensor_delete), "renamed": renamed,
+            "meta_edited": len(meta_updates), "meta_deleted": len(meta_delete),
+            "size": dst.stat().st_size}
+
+
+def _parse_patch_offset(raw):
+    if isinstance(raw, bool):
+        raise ValueError("补丁偏移不合法")
+    if isinstance(raw, int):
+        return raw
+    s = str(raw or "").strip()
+    if not s:
+        raise ValueError("补丁偏移为空")
+    try:
+        return int(s, 0)
+    except ValueError:
+        return int(s, 16)
+
+
+def byte_patch(src, dst, patches):
+    src, dst = Path(src), Path(dst)
+    size = src.stat().st_size
+    items = []
+    for p in patches or []:
+        if not isinstance(p, dict):
+            raise ValueError("补丁项格式异常")
+        off = _parse_patch_offset(p.get("offset"))
+        h = str(p.get("hex") or "").replace(" ", "").replace("\n", "").replace("\t", "")
+        if h.lower().startswith("0x"):
+            h = h[2:]
+        try:
+            data = bytes.fromhex(h)
+        except ValueError:
+            raise ValueError(f"补丁十六进制不合法: {h[:40]}")
+        if not data:
+            continue
+        if off < 0 or off + len(data) > size:
+            raise ValueError(f"补丁越界: 0x{off:x} + {len(data)} > 文件 {size} 字节")
+        items.append((off, data))
+    if not items:
+        raise ValueError("没有有效的补丁")
+    items.sort(key=lambda x: x[0])
+    for i in range(1, len(items)):
+        if items[i][0] < items[i - 1][0] + len(items[i - 1][1]):
+            raise ValueError("补丁区间重叠，请合并为一条")
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with open(src, "rb") as f, open(dst, "wb") as out:
+        pos = 0
+
+        def copy_until(end):
+            nonlocal pos
+            f.seek(pos)
+            remain = end - pos
+            while remain > 0:
+                chunk = f.read(min(_COPY_CHUNK, remain))
+                if not chunk:
+                    raise ValueError("源文件提前结束")
+                out.write(chunk)
+                remain -= len(chunk)
+            pos = end
+
+        for off, data in items:
+            if off > pos:
+                copy_until(off)
+            out.write(data)
+            pos = off + len(data)
+        if pos < size:
+            copy_until(size)
+    return {"format": "bytes", "patches": len(items),
+            "bytes": sum(len(d) for _, d in items), "size": dst.stat().st_size}
+
+
+# ------------------------------ 自检 ------------------------------
+
+def _sample_digest(path, offset, length, chunk=4096):
+    h = hashlib.sha256()
+    h.update(struct.pack("<Q", length))
+    with open(path, "rb") as f:
+        if length <= chunk * 3:
+            f.seek(offset)
+            h.update(f.read(length))
+        else:
+            for pos in (offset, offset + (length - chunk) // 2, offset + length - chunk):
+                f.seek(pos)
+                h.update(f.read(chunk))
+    return h.hexdigest()
+
+
+def _meta_scalars(path, fmt):
+    out = {}
+    try:
+        if fmt == "gguf":
+            size = os.path.getsize(path)
+            with open(path, "rb") as f:
+                _v, kvs, _i, _h, _d, _a = _gguf_scan(f, size)
+            for kv in kvs:
+                v = kv["value"]
+                if v is None:
+                    continue
+                if isinstance(v, str) and len(v) > 200:
+                    v = v[:200] + "…"
+                out[kv["key"]] = v
+        elif fmt == "safetensors":
+            with open(path, "rb") as f:
+                prefix = f.read(16)
+                hlen = struct.unpack("<Q", prefix[:8])[0]
+                f.seek(8)
+                head = json.loads(f.read(hlen).decode("utf-8", "replace"))
+            md = head.get("__metadata__") or {}
+            if isinstance(md, dict):
+                out = {str(k): str(v) for k, v in md.items()}
+    except Exception:
+        pass
+    return out
+
+
+def selftest(path, ref_path=None):
+    path = Path(path)
+    checks = []
+    stats = {"tensors": 0, "checked": 0, "matched": 0,
+             "added": [], "removed": [], "changed": [], "meta_changes": [],
+             "size": path.stat().st_size}
+    try:
+        cur = analyze(path)
+    except Exception as e:
+        return {"ok": False, "checks": [{"name": "结构解析", "ok": False,
+                                          "detail": f"失败：{e}"}], "stats": stats}
+    high = [f for f in cur["findings"] if f["level"] == "high"]
+    broken = [f for f in cur["findings"] if f["title"] == "解析未完成"]
+    ok_parse = not high and not broken
+    detail = f"{cur['format_name']}，{stats['size']} 字节"
+    if cur["format"] == "unknown":
+        detail += "（未识别格式，无结构化校验）"
+    if high:
+        detail += f"；高危问题 {len(high)} 项：" + high[0]["title"]
+    if broken:
+        detail += "；解析中断：" + str(broken[0].get("detail", ""))[:140]
+    checks.append({"name": "结构解析", "ok": ok_parse, "detail": detail})
+    stats["tensors"] = len(cur["tensors"])
+
+    if ref_path:
+        ref = Path(ref_path)
+        base = analyze(ref)
+        stats["ref_size"] = ref.stat().st_size
+        same_fmt = base["format"] == cur["format"]
+        checks.append({"name": "格式一致", "ok": same_fmt,
+                       "detail": f"参考 {base['format']} / 新文件 {cur['format']}"})
+        if same_fmt:
+            bmap = {t["name"]: t for t in base["tensors"]}
+            cmap = {t["name"]: t for t in cur["tensors"]}
+            removed = sorted(set(bmap) - set(cmap))
+            added = sorted(set(cmap) - set(bmap))
+            common = [n for n in cmap if n in bmap]
+            common.sort(key=lambda n: -cmap[n]["bytes"])
+            changed = []
+            checked = matched = 0
+            for n in common[:300]:
+                a, b = bmap[n], cmap[n]
+                if (a["dtype"], list(a["shape"]), a["bytes"]) != \
+                        (b["dtype"], list(b["shape"]), b["bytes"]):
+                    changed.append(n)
+                    continue
+                checked += 1
+                try:
+                    ha = _sample_digest(ref, a["offset"], a["bytes"])
+                    hb = _sample_digest(path, b["offset"], b["bytes"])
+                except Exception:
+                    changed.append(n)
+                    continue
+                if ha == hb:
+                    matched += 1
+                else:
+                    changed.append(n)
+            stats.update({"checked": checked, "matched": matched,
+                          "removed": removed[:50], "added": added[:50], "changed": changed[:50]})
+            ok = not changed
+            msg = f"{matched}/{checked} 个同名张量抽样哈希一致"
+            if changed:
+                msg += "；内容变化：" + ", ".join(changed[:5])
+            checks.append({"name": "张量内容一致性", "ok": ok, "detail": msg})
+            if common.__len__() > 300:
+                checks.append({"name": "抽样范围", "ok": True,
+                               "detail": f"张量较多，仅抽查 300 个（优先大张量）；其余结构已校验"})
+
+            bmeta = _meta_scalars(ref, base["format"])
+            cmeta = _meta_scalars(path, cur["format"])
+            if bmeta or cmeta:
+                diffs = []
+                for k in sorted(set(bmeta) | set(cmeta)):
+                    if bmeta.get(k) != cmeta.get(k):
+                        diffs.append({"key": k, "from": bmeta.get(k), "to": cmeta.get(k)})
+                stats["meta_changes"] = diffs[:100]
+                checks.append({"name": "元数据差异", "ok": True,
+                               "detail": f"{len(diffs)} 项变化" if diffs else "无变化"})
+            else:
+                checks.append({"name": "元数据差异", "ok": True,
+                               "detail": "该格式不支持元数据对比"})
+    ok = all(c["ok"] for c in checks)
+    return {"ok": ok, "checks": checks, "stats": stats}
+
+
+# ------------------------------ 入口 ------------------------------
+
+def analyze(path):
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"文件不存在: {path}")
+    size = p.stat().st_size
+    fmt, label, _model = _detect(p, size)
+    data = {"path": str(p), "name": p.name, "size": size,
+            "format": fmt, "format_name": label,
+            "summary": [], "metadata": [], "tensors": [], "tensor_types": [],
+            "findings": [], "globals": [], "events": [], "storages": [],
+            "members": [], "layers": [], "notes": [], "counts": {}, "truncated": False}
+    handlers = {
+        "gguf": lambda: _analyze_gguf(p),
+        "ggml": lambda: _analyze_ggml_legacy(p),
+        "safetensors": lambda: _analyze_safetensors(p),
+        "onnx": lambda: _analyze_onnx(p, size),
+        "pickle": lambda: _analyze_pickle(p),
+        "torch_zip": lambda: _analyze_torch_zip(p),
+        "tflite": lambda: _analyze_tflite(p, size),
+        "rknn": lambda: _analyze_rknn(p, size),
+        "hdf5": lambda: _analyze_hdf5(p, size),
+        "npy": lambda: _analyze_npy(p, size),
+        "npz": lambda: _analyze_npz(p, size),
+        "ncnn_param": lambda: _analyze_ncnn_param(p, size),
+        "ncnn_bin": lambda: _analyze_ncnn_bin(p, size),
+        "paddle_proto": lambda: _analyze_protobuf(p, size),
+        "protobuf": lambda: _analyze_protobuf(p, size),
+        "unknown": lambda: _analyze_unknown(p, size),
+    }
+    h = handlers.get(fmt)
+    if h:
+        try:
+            part = h()
+            data.update({k: v for k, v in part.items() if v is not None})
+        except Exception as e:
+            data["notes"] = data.get("notes") or []
+            data["notes"].append(f"解析中断: {e}")
+            data["findings"] = data.get("findings") or []
+            data["findings"].append({"level": "warn", "title": "解析未完成",
+                                     "detail": f"{type(e).__name__}: {e}"})
+    elif fmt == "zip":
+        data["notes"].append("普通 ZIP 容器（非模型检查点）；可在固件工作区继续分析")
+    if not data["summary"]:
+        data["summary"] = [["格式", label], ["文件大小", _fmt_bytes(size)]]
+    return data

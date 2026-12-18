@@ -1,0 +1,1370 @@
+"""GDB/MI client used as the dynamic-debugging backend.
+
+Talks to a locally launched gdb (MinGW-w64 works for PE on Windows; point the
+command at a Linux/WSL gdb or use `target remote` for ELF/pwn work).
+"""
+
+import ctypes
+import hashlib
+import os
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+from collections import deque
+
+try:
+    import capstone
+except Exception:  # pragma: no cover
+    capstone = None
+
+
+# ----------------------------- MI parsing -----------------------------
+
+def _parse_cstr(s, i):
+    i += 1
+    out = []
+    while i < len(s):
+        c = s[i]
+        if c == "\\":
+            i += 1
+            if i >= len(s):
+                break
+            e = s[i]
+            if e == "n":
+                out.append("\n"); i += 1
+            elif e == "t":
+                out.append("\t"); i += 1
+            elif e == "r":
+                out.append("\r"); i += 1
+            elif e == "e":
+                out.append("\x1b"); i += 1
+            elif e == '"':
+                out.append('"'); i += 1
+            elif e == "\\":
+                out.append("\\"); i += 1
+            elif e in "01234567":
+                j = i
+                octal = ""
+                while j < len(s) and len(octal) < 3 and s[j] in "01234567":
+                    octal += s[j]
+                    j += 1
+                out.append(chr(int(octal, 8) & 0xFF))
+                i = j
+            else:
+                out.append(e); i += 1
+        elif c == '"':
+            return "".join(out), i + 1
+        else:
+            out.append(c); i += 1
+    return "".join(out), i
+
+
+def _parse_key(s, i):
+    while i < len(s) and s[i] in " ,":
+        i += 1
+    j = i
+    while j < len(s) and s[j] not in "=,}]":
+        j += 1
+    return s[i:j].strip(), j
+
+
+def _parse_value(s, i):
+    while i < len(s) and s[i] == " ":
+        i += 1
+    if i >= len(s):
+        return None, i
+    c = s[i]
+    if c == '"':
+        return _parse_cstr(s, i)
+    if c == "{":
+        i += 1
+        d = {}
+        while i < len(s) and s[i] != "}":
+            while i < len(s) and s[i] in " ,":
+                i += 1
+            if i >= len(s) or s[i] == "}":
+                break
+            key, i = _parse_key(s, i)
+            if i < len(s) and s[i] == "=":
+                i += 1
+                val, i = _parse_value(s, i)
+                d[key] = val
+            else:
+                d[key] = True
+            if i < len(s) and s[i] == ",":
+                i += 1
+        return d, min(i + 1, len(s))
+    if c == "[":
+        i += 1
+        arr = []
+        while i < len(s) and s[i] != "]":
+            while i < len(s) and s[i] in " ,":
+                i += 1
+            if i >= len(s) or s[i] == "]":
+                break
+            if s[i] == '"' or s[i] in "{[":
+                val, i = _parse_value(s, i)
+            else:
+                # elements may be bare tokens or name=value (e.g. frame={...})
+                j = i
+                while j < len(s) and s[j] not in "=,]}":
+                    j += 1
+                if j < len(s) and s[j] == "=":
+                    key = s[i:j].strip()
+                    val, i = _parse_value(s, j + 1)
+                    val = {key: val}
+                else:
+                    k = i
+                    while k < len(s) and s[k] not in ",]":
+                        k += 1
+                    val = s[i:k].strip()
+                    i = k
+            arr.append(val)
+            if i < len(s) and s[i] == ",":
+                i += 1
+        return arr, min(i + 1, len(s))
+    j = i
+    while j < len(s) and s[j] not in ",}]":
+        j += 1
+    return s[i:j].strip(), j
+
+
+def _parse_results(s):
+    i = 0
+    d = {}
+    while i < len(s):
+        while i < len(s) and s[i] in ", ":
+            i += 1
+        if i >= len(s):
+            break
+        key, i = _parse_key(s, i)
+        if not key:
+            i += 1
+            continue
+        if i < len(s) and s[i] == "=":
+            val, i = _parse_value(s, i + 1)
+            d[key] = val
+        else:
+            d[key] = True
+    return d
+
+
+def _mi_cstr(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _hexdump_text(data, base):
+    lines = []
+    for off in range(0, len(data), 16):
+        chunk = data[off:off + 16]
+        hexpart = " ".join(f"{b:02x}" for b in chunk).ljust(47)
+        asci = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+        lines.append(f"{base + off:016x}  {hexpart}  {asci}")
+
+    return lines
+
+
+def _split_command(cmd):
+    cmd = (cmd or "").strip()
+    if not cmd:
+        return []
+    if os.path.exists(cmd):
+        return [cmd]
+    try:
+        toks = shlex.split(cmd, posix=False)
+    except ValueError:
+        toks = cmd.split()
+    out = []
+    for t in toks:
+        if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'":
+            t = t[1:-1]
+        out.append(t)
+    return out
+
+
+def _win_short_path(path):
+    """MinGW gdb uses the ANSI codepage for filenames; feed it an 8.3 path
+    so non-ASCII directories still resolve."""
+    if os.name != "nt":
+        return path
+    try:
+        buf = ctypes.create_unicode_buffer(4096)
+        n = ctypes.windll.kernel32.GetShortPathNameW(os.path.abspath(path), buf, 4096)
+        if n and buf.value:
+            return buf.value
+    except Exception:
+        pass
+    return path
+
+
+def _is_ascii(s):
+    return all(ord(c) < 128 for c in s)
+
+
+def gdb_safe_path(path):
+    """MinGW gdb opens files with the ANSI codepage, so non-ASCII paths fail.
+    Build an ASCII alias (8.3 name, then junction, then temp copy)."""
+    path = os.path.abspath(path)
+    if os.name != "nt" or _is_ascii(path):
+        return path
+    short = _win_short_path(path)
+    if _is_ascii(short):
+        return short
+    parent, name = os.path.split(path)
+    digest = hashlib.md5(parent.encode("utf-8")).hexdigest()[:10]
+    link = os.path.join(tempfile.gettempdir(), f"takeapart_{digest}")
+    if not os.path.exists(link):
+        try:
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", link, parent],
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+    candidate = os.path.join(link, name)
+    if os.path.exists(candidate) and _is_ascii(candidate):
+        return candidate
+    # last resort: copy the binary to an ASCII temp path
+    try:
+        tmpdir = os.path.join(tempfile.gettempdir(), "takeapart_files")
+        os.makedirs(tmpdir, exist_ok=True)
+        ext = os.path.splitext(name)[1]
+        dst = os.path.join(tmpdir, f"target_{digest}{ext}")
+        shutil.copy2(path, dst)
+        return dst
+    except Exception:
+        return path
+
+
+# ----------------------------- gdb session -----------------------------
+
+class GdbSession:
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._cv = threading.Condition(self._lock)
+        self.proc = None
+        self._reader = None
+        self._tok = 1
+        self._results = {}
+        self.console = deque(maxlen=1200)
+        self.console_seq = 0
+        self.running = False
+        self.stopped = False
+        self.exited = False
+        self.active = False
+        self.pid = None
+        self.stop_reason = ""
+        self.stop_detail = {}
+        self.stop_seq = 0
+        self.file_path = ""
+        self.remote = ""
+        self.arch = "x86-64"
+        self.breakpoints = {}
+        self.modules = []
+        self._reg_names = None
+        self._snap = None
+        self._snap_seq = -1
+        self._mi_buffer = []
+        self._attach = None
+        self._attach_skip_loader = False
+        self.entry_stopped = False
+        self.thread_id = ""
+        self.frame_level = 0
+
+    # ---------- plumbing ----------
+    _NOISE = (
+        "Could not find platform independent libraries",
+        "Could not find platform dependent libraries",
+        "Consider setting $PYTHONHOME",
+        "Python Exception <class 'ModuleNotFoundError'>: No module named 'gdb'",
+        "Could not load the Python gdb module",
+        "Limited Python support is available",
+        "Suggest passing --data-directory",
+    )
+
+    def _log(self, text):
+        text = text.rstrip("\n")
+        if not text.strip():
+            return
+        if "_execute_unwinders function is missing" in text:
+            return
+        # 内置 GDB 的 Python 模块只影响 pretty-printer，本项目不使用；过滤相关噪声
+        if any(part in text for part in self._NOISE):
+            return
+        if text.strip().lower().endswith("gdb.exe: warning:"):
+            return
+        self.console.append(text)
+        self.console_seq += 1
+
+    def _ingest(self, line):
+        if not line:
+            return
+        m = re.match(r"^(\d+)([\^*=+~@&])(.*)$", line)
+        if m:
+            token, prefix, rest = m.group(1), m.group(2), m.group(3)
+        elif line[0] in "^*=+~@&":
+            token, prefix, rest = None, line[0], line[1:]
+        else:
+            if line.strip() in ("(gdb)",):
+                return
+            self._log(line)
+            return
+
+        if prefix == "^":
+            klass, _, tail = rest.partition(",")
+            payload = _parse_results(tail) if tail else {}
+            if token is not None:
+                with self._cv:
+                    self._results[int(token)] = (klass, payload)
+                    self._cv.notify_all()
+            elif klass == "error":
+                self._log(f"[gdb] error: {payload.get('msg', '')}")
+            return
+
+        if prefix == "*":
+            klass, _, tail = rest.partition(",")
+            payload = _parse_results(tail) if tail else {}
+            if klass == "running":
+                self.running = True
+                self.stopped = False
+            elif klass == "stopped":
+                self.running = False
+                self.stopped = True
+                self.stop_reason = payload.get("reason", "")
+                self.stop_detail = payload
+                self.stop_seq += 1
+                if payload.get("thread-id"):
+                    self.thread_id = str(payload.get("thread-id"))
+                self.frame_level = 0
+                if self.stop_reason == "exited-normally":
+                    self.exited = True
+                elif self.stop_reason == "exited":
+                    self.exited = True
+                fr = payload.get("frame") or {}
+                where = ""
+                if isinstance(fr, dict) and fr:
+                    where = f" at {fr.get('func', '?')}"
+                    if fr.get("file"):
+                        where += f" ({os.path.basename(str(fr.get('file')))}:{fr.get('line', '?')})"
+                self._log(f"[stop] {self.stop_reason}{where}")
+                if self._attach_skip_loader:
+                    if self.exited:
+                        self._attach_skip_loader = False
+                    elif (self.stop_reason == "signal-received"
+                          and payload.get("signal-name") == "SIGTRAP"
+                          and str(fr.get("func") or "??") in ("", "??")):
+                        self._attach_skip_loader = False
+                        self._log("[takeapart] 跳过 Windows 装载器初始断点，自动继续")
+                        threading.Thread(target=self._auto_continue,
+                                         name="attach-skip", daemon=True).start()
+            return
+
+        if prefix == "=":
+            klass, _, tail = rest.partition(",")
+            payload = _parse_results(tail) if tail else {}
+            if klass in ("breakpoint-created", "breakpoint-modified"):
+                self._store_bkpt(payload.get("bkpt"))
+            elif klass == "breakpoint-deleted":
+                num = str(payload.get("id", ""))
+                self.breakpoints.pop(num, None)
+            elif klass == "thread-selected":
+                if payload.get("id"):
+                    self.thread_id = str(payload.get("id"))
+            elif klass == "thread-group-started":
+                if payload.get("pid"):
+                    self.pid = int(payload.get("pid"))
+            elif klass == "thread-group-exited":
+                self.running = False
+                self.stopped = False
+            elif klass == "library-loaded":
+                name = payload.get("target-name") or payload.get("id") or ""
+                ranges = payload.get("ranges") or []
+                lo = hi = 0
+                if ranges and isinstance(ranges[0], dict):
+                    try:
+                        lo = int(str(ranges[0].get("from", "0")), 16)
+                        hi = int(str(ranges[0].get("to", "0")), 16)
+                    except ValueError:
+                        pass
+                if name and len(self.modules) < 400:
+                    self.modules.append({"name": name, "from": lo, "to": hi})
+            return
+
+        if prefix in "~&@":
+            text, _ = _parse_cstr(rest, 0)
+            self._log(text)
+            return
+
+    def _reader_loop(self):
+        try:
+            for line in self.proc.stdout:
+                self._ingest(line.rstrip("\r\n"))
+        except Exception as e:
+            self._log(f"[gdb] reader error: {e}")
+        finally:
+            with self._cv:
+                self.running = False
+                if self.active:
+                    self._log("[gdb] 调试器进程已退出")
+                self._cv.notify_all()
+
+    def _require(self):
+        if not self.proc or self.proc.poll() is not None:
+            raise RuntimeError("GDB 未运行（请先点“加载”）")
+
+    def send(self, cmd, timeout=15.0):
+        with self._lock:
+            self._require()
+            token = self._tok
+            self._tok += 1
+            cmd_name = cmd[1:] if cmd.startswith("-") else cmd
+            try:
+                self.proc.stdin.write(f"{token}-{cmd_name}\n")
+                self.proc.stdin.flush()
+            except Exception as e:
+                raise RuntimeError(f"向 GDB 发送命令失败: {e}")
+            deadline = time.time() + timeout
+            while token not in self._results:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise RuntimeError(f"GDB 命令超时: {cmd}")
+                if self.proc.poll() is not None:
+                    raise RuntimeError("GDB 进程已退出")
+                self._cv.wait(min(remaining, 0.5))
+            klass, payload = self._results.pop(token)
+        if klass == "error":
+            raise RuntimeError(payload.get("msg") or f"GDB 错误: {cmd}")
+        return payload
+
+    def command_output(self, command, timeout=15.0):
+        with self._lock:
+            self._require()
+            start = self.console_seq
+            self.send(f"-interpreter-exec console {_mi_cstr(command)}", timeout=timeout)
+            count = max(0, self.console_seq - start)
+            if count > len(self.console):
+                count = len(self.console)
+            return list(self.console)[-count:] if count else []
+
+    # ---------- lifecycle ----------
+    def start(self, gdb_cmd):
+        with self._lock:
+            if self.proc and self.proc.poll() is None and self.active:
+                return {"already": True}
+            self._shutdown_locked()
+            argv = _split_command(gdb_cmd)
+            if not argv:
+                raise RuntimeError("GDB 命令为空")
+            argv += ["--interpreter=mi2", "-q"]
+            try:
+                self.proc = subprocess.Popen(
+                    argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, bufsize=1,
+                    encoding="utf-8", errors="replace",
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except FileNotFoundError:
+                raise RuntimeError(f"找不到 GDB: {argv[0]}（请在设置里指定路径）")
+            self.active = True
+            self.exited = False
+            self.running = False
+            self.stopped = False
+            self.pid = None
+            self.stop_reason = ""
+            self.breakpoints = {}
+            self.modules = []
+            self._reg_names = None
+            self._snap = None
+            self._snap_seq = -1
+            self._results.clear()
+            self.console.clear()
+            self.console_seq = 0
+            self._reader = threading.Thread(target=self._reader_loop, name="gdb-reader", daemon=True)
+            self._reader.start()
+        for cmd in ("-gdb-set confirm off", "-gdb-set pagination off",
+                    "-gdb-set mi-async on", "-gdb-set width 0",
+                    "-gdb-set height 0", "-gdb-set print pretty off"):
+            try:
+                self.send(cmd, timeout=8)
+            except Exception:
+                pass
+        return {"already": False}
+
+    def load(self, path, remote="", arch="x86-64"):
+        with self._lock:
+            self._require()
+            self._cleanup_attach()
+            self.file_path = os.path.abspath(path)
+            self.remote = (remote or "").strip()
+            self.arch = arch or "x86-64"
+            self.exited = False
+            self.stopped = False
+            self.running = False
+            self.pid = None
+            self.stop_reason = ""
+            self.breakpoints = {}
+            self.modules = []
+            self._snap = None
+            self._snap_seq = -1
+            self._log(f"[takeapart] 载入 {self.file_path}")
+            if not os.path.exists(self.file_path):
+                raise RuntimeError(f"文件不存在: {self.file_path}")
+            target = gdb_safe_path(self.file_path)
+            self._ascii_path = target
+            self.send(f"-file-exec-and-symbols {_mi_cstr(target)}", timeout=60)
+            try:
+                self.send("-break-delete", timeout=10)
+            except Exception:
+                pass
+            if self.remote:
+                self._log(f"[takeapart] 连接远程目标 {self.remote}")
+                self.send(f"-target-select remote {self.remote}", timeout=30)
+                self.stopped = True
+                self.running = False
+                self.stop_seq += 1
+                self.stop_reason = "connected"
+            return {"file": self.file_path, "remote": self.remote, "arch": self.arch}
+
+    def run(self, args="", cwd="", stop_at_main=True, stdin_file=""):
+        with self._lock:
+            self._require()
+            if self.running:
+                raise RuntimeError("程序正在运行，请先暂停")
+            if stdin_file:
+                if self.remote:
+                    self._log("[takeapart] 远程调试模式忽略 stdin 文件")
+                elif self.exited or not self.stopped:
+                    return self._run_attached_locked(stdin_file, args, cwd, stop_at_main)
+            self._cleanup_attach()
+            if self.remote:
+                self.send("-exec-continue", timeout=15)
+                self.running = True
+                self.stopped = False
+                return {"mode": "continue-remote"}
+            if self.stopped and not self.exited:
+                self.send("-exec-continue", timeout=15)
+                self.running = True
+                self.stopped = False
+                return {"mode": "continue"}
+            if not cwd:
+                base = os.path.dirname(getattr(self, "_ascii_path", "") or "")
+                if base and os.path.isdir(base) and _is_ascii(base):
+                    cwd = base
+            if cwd:
+                self.send(f"-environment-cd {_mi_cstr(cwd)}", timeout=10)
+            self.send(f"-exec-arguments {_mi_cstr(args or '')}", timeout=10)
+            self.exited = False
+            self.entry_stopped = False
+            has_main = False
+            if stop_at_main:
+                try:
+                    self.send("-break-insert -t main", timeout=10)
+                    has_main = True
+                except Exception:
+                    self._log("[takeapart] 无 main 符号，改停在程序入口点")
+            if stop_at_main and not has_main:
+                self._stop_at_entry()
+            else:
+                self.send("-exec-run", timeout=30)
+            self.running = True
+            self.stopped = False
+            return {"mode": "run"}
+
+    # ---------- stdin-redirected launch (spawn suspended + attach) ----------
+
+    def _run_attached_locked(self, stdin_file, args="", cwd="", stop_at_main=True):
+        stdin_file = os.path.abspath(stdin_file)
+        if not os.path.isfile(stdin_file):
+            raise RuntimeError(f"stdin 文件不存在: {stdin_file}")
+        if not getattr(self, "_ascii_path", ""):
+            raise RuntimeError("请先载入目标文件")
+        self._cleanup_attach()
+        if not cwd:
+            base = os.path.dirname(self._ascii_path)
+            if base and os.path.isdir(base) and _is_ascii(base):
+                cwd = base
+        out_path = os.path.join(
+            tempfile.gettempdir(),
+            f"takeapart_out_{os.getpid()}_{int(time.time() * 1000)}.txt")
+        argv = [self.file_path]
+        if args:
+            try:
+                argv += shlex.split(args)
+            except ValueError:
+                argv += args.split()
+        f_in = open(stdin_file, "rb")
+        f_out = open(out_path, "wb")
+        kw = dict(stdin=f_in, stdout=f_out, stderr=subprocess.STDOUT,
+                  creationflags=0x00000004 | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if cwd and os.path.isdir(cwd):
+            kw["cwd"] = cwd
+        try:
+            popen = subprocess.Popen(argv, **kw)
+        except OSError as e:
+            f_in.close()
+            f_out.close()
+            raise RuntimeError(f"启动目标失败: {e}")
+        self._attach = {"popen": popen, "f_in": f_in, "f_out": f_out,
+                        "out": out_path, "tail_stop": False, "pos": 0, "buf": b""}
+        self._log(f"[takeapart] stdin 重定向启动 pid={popen.pid}: {self.file_path} < {stdin_file}")
+        self._log("[takeapart] 程序 stdout 将转发到本控制台（目标为块缓冲，输出可能延迟到退出）")
+        self.send(f"-target-attach {popen.pid}", timeout=30)
+        self._resume_all_threads(popen.pid)
+        self.stop_reason = ""
+        self.stop_detail = {}
+        self.entry_stopped = False
+        if stop_at_main:
+            try:
+                self.send("-break-insert -t main", timeout=10)
+            except Exception:
+                base = self._image_base(popen.pid)
+                rva = self._entry_rva()
+                if base is not None and rva is not None:
+                    self.entry_stopped = True
+                    try:
+                        self.send(f"-break-insert -t *{base + rva:#x}", timeout=10)
+                        self._log(f"[takeapart] 无 main 符号，断在程序入口 {base + rva:#x}")
+                    except Exception:
+                        self._log("[takeapart] 入口断点设置失败，可手动设断点")
+                else:
+                    self._log("[takeapart] 无 main 符号，可手动设断点")
+        self.exited = False
+        self._attach_skip_loader = True
+        self.send("-exec-continue", timeout=15)
+        self.running = True
+        self.stopped = False
+        threading.Thread(target=self._tail_output, args=(self._attach,),
+                         name="attach-out", daemon=True).start()
+        return {"mode": "attach-stdin", "pid": popen.pid, "stdout": out_path}
+
+    def _image_base(self, pid=None):
+        if os.name != "nt":
+            return None
+        pid = pid or self.pid
+        if not pid:
+            return None
+        from ctypes import wintypes
+
+        class MODULEENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("th32ModuleID", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD), ("GlblcntUsage", wintypes.DWORD),
+                ("ProccntUsage", wintypes.DWORD), ("modBaseAddr", ctypes.POINTER(ctypes.c_byte)),
+                ("modBaseSize", wintypes.DWORD), ("hModule", wintypes.HMODULE),
+                ("szModule", wintypes.WCHAR * 256), ("szExePath", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        snap = k32.CreateToolhelp32Snapshot(0x00000008 | 0x00000010, int(pid))
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return None
+        me = MODULEENTRY32W()
+        me.dwSize = ctypes.sizeof(MODULEENTRY32W)
+        target = os.path.basename(self.file_path).lower()
+        first = None
+        try:
+            ok = k32.Module32FirstW(snap, ctypes.byref(me))
+            while ok:
+                addr = ctypes.cast(me.modBaseAddr, ctypes.c_void_p).value
+                if addr:
+                    if first is None:
+                        first = addr
+                    if me.szModule.lower() == target:
+                        return int(addr)
+                ok = k32.Module32NextW(snap, ctypes.byref(me))
+        finally:
+            k32.CloseHandle(snap)
+        return first
+
+    def _entry_rva(self):
+        try:
+            with open(self.file_path, "rb") as f:
+                head = f.read(0x400)
+            if head[:2] != b"MZ":
+                return None
+            off = struct.unpack_from("<I", head, 0x3C)[0]
+            if head[off:off + 4] != b"PE\0\0":
+                return None
+            return struct.unpack_from("<I", head, off + 24 + 16)[0]
+        except Exception:
+            return None
+
+    def _stop_at_entry(self):
+        try:
+            self.send('-interpreter-exec console "starti"', timeout=30)
+        except Exception as e:
+            self._log(f"[takeapart] 入口点启动失败，直接运行: {e}")
+            self.entry_stopped = False
+            self.send("-exec-run", timeout=30)
+            return
+        base = self._image_base()
+        rva = self._entry_rva()
+        if base is None or rva is None:
+            self._log("[takeapart] 已停在装载器，可手动设断点后继续")
+            return
+        addr = base + rva
+        try:
+            self.send(f"-break-insert -t *{addr:#x}", timeout=10)
+        except Exception as e:
+            self._log(f"[takeapart] 入口断点设置失败: {e}")
+            return
+        self._log(f"[takeapart] 断在程序入口 {addr:#x}（无 main 符号）")
+        self.send("-exec-continue", timeout=15)
+
+    def _auto_continue(self):
+        time.sleep(0.05)
+        with self._lock:
+            if not self.proc or self.proc.poll() is not None or not self.active:
+                return
+            try:
+                self.send("-exec-continue", timeout=10)
+                self.running = True
+                self.stopped = False
+            except Exception as e:
+                self._log(f"[takeapart] 自动继续失败: {e}")
+
+    @staticmethod
+    def _resume_all_threads(pid):
+        try:
+            k32 = ctypes.windll.kernel32
+            TH32CS_SNAPTHREAD = 0x4
+            THREAD_SUSPEND_RESUME = 0x2
+
+            class _TE(ctypes.Structure):
+                _fields_ = [("dwSize", ctypes.c_uint32), ("cntUsage", ctypes.c_uint32),
+                            ("th32ThreadID", ctypes.c_uint32), ("th32OwnerProcessID", ctypes.c_uint32),
+                            ("tpBasePri", ctypes.c_long), ("tpDeltaPri", ctypes.c_long),
+                            ("dwFlags", ctypes.c_uint32)]
+
+            snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+            if not snap or snap == -1:
+                return
+            te = _TE()
+            te.dwSize = ctypes.sizeof(_TE)
+            ok = k32.Thread32First(snap, ctypes.byref(te))
+            while ok:
+                if te.th32OwnerProcessID == pid:
+                    h = k32.OpenThread(THREAD_SUSPEND_RESUME, False, te.th32ThreadID)
+                    if h:
+                        k32.ResumeThread(h)
+                        k32.CloseHandle(h)
+                ok = k32.Thread32Next(snap, ctypes.byref(te))
+            k32.CloseHandle(snap)
+        except Exception:
+            pass
+
+    def _tail_output(self, at):
+        def read_new():
+            try:
+                with open(at["out"], "rb") as rf:
+                    rf.seek(at["pos"])
+                    data = rf.read()
+                    at["pos"] = rf.tell()
+            except Exception:
+                return b""
+            return data
+
+        def emit(data, final=False):
+            if not data and not final:
+                return
+            lines = (at.get("buf", b"") + data).split(b"\n")
+            if final:
+                at["buf"] = b""
+                if lines and lines[-1].strip():
+                    lines.append(b"")
+            else:
+                at["buf"] = lines.pop()
+            for raw in lines:
+                raw = raw.rstrip(b"\r")
+                if not raw.strip():
+                    continue
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    text = raw.decode("gbk", errors="replace")
+                self._log(f"[out] {text}")
+
+        while not at.get("tail_stop"):
+            time.sleep(0.08)
+            emit(read_new())
+            if at["popen"].poll() is not None:
+                emit(read_new(), final=True)
+                break
+
+    def _cleanup_attach(self):
+        at = self._attach
+        if not at:
+            return
+        self._attach = None
+        at["tail_stop"] = True
+        try:
+            p = at["popen"]
+            if p.poll() is None:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        for key in ("f_in", "f_out"):
+            try:
+                at[key].close()
+            except Exception:
+                pass
+
+    def interrupt(self):
+        with self._lock:
+            self._require()
+            if not self.running:
+                return {"was_running": False}
+            stopped_before = self.stop_seq
+            pid = self.pid
+            ok = False
+            if pid:
+                try:
+                    k32 = ctypes.windll.kernel32
+                    PROCESS_ALL = 0x1F0FFF
+                    h = k32.OpenProcess(PROCESS_ALL, False, pid)
+                    if h:
+                        ok = bool(k32.DebugBreakProcess(h))
+                        k32.CloseHandle(h)
+                except Exception:
+                    ok = False
+            if not ok:
+                try:
+                    self.send("-exec-interrupt", timeout=5)
+                except Exception:
+                    pass
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if self.stop_seq != stopped_before and self.stopped:
+                    return {"was_running": True}
+                time.sleep(0.1)
+            raise RuntimeError("暂停失败（目标可能已退出）")
+
+    def step(self, mode):
+        with self._lock:
+            self._require()
+            if not self.stopped or self.exited:
+                raise RuntimeError("目标未暂停，无法单步")
+            cmd = {"in": "-exec-step", "over": "-exec-next", "out": "-exec-finish"}[mode]
+            self.send(cmd, timeout=15)
+            self.running = True
+            self.stopped = False
+            return {"mode": mode}
+
+    def cont(self):
+        with self._lock:
+            self._require()
+            if self.running:
+                return {"already": True}
+            if self.exited:
+                raise RuntimeError("程序已退出，请重新运行")
+            self.send("-exec-continue", timeout=15)
+            self.running = True
+            self.stopped = False
+            return {"ok": True}
+
+    def stop_session(self):
+        with self._lock:
+            self._shutdown_locked()
+            return {"stopped": True}
+
+    def _shutdown_locked(self):
+        self._cleanup_attach()
+        proc = self.proc
+        if proc and proc.poll() is None:
+            try:
+                proc.stdin.write("-gdb-exit\n")
+                proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        self.proc = None
+        self.active = False
+        self.running = False
+        self.stopped = False
+        self.exited = False
+        self.pid = None
+        self.breakpoints = {}
+        self.modules = []
+        self.thread_id = ""
+        self.frame_level = 0
+        self.stop_reason = ""
+        self.stop_detail = {}
+        self.entry_stopped = False
+        self._snap = None
+        self._snap_seq = -1
+
+    # ---------- breakpoints ----------
+    def _store_bkpt(self, b):
+        if not isinstance(b, dict):
+            return None
+        num = str(b.get("number", ""))
+        if not num:
+            return None
+        typ = str(b.get("type", "")).lower()
+        entry = {
+            "number": num,
+            "addr": b.get("addr", ""),
+            "func": b.get("func", ""),
+            "file": b.get("file", ""),
+            "line": b.get("line", ""),
+            "enabled": b.get("enabled", "y") == "y",
+            "hits": b.get("times", "0"),
+            "temp": b.get("disp", "") == "del",
+            "spec": b.get("original-location", "") or b.get("what", ""),
+            "cond": b.get("cond", ""),
+            "ignore": b.get("ignore", ""),
+            "kind": "watch" if "watchpoint" in typ else "break",
+        }
+        self.breakpoints[num] = entry
+        return entry
+
+    def _pull_breakpoints(self):
+        payload = self.send("-break-list", timeout=10)
+        table = payload.get("BreakpointTable")
+        body = table.get("body") if isinstance(table, dict) else None
+        for item in body or []:
+            if isinstance(item, dict):
+                self._store_bkpt(item.get("bkpt"))
+
+    def break_insert(self, spec):
+        with self._lock:
+            self._require()
+            spec = (spec or "").strip()
+            if not spec:
+                raise RuntimeError("断点表达式为空")
+            arg = spec
+            if re.match(r"^0x[0-9a-fA-F]+$", spec):
+                arg = "*" + spec
+            elif spec.startswith("*"):
+                arg = spec
+            payload = self.send(f"-break-insert {arg}", timeout=15)
+            return payload.get("bkpt") or {}
+
+    def break_delete(self, number):
+        with self._lock:
+            self._require()
+            self.send(f"-break-delete {int(number)}", timeout=10)
+            self.breakpoints.pop(str(number), None)
+            return {"deleted": number}
+
+    def break_condition(self, number, cond):
+        with self._lock:
+            self._require()
+            cond = (cond or "").strip()
+            cmd = f"-break-condition {int(number)}"
+            if cond:
+                cmd += " " + _mi_cstr(cond)
+            self.send(cmd, timeout=10)
+            bp = self.breakpoints.get(str(number))
+            if bp is not None:
+                bp["cond"] = cond
+            return {"number": int(number), "cond": cond}
+
+    def break_enable(self, number, enable=True):
+        with self._lock:
+            self._require()
+            cmd = "-break-enable" if enable else "-break-disable"
+            self.send(f"{cmd} {int(number)}", timeout=10)
+            bp = self.breakpoints.get(str(number))
+            if bp is not None:
+                bp["enabled"] = bool(enable)
+            return {"number": int(number), "enabled": bool(enable)}
+
+    def break_ignore(self, number, count):
+        with self._lock:
+            self._require()
+            count = max(0, int(count))
+            self.send(f"-break-after {int(number)} {count}", timeout=10)
+            bp = self.breakpoints.get(str(number))
+            if bp is not None:
+                bp["ignore"] = str(count)
+            return {"number": int(number), "ignore": count}
+
+    def break_watch(self, expr, kind="write"):
+        with self._lock:
+            self._require()
+            expr = (expr or "").strip()
+            if not expr:
+                raise RuntimeError("观察表达式为空")
+            flag = {"write": "", "read": " -r", "access": " -a"}.get(kind, "")
+            if re.match(r"^0x[0-9a-fA-F]+$", expr):
+                expr = f"*(int*){expr}"
+            before = set(self.breakpoints)
+            payload = self.send(f"-break-watch{flag} {_mi_cstr(expr)}", timeout=15)
+            bp = payload.get("bkpt")
+            if not isinstance(bp, dict):
+                # -break-watch 的结果字段是 hw-wpt / hw-rwpt / hw-awpt
+                for key, val in payload.items():
+                    if key.endswith("wpt") and isinstance(val, dict):
+                        bp = val
+                        break
+            if not isinstance(bp, dict) or not bp.get("number"):
+                deadline = time.time() + 1.5
+                while time.time() < deadline:
+                    new = [v for n, v in self.breakpoints.items() if n not in before]
+                    if new:
+                        return new[0]
+                    time.sleep(0.02)
+                return bp if isinstance(bp, dict) else {}
+            num = str(bp.get("number"))
+            try:
+                self._pull_breakpoints()
+            except Exception:
+                pass
+            entry = self.breakpoints.get(num)
+            if entry is None:
+                entry = self._store_bkpt({
+                    "number": num,
+                    "type": "watchpoint",
+                    "what": expr,
+                    "original-location": expr,
+                }) or bp
+            if isinstance(entry, dict) and not entry.get("addr"):
+                try:
+                    entry["addr"] = self.evaluate(f"&({expr})")
+                except Exception:
+                    pass
+            return entry
+
+    # ---------- thread / frame / disasm-at ----------
+    def thread_select(self, tid):
+        with self._lock:
+            self._require()
+            tid = str(tid).strip().strip('"')
+            if not tid:
+                raise RuntimeError("线程 id 为空")
+            self.send(f"-thread-select {tid}", timeout=10)
+            self.thread_id = tid
+            self.frame_level = 0
+            self._snap = None
+            return {"thread": tid}
+
+    def frame_select(self, level):
+        with self._lock:
+            self._require()
+            level = max(0, int(level))
+            self.send(f"-stack-select-frame {level}", timeout=10)
+            self.frame_level = level
+            self._snap = None
+            return {"level": level}
+
+    def disasm_at(self, addr, count=48):
+        with self._lock:
+            self._require()
+            count = max(8, min(int(count), 256))
+            target = str(addr or "").strip()
+            try:
+                start = int(target, 0)
+            except ValueError:
+                val = self.evaluate(target)
+                start = int(str(val), 0)
+            return {"addr": start, "lines": self._fetch_disasm(start, limit=count)}
+
+    def attach_pid(self, pid):
+        with self._lock:
+            self._require()
+            if not getattr(self, "_ascii_path", ""):
+                raise RuntimeError("请先“加载”目标程序（用于符号与断点），再附加进程")
+            pid = int(pid)
+            if pid <= 0:
+                raise RuntimeError("进程 PID 非法")
+            if self.stopped and not self.exited and self.pid:
+                raise RuntimeError("当前已有被调试进程，请先“结束”再附加")
+            before = self.stop_seq
+            self._log(f"[takeapart] 附加进程 pid={pid}")
+            self.send(f"-target-attach {pid}", timeout=30)
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if self.stopped and self.stop_seq != before:
+                    break
+                time.sleep(0.1)
+            self.exited = False
+            self._snap = None
+            return {"pid": pid, "stopped": bool(self.stopped)}
+
+    # ---------- memory / registers ----------
+    def evaluate(self, expr):
+        with self._lock:
+            self._require()
+            payload = self.send(f"-data-evaluate-expression {_mi_cstr(expr)}", timeout=10)
+            return payload.get("value", "")
+
+    def mem_read(self, addr, length):
+        with self._lock:
+            self._require()
+            length = max(1, min(int(length), 65536))
+            start = addr
+            payload = self.send(f"-data-read-memory-bytes {start} {length}", timeout=15)
+            blocks = payload.get("memory") or []
+            if not blocks:
+                raise RuntimeError("读取内存失败")
+            parts = []
+            base = None
+            for b in sorted(blocks, key=lambda x: int(str(x.get("offset", "0")), 16)):
+                try:
+                    off = int(str(b.get("offset", "0")), 16)
+                except ValueError:
+                    off = 0
+                if base is None:
+                    base = int(str(b.get("begin", "0")), 16)
+                parts.append((off, bytes.fromhex(b.get("contents", ""))))
+            if base is None:
+                base = int(str(start), 0) if isinstance(start, str) else int(start)
+            buf = bytearray()
+            for off, data in parts:
+                if len(buf) < off:
+                    buf.extend(b"\x00" * (off - len(buf)))
+                buf.extend(data)
+            data = bytes(buf)
+            return {
+                "addr": base, "hex": data.hex(), "size": len(data),
+                "lines": _hexdump_text(data, base),
+            }
+
+    def mem_write(self, addr, hexdata):
+        with self._lock:
+            self._require()
+            hexclean = re.sub(r"[^0-9a-fA-F]", "", hexdata or "")
+            if len(hexclean) < 2 or len(hexclean) % 2:
+                raise RuntimeError("写入数据必须是偶数长度的十六进制")
+            self.send(f"-data-write-memory-bytes {addr} {hexclean}", timeout=10)
+            self._snap = None
+            return {"addr": addr, "bytes": len(hexclean) // 2}
+
+    def reg_write(self, name, value):
+        with self._lock:
+            self._require()
+            if not re.match(r"^[A-Za-z0-9_]+$", name or ""):
+                raise RuntimeError("寄存器名非法")
+            self.send(f"-gdb-set ${name}={value}", timeout=10)
+            self._snap = None
+            return {"reg": name, "value": value}
+
+    # ---------- snapshot ----------
+    def _fetch_regs(self):
+        if self._reg_names is None:
+            try:
+                payload = self.send("-data-list-register-names", timeout=10)
+                names = payload.get("register-names") or []
+                self._reg_names = [str(n) for n in names]
+            except Exception:
+                self._reg_names = []
+        try:
+            payload = self.send("-data-list-register-values x", timeout=10)
+            values = payload.get("register-values") or []
+        except Exception:
+            return []
+        out = []
+        skip = re.compile(r"^(xmm|ymm|zmm|st|mm\d|bnd|mxcsr|fs_base|gs_base|k[0-7]|orig_rax)")
+        for item in values:
+            try:
+                idx = int(str(item.get("number", "-1")))
+            except ValueError:
+                continue
+            if idx < 0 or idx >= len(self._reg_names):
+                continue
+            name = self._reg_names[idx]
+            val = str(item.get("value", ""))
+            if not name or skip.match(name):
+                continue
+            if not re.match(r"^(0x[0-9a-fA-F]+|-?\d+)$", val):
+                continue
+            out.append({"name": name, "value": val})
+        return out
+
+    def _fetch_frames(self):
+        try:
+            payload = self.send("-stack-list-frames 0 30", timeout=10)
+            frames = payload.get("stack") or []
+        except Exception:
+            return []
+        out = []
+        for fr in frames:
+            if isinstance(fr, dict) and isinstance(fr.get("frame"), dict):
+                fr = fr["frame"]
+            if not isinstance(fr, dict):
+                continue
+            out.append({
+                "level": int(str(fr.get("level", "0"))),
+                "addr": fr.get("addr", ""),
+                "func": fr.get("func", "??"),
+                "file": os.path.basename(str(fr.get("file", "") or "")),
+                "line": fr.get("line", ""),
+            })
+        return out
+
+    def _fetch_threads(self):
+        try:
+            payload = self.send("-thread-info", timeout=10)
+            threads = payload.get("threads") or []
+        except Exception:
+            return []
+        out = []
+        for t in threads:
+            if not isinstance(t, dict):
+                continue
+            fr = t.get("frame") or {}
+            out.append({
+                "id": t.get("id", ""),
+                "state": t.get("state", ""),
+                "func": fr.get("func", "") if isinstance(fr, dict) else "",
+                "addr": fr.get("addr", "") if isinstance(fr, dict) else "",
+            })
+        return out
+
+    def _fetch_modules(self):
+        try:
+            payload = self.send("-file-list-shared-libraries", timeout=10)
+            libs = payload.get("shared-libraries") or []
+        except Exception:
+            return self.modules
+        out = []
+        for lib in libs[:300]:
+            if not isinstance(lib, dict):
+                continue
+            ranges = lib.get("ranges") or []
+            lo = hi = 0
+            if ranges and isinstance(ranges[0], dict):
+                try:
+                    lo = int(str(ranges[0].get("from", "0")), 16)
+                    hi = int(str(ranges[0].get("to", "0")), 16)
+                except ValueError:
+                    pass
+            out.append({"name": lib.get("target-name") or lib.get("id") or "", "from": lo, "to": hi})
+        self.modules = out
+        return out
+
+    def _fetch_disasm(self, pc, limit=28):
+        if not pc:
+            return []
+        limit = max(1, min(int(limit), 256))
+        try:
+            r = self.mem_read(hex(pc), max(64, min(limit * 8, 4096)))
+            data = bytes.fromhex(r["hex"])
+        except Exception:
+            return []
+        if not capstone or not data:
+            return []
+        try:
+            mode = capstone.CS_MODE_64
+            arch = capstone.CS_ARCH_X86
+            if self.arch == "x86-32":
+                mode = capstone.CS_MODE_32
+            elif self.arch == "arm":
+                arch, mode = capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM
+            elif self.arch == "thumb":
+                arch, mode = capstone.CS_ARCH_ARM, capstone.CS_MODE_THUMB
+            elif self.arch == "arm64":
+                arch, mode = capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM
+            md = capstone.Cs(arch, mode)
+            md.detail = False
+            out = []
+            for insn in md.disasm(data, pc):
+                out.append({
+                    "ea": insn.address,
+                    "bytes": insn.bytes.hex(),
+                    "text": f"{insn.mnemonic} {insn.op_str}".strip(),
+                })
+                if len(out) >= limit:
+                    break
+            return out
+        except Exception:
+            return []
+
+    def snapshot(self, force=False):
+        with self._lock:
+            base = {
+                "active": bool(self.active),
+                "running": bool(self.running),
+                "stopped": bool(self.stopped),
+                "exited": bool(self.exited),
+                "pid": self.pid,
+                "reason": self.stop_reason,
+                "file": self.file_path,
+                "remote": self.remote,
+                "arch": self.arch,
+                "console_seq": self.console_seq,
+                "console": list(self.console)[-800:],
+                "breakpoints": list(self.breakpoints.values()),
+                "stop_seq": self.stop_seq,
+                "thread": self.thread_id,
+                "frame_level": self.frame_level,
+            }
+            if not self.active:
+                return base
+            if not self.stopped or self.exited:
+                return base
+            if not force and self._snap is not None and self._snap_seq == self.stop_seq:
+                snap = dict(self._snap)
+                snap.update({
+                    "console_seq": self.console_seq,
+                    "console": list(self.console)[-800:],
+                    "breakpoints": list(self.breakpoints.values()),
+                    "running": self.running,
+                    "stopped": self.stopped,
+                    "exited": self.exited,
+                    "reason": self.stop_reason,
+                    "pid": self.pid,
+                    "thread": self.thread_id,
+                    "frame_level": self.frame_level,
+                })
+                return snap
+            regs = self._fetch_regs()
+            frames = self._fetch_frames()
+            threads = self._fetch_threads()
+            modules = self._fetch_modules()
+            pc = None
+            regmap = {r["name"]: r["value"] for r in regs}
+            for key in ("rip", "pc", "eip"):
+                if key in regmap:
+                    try:
+                        pc = int(regmap[key], 16)
+                    except ValueError:
+                        pc = None
+                    break
+            sp_val = 0
+            for key in ("rsp", "sp", "esp"):
+                if key in regmap:
+                    try:
+                        sp_val = int(regmap[key], 16)
+                    except ValueError:
+                        sp_val = 0
+                    break
+            stack_hex = []
+            if sp_val:
+                try:
+                    stack_hex = self.mem_read(hex(sp_val), 128)["lines"]
+                except Exception:
+                    stack_hex = []
+            disasm = self._fetch_disasm(pc) if pc else []
+            snap = dict(base)
+            snap.update({
+                "regs": regs,
+                "frames": frames,
+                "threads": threads,
+                "modules": modules,
+                "pc": pc,
+                "sp": sp_val,
+                "disasm": disasm,
+                "stack": stack_hex,
+                "stop_seq": self.stop_seq,
+            })
+            self._snap = snap
+            self._snap_seq = self.stop_seq
+            return snap

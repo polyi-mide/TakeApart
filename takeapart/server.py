@@ -1,0 +1,1566 @@
+"""TakeApart web server: local-only FastAPI app."""
+
+import json
+import os
+import re
+import shutil
+import string
+import subprocess
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .static_engine import StaticEngine
+from .gdb_engine import GdbSession
+from .debug_decomp import DebugDecompiler
+from .firmware import (
+    scan_firmware, deep_scan_firmware, extract_firmware,
+    uimage_info, dtb_text, firmware_strings, DEFAULT_DEEP,
+)
+from .agent import AgentManager
+from .hardware import HardwareEngine
+from .mcp_client import McpManager
+from . import modelfmt
+
+BASE = Path(__file__).resolve().parent.parent
+WEB = BASE / "web"
+DATA = BASE / "data"
+DATA.mkdir(parents=True, exist_ok=True)
+DROP_DIR = DATA / "drops"
+SETTINGS_PATH = DATA / "config.json"
+
+static = StaticEngine(DATA)
+gdb = GdbSession()
+dbg_decomp = DebugDecompiler(static, DATA)
+hw = HardwareEngine(DATA)
+mcp = McpManager(DATA, BASE)
+
+DELTA = {"value": None, "key": None}
+agent = AgentManager(BASE, SETTINGS_PATH, static, gdb, DELTA, hw, mcp)
+
+
+def _reset_delta():
+    DELTA["value"] = None
+    DELTA["key"] = None
+
+
+def _resolve_rel(value):
+    """配置里允许存相对路径；解析到当前程序目录，保证整包可搬移。"""
+    text = str(value or "").strip()
+    if not text or os.path.isabs(text):
+        return text
+    if "\\" not in text and "/" not in text:
+        return text
+    return str((BASE / text).resolve())
+
+
+def _store_rel(value):
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        p = Path(text)
+        if p.is_absolute():
+            return p.resolve().relative_to(BASE.resolve()).as_posix()
+    except (ValueError, OSError):
+        pass
+    return text
+
+
+def _load_settings():
+    defaults = {"gdb_cmd": _detect_gdb(), "remote": "", "last_path": "", "agent": {}}
+    try:
+        cfg = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            defaults.update({k: v for k, v in cfg.items() if k in defaults})
+    except Exception:
+        pass
+    defaults["gdb_cmd"] = _resolve_rel(defaults["gdb_cmd"])
+    cmd = defaults["gdb_cmd"] or ""
+    # 保存的路径可能因项目搬移而失效；找不到时回退内置 GDB
+    if (not cmd) or (("\\" in cmd or "/" in cmd) and not os.path.exists(cmd)):
+        defaults["gdb_cmd"] = _detect_gdb()
+    return defaults
+
+
+def _detect_gdb():
+    candidates = [
+        str(BASE / "vendor" / "gdb" / "gdb.exe"),
+        str(BASE.parent / "gdb" / "bin" / "gdb.exe"),
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    found = shutil.which("gdb")
+    return found or "gdb"
+
+
+def _save_settings(cfg):
+    data = dict(cfg)
+    if data.get("gdb_cmd"):
+        data["gdb_cmd"] = _store_rel(data["gdb_cmd"])
+    if data.get("last_path"):
+        data["last_path"] = _store_rel(data["last_path"])
+    SETTINGS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _arch_from_meta(meta):
+    if not meta:
+        return "x86-64"
+    proc = (meta.get("proc") or "").lower()
+    bits = meta.get("bits", 64)
+    if proc in ("metapc", "pc", "80386", "80386p", "80386r"):
+        return "x86-64" if bits == 64 else "x86-32"
+    if "arm" in proc:
+        return "arm64" if bits == 64 else "arm"
+    return "x86-64"
+
+
+def _parse_addr(value):
+    m = re.match(r"^\s*(0x[0-9a-fA-F]+|\d+)", str(value or ""))
+    if not m:
+        raise ValueError(f"无法解析地址: {value}")
+    return int(m.group(1), 16) if m.group(1).lower().startswith("0x") else int(m.group(1))
+
+
+class OpenReq(BaseModel):
+    path: str
+    proc: str = ""
+    base: str = ""
+    entry: str = ""
+
+
+class FwScanReq(BaseModel):
+    path: str
+
+
+class FwExtractReq(BaseModel):
+    path: str
+    offset: int
+    kind: str = ""
+    size: int = 0
+
+
+class FwDeepReq(BaseModel):
+    path: str
+    offset: int = 0
+    size: int = 0
+    max_hits: int = 400
+
+
+class ModelOpenReq(BaseModel):
+    path: str
+
+
+class ModelEditReq(BaseModel):
+    path: str
+    out_path: str
+    meta: list = []
+    meta_delete: list = []
+    tensor_rename: list = []
+    tensor_delete: list = []
+
+
+class ModelPatchReq(BaseModel):
+    path: str
+    out_path: str
+    patches: list = []
+
+
+class ModelSelfTestReq(BaseModel):
+    path: str
+    ref: str = ""
+
+
+class ModelTestCfgReq(BaseModel):
+    enabled: bool = False
+    command: str = ""
+    threads: int = 4
+    ctx: int = 512
+    max_tokens: int = 64
+    timeout: int = 120
+
+
+class ModelRunReq(BaseModel):
+    path: str
+    prompt: str = ""
+    input: str = ""
+
+
+class SaveReq(BaseModel):
+    path: str = ""
+
+
+class RenameReq(BaseModel):
+    ea: int
+    name: str
+
+
+class CommentReq(BaseModel):
+    ea: int
+    text: str = ""
+
+
+class LoadReq(BaseModel):
+    path: str
+    gdb_cmd: str = ""
+    remote: str = ""
+    arch: str = ""
+
+
+class RunReq(BaseModel):
+    args: str = ""
+    cwd: str = ""
+    stdin: str = ""
+
+
+class BreakReq(BaseModel):
+    spec: str
+
+
+class MemReadReq(BaseModel):
+    addr: str
+    len: int = 256
+
+
+class MemWriteReq(BaseModel):
+    addr: str
+    data: str
+
+
+class RegWriteReq(BaseModel):
+    name: str
+    value: str
+
+
+class EvalReq(BaseModel):
+    expr: str
+
+
+class SettingsReq(BaseModel):
+    gdb_cmd: str = ""
+    remote: str = ""
+    last_path: str = ""
+
+
+class PatchReq(BaseModel):
+    ea: int
+    bytes: str
+    file: bool = False
+
+
+class ExportReq(BaseModel):
+    name: str
+    text: str
+
+
+class BreakCondReq(BaseModel):
+    number: int
+    cond: str = ""
+
+
+class BreakEnableReq(BaseModel):
+    number: int
+    enabled: bool = True
+
+
+class BreakIgnoreReq(BaseModel):
+    number: int
+    count: int = 0
+
+
+class WatchReq(BaseModel):
+    expr: str
+    kind: str = "write"
+
+
+class ThreadReq(BaseModel):
+    id: str
+
+
+class FrameReq(BaseModel):
+    level: int
+
+
+class DisasmAtReq(BaseModel):
+    addr: str
+    count: int = 48
+
+
+class DebugDecompileReq(BaseModel):
+    addr: str = ""
+
+
+class AttachReq(BaseModel):
+    pid: int
+
+
+class FwOffsetReq(BaseModel):
+    path: str
+    offset: int = 0
+
+
+class FwStringsReq(BaseModel):
+    path: str
+    offset: int = 0
+    size: int = 0
+    min_len: int = 4
+    max: int = 3000
+
+
+def _list_processes():
+    if os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return []
+    procs = []
+    entry = PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+    try:
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            procs.append({"pid": int(entry.th32ProcessID), "name": entry.szExeFile})
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    procs.sort(key=lambda x: (x["name"].lower(), x["pid"]))
+    return procs
+
+
+def _module_base(pid, name):
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class MODULEENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD), ("th32ModuleID", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD), ("GlblcntUsage", wintypes.DWORD),
+            ("ProccntUsage", wintypes.DWORD), ("modBaseAddr", ctypes.POINTER(ctypes.c_byte)),
+            ("modBaseSize", wintypes.DWORD), ("hModule", wintypes.HMODULE),
+            ("szModule", wintypes.WCHAR * 256), ("szExePath", wintypes.WCHAR * 260),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snap = k32.CreateToolhelp32Snapshot(0x00000008 | 0x00000010, int(pid))
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return None
+    me = MODULEENTRY32W()
+    me.dwSize = ctypes.sizeof(MODULEENTRY32W)
+    target = (name or "").lower()
+    first = None
+    try:
+        ok = k32.Module32FirstW(snap, ctypes.byref(me))
+        while ok:
+            addr = ctypes.cast(me.modBaseAddr, ctypes.c_void_p).value
+            if addr:
+                if first is None:
+                    first = int(addr)
+                if me.szModule.lower() == target:
+                    return int(addr)
+            ok = k32.Module32NextW(snap, ctypes.byref(me))
+    finally:
+        k32.CloseHandle(snap)
+    return first
+
+
+def _guard(fn, *args):
+    try:
+        return fn(*args)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@asynccontextmanager
+async def lifespan(app):
+    def _autostart_mcp():
+        # 后台按配置启动 enabled 的 MCP 服务，失败不影响主程序
+        for name, srv in list(mcp.servers.items()):
+            if not getattr(srv, "enabled", True):
+                continue
+            ok, _hint = srv.availability()
+            if not ok:
+                continue
+            try:
+                mcp.start(name)
+            except Exception:
+                pass
+
+    threading.Thread(target=_autostart_mcp, name="mcp-autostart", daemon=True).start()
+    yield
+    try:
+        agent.stop()
+    except Exception:
+        pass
+    try:
+        agent.local.shutdown()
+    except Exception:
+        pass
+    try:
+        gdb.stop_session()
+    except Exception:
+        pass
+    try:
+        mcp.stop_all()
+    except Exception:
+        pass
+    dbg_decomp.shutdown()
+    static.shutdown()
+
+
+app = FastAPI(title="TakeApart", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(WEB)), name="static")
+
+
+@app.middleware("http")
+async def _no_store(request: Request, call_next):
+    # 桌面版使用持久 WebView2 配置目录，禁止缓存界面资源以免升级后仍加载旧脚本
+    resp = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.startswith("/static/") or path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/")
+def index():
+    return FileResponse(str(WEB / "index.html"))
+
+
+@app.get("/api/health")
+def health():
+    settings = _load_settings()
+    return {
+        "ok": True,
+        "static_alive": static.alive(),
+        "static_log": str(static.log_path),
+        "gdb": settings.get("gdb_cmd", ""),
+        "settings": settings,
+        "static_open": bool(static.meta),
+        "debug_active": bool(gdb.active),
+        "local_llm_ready": bool(agent.local.status().get("ready")),
+    }
+
+
+@app.get("/api/settings")
+def get_settings():
+    return _load_settings()
+
+
+@app.post("/api/settings")
+def post_settings(req: SettingsReq):
+    cfg = _load_settings()
+    if req.gdb_cmd.strip():
+        cfg["gdb_cmd"] = req.gdb_cmd.strip()
+    if req.remote is not None:
+        cfg["remote"] = req.remote.strip()
+    if req.last_path:
+        cfg["last_path"] = req.last_path
+    _save_settings(cfg)
+    return cfg
+
+
+# ----------------------------- static -----------------------------
+
+@app.post("/api/static/open")
+def static_open(req: OpenReq):
+    base = _parse_addr(req.base) if req.base.strip() else 0
+    entry = _parse_addr(req.entry) if req.entry.strip() else 0
+    _reset_delta()
+    return _guard(static.start_open, req.path, req.proc.strip(), base, entry)
+
+
+@app.post("/api/fw/scan")
+def fw_scan(req: FwScanReq):
+    return _guard(scan_firmware, req.path)
+
+
+@app.post("/api/fw/deep")
+def fw_deep(req: FwDeepReq):
+    size = req.size if req.size > 0 else DEFAULT_DEEP
+    return _guard(deep_scan_firmware, req.path, req.offset, size, req.max_hits)
+
+
+@app.post("/api/fw/extract")
+def fw_extract(req: FwExtractReq):
+    return _guard(extract_firmware, req.path, req.offset, req.kind, req.size)
+
+
+@app.post("/api/fw/uimage")
+def fw_uimage(req: FwOffsetReq):
+    return _guard(uimage_info, req.path, req.offset)
+
+
+@app.post("/api/fw/dtb")
+def fw_dtb(req: FwOffsetReq):
+    return _guard(dtb_text, req.path, req.offset)
+
+
+@app.post("/api/fw/strings")
+def fw_strings(req: FwStringsReq):
+    return _guard(firmware_strings, req.path, req.offset, req.size, req.min_len, req.max)
+
+
+@app.get("/api/static/status")
+def static_status():
+    job = static.job_status()
+    return {"job": job, "meta": static.meta}
+
+
+@app.get("/api/static/meta")
+def static_meta():
+    if not static.meta:
+        raise HTTPException(status_code=404, detail="尚未打开文件")
+    return static.meta
+
+
+def _safe_drop_name(name):
+    name = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(". ")
+    return (name or "drop.bin")[:180]
+
+
+def _prune_drops(keep=20):
+    try:
+        files = sorted((p for p in DROP_DIR.iterdir() if p.is_file()),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in files[keep:]:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+@app.post("/api/upload")
+async def upload_drop(request: Request, name: str = ""):
+    if not name:
+        name = request.headers.get("x-file-name", "")
+    fname = _safe_drop_name(name)
+    DROP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest = DROP_DIR / f"{stamp}_{fname}"
+    n = 1
+    while dest.exists():
+        dest = DROP_DIR / f"{stamp}-{n}_{fname}"
+        n += 1
+    size = 0
+    try:
+        with open(dest, "wb") as out:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > 16 * 1024 ** 3:
+                    raise HTTPException(status_code=413, detail="文件超过 16GB 上限")
+                out.write(chunk)
+    except HTTPException:
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        raise
+    except Exception as e:
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        raise HTTPException(status_code=500, detail=f"写入失败: {e}")
+    if size == 0:
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+        raise HTTPException(status_code=400, detail="收到空文件")
+    _prune_drops()
+    hint = ""
+    try:
+        probe = modelfmt.probe(str(dest))
+        if probe.get("model"):
+            hint = probe.get("format", "")
+    except Exception:
+        pass
+    return {"path": str(dest), "name": fname, "size": size, "hint": hint}
+
+
+# ----------------------------- model -----------------------------
+
+_model_cache = {}
+
+
+def _require_file(path):
+    p = (path or "").strip()
+    if not p or not os.path.isfile(p):
+        raise HTTPException(status_code=404, detail=f"文件不存在: {p}")
+    return p
+
+
+@app.post("/api/model/open")
+def model_open(req: ModelOpenReq):
+    p = _require_file(req.path)
+    st = os.stat(p)
+    key = (os.path.abspath(p), st.st_mtime_ns, st.st_size)
+    hit = _model_cache.get(p)
+    if hit and hit[0] == key:
+        data = hit[1]
+    else:
+        try:
+            data = modelfmt.analyze(p)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"模型解析失败: {e}")
+        _model_cache.clear()
+        _model_cache[p] = (key, data)
+    # 同步给分析助手，保证界面打开的模型在对话里也能直接追问
+    agent._model_data = data
+    return data
+
+
+@app.get("/api/model/probe")
+def model_probe(path: str = ""):
+    p = _require_file(path)
+    return modelfmt.probe(p)
+
+
+@app.get("/api/model/hex")
+def model_hex(path: str = "", offset: int = 0, size: int = 512):
+    p = _require_file(path)
+    return modelfmt.read_hex(p, offset, size)
+
+
+@app.get("/api/model/strings")
+def model_strings(path: str = "", max_bytes: int = 8 * 1024 * 1024, limit: int = 3000):
+    p = _require_file(path)
+    return modelfmt.extract_strings(p, max_bytes, limit)
+
+
+def _model_out_path(src, out_path):
+    out = (out_path or "").strip().strip('"')
+    if not out:
+        raise HTTPException(status_code=400, detail="缺少输出路径")
+    if os.path.normcase(os.path.abspath(out)) == os.path.normcase(os.path.abspath(src)):
+        raise HTTPException(status_code=400, detail="输出路径不能与原文件相同（原文件必须保留）")
+    parent = os.path.dirname(os.path.abspath(out))
+    if parent and not os.path.isdir(parent):
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError as e:
+            raise HTTPException(status_code=400, detail=f"无法创建输出目录: {e}")
+    return out
+
+
+def _model_edit_maps(req):
+    meta = {}
+    for item in req.meta or []:
+        if not isinstance(item, dict) or "key" not in item:
+            raise HTTPException(status_code=400, detail="元数据编辑项格式异常")
+        meta[str(item["key"])] = item.get("value")
+    meta_delete = [str(k) for k in (req.meta_delete or [])]
+    rename = {}
+    for item in req.tensor_rename or []:
+        if not isinstance(item, dict) or not item.get("old") or not item.get("new"):
+            raise HTTPException(status_code=400, detail="张量改名项格式异常")
+        rename[str(item["old"])] = str(item["new"])
+    tensor_delete = [str(n) for n in (req.tensor_delete or [])]
+    return meta, meta_delete, rename, tensor_delete
+
+
+@app.post("/api/model/edit")
+def model_edit(req: ModelEditReq):
+    src = _require_file(req.path)
+    out = _model_out_path(src, req.out_path)
+    meta, meta_delete, rename, tensor_delete = _model_edit_maps(req)
+    fmt = modelfmt.probe(src).get("format", "")
+    try:
+        if fmt == "gguf":
+            stats = modelfmt.rewrite_gguf(src, out, meta, meta_delete, rename, tensor_delete)
+        elif fmt == "safetensors":
+            stats = modelfmt.rewrite_safetensors(src, out, meta, meta_delete, rename, tensor_delete)
+        else:
+            raise HTTPException(status_code=400,
+                                detail="该格式暂不支持结构化编辑（可用字节补丁另存）")
+    except HTTPException:
+        raise
+    except Exception as e:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+        raise HTTPException(status_code=400, detail=f"编辑失败: {e}")
+    _model_cache.clear()
+    report = modelfmt.selftest(out, src)
+    return {"ok": True, "out_path": out, "stats": stats, "selftest": report}
+
+
+@app.post("/api/model/patch")
+def model_patch(req: ModelPatchReq):
+    src = _require_file(req.path)
+    out = _model_out_path(src, req.out_path)
+    try:
+        stats = modelfmt.byte_patch(src, out, req.patches)
+    except Exception as e:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+        raise HTTPException(status_code=400, detail=f"补丁失败: {e}")
+    _model_cache.clear()
+    report = modelfmt.selftest(out, src)
+    return {"ok": True, "out_path": out, "stats": stats, "selftest": report}
+
+
+@app.post("/api/model/selftest")
+def model_selftest(req: ModelSelfTestReq):
+    src = _require_file(req.path)
+    ref = (req.ref or "").strip()
+    if ref and not os.path.isfile(ref):
+        raise HTTPException(status_code=404, detail=f"参考文件不存在: {ref}")
+    try:
+        return modelfmt.selftest(src, ref or None)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"自检失败: {e}")
+
+
+# ---------------- 试跑（默认关闭；需本机运行器） ----------------
+
+MODEL_TEST_PATH = DATA / "model_test.json"
+_MODEL_TEST_DEFAULTS = {"enabled": False, "command": "", "threads": 4,
+                        "ctx": 512, "max_tokens": 64, "timeout": 120}
+
+
+def _load_model_test():
+    cfg = dict(_MODEL_TEST_DEFAULTS)
+    try:
+        raw = json.loads(MODEL_TEST_PATH.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            for k in cfg:
+                if k in raw and isinstance(raw[k], type(cfg[k])):
+                    cfg[k] = raw[k]
+    except Exception:
+        pass
+    return cfg
+
+
+def _save_model_test(cfg):
+    MODEL_TEST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = MODEL_TEST_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, MODEL_TEST_PATH)
+
+
+def _detect_runners():
+    found = {}
+    for name, exe in (("llama_cli", "llama-cli"), ("llama_server", "llama-server"),
+                      ("main", "main"), ("ollama", "ollama")):
+        p = shutil.which(exe) or shutil.which(exe + ".exe")
+        if p and os.path.isfile(p):
+            found[name] = p
+    bases = [BASE / "vendor" / "llama.cpp" / "bin"]
+    env_bin = os.environ.get("LLAMA_CPP_BIN", "").strip()
+    if env_bin:
+        bases.append(Path(_resolve_rel(env_bin)))
+    for base in bases:
+        if not base.is_dir():
+            continue
+        for exe in ("llama-cli.exe", "llama-server.exe", "main.exe"):
+            p = base / exe
+            if p.is_file():
+                key = exe.split(".")[0].replace("-", "_")
+                found.setdefault(key, str(p))
+    return found
+
+
+def _split_cmd(cmd):
+    tokens, cur, in_quote, has = [], [], False, False
+    i = 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if ch == '"':
+            if in_quote and i + 1 < len(cmd) and cmd[i + 1] == '"':
+                cur.append('"')
+                i += 2
+                continue
+            in_quote = not in_quote
+            has = True
+        elif ch in " \t" and not in_quote:
+            if cur or has:
+                tokens.append("".join(cur))
+                cur, has = [], False
+        else:
+            cur.append(ch)
+        i += 1
+    if in_quote:
+        raise HTTPException(status_code=400, detail="运行器命令引号不闭合")
+    if cur or has:
+        tokens.append("".join(cur))
+    return tokens
+
+
+def _expand_runner(cfg, model, prompt, inp):
+    template = (cfg.get("command") or "").strip()
+    if not template:
+        raise HTTPException(status_code=400, detail="未配置运行器命令")
+    if "{model}" not in template:
+        raise HTTPException(status_code=400, detail="运行器命令缺少 {model} 占位符")
+    tokens = _split_cmd(template)
+    repl = {
+        "{model}": model, "{prompt}": prompt or "", "{input}": inp or "",
+        "{max_tokens}": str(cfg.get("max_tokens", 64)),
+        "{ctx}": str(cfg.get("ctx", 512)),
+        "{threads}": str(cfg.get("threads", 4)),
+    }
+    argv = []
+    for t in tokens:
+        for k, v in repl.items():
+            t = t.replace(k, v)
+        argv.append(t)
+    if os.name == "nt" and argv and "/" in argv[0]:
+        # cmd.exe 等程序无法解析正斜杠形式的自身路径
+        argv[0] = argv[0].replace("/", "\\")
+    return argv
+
+
+@app.get("/api/model/runtimes")
+def model_runtimes():
+    return {"cfg": _load_model_test(), "detected": _detect_runners()}
+
+
+@app.post("/api/model/testcfg")
+def model_testcfg(req: ModelTestCfgReq):
+    cfg = {
+        "enabled": bool(req.enabled),
+        "command": (req.command or "").strip()[:4000],
+        "threads": max(1, min(int(req.threads or 4), 64)),
+        "ctx": max(64, min(int(req.ctx or 512), 131072)),
+        "max_tokens": max(1, min(int(req.max_tokens or 64), 4096)),
+        "timeout": max(5, min(int(req.timeout or 120), 3600)),
+    }
+    try:
+        _save_model_test(cfg)
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"保存试跑配置失败: {e}")
+    return cfg
+
+
+@app.post("/api/model/run")
+def model_run(req: ModelRunReq):
+    src = _require_file(req.path)
+    cfg = _load_model_test()
+    if not cfg.get("enabled"):
+        raise HTTPException(status_code=409, detail="试跑功能未启用（默认关闭，请在模型分析 → 试跑中打开）")
+    prompt = (req.prompt or "")[:20000]
+    inp = (req.input or "").strip().strip('"')
+    if inp and not os.path.isfile(inp):
+        raise HTTPException(status_code=404, detail=f"输入文件不存在: {inp}")
+    argv = _expand_runner(cfg, os.path.abspath(src), prompt, inp)
+    exe = argv[0]
+    if not (os.path.isfile(exe) or shutil.which(exe)):
+        raise HTTPException(status_code=400, detail=f"找不到运行器: {exe}")
+    t0 = time.time()
+    creation = 0x08000000 if os.name == "nt" else 0
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                creationflags=creation)
+        try:
+            out, _ = proc.communicate(timeout=cfg.get("timeout", 120))
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                               capture_output=True, creationflags=creation)
+            else:
+                proc.kill()
+            proc.communicate()
+            raise HTTPException(status_code=504,
+                                detail=f"运行超时（{cfg.get('timeout', 120)}s），已终止运行器")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"运行器启动失败: {e}")
+    text = (out or b"").decode("utf-8", "replace")
+    return {"ok": proc.returncode == 0, "code": proc.returncode,
+            "elapsed": round(time.time() - t0, 2),
+            "argv": [os.path.basename(argv[0])] + argv[1:],
+            "output": text[:200000]}
+
+
+@app.post("/api/static/close")
+def static_close():
+    if static.busy():
+        raise HTTPException(status_code=409, detail="静态引擎正在分析，请稍候")
+    try:
+        if static.alive() and static.meta:
+            static.call("close", {"save": False})
+    except Exception:
+        pass
+    finally:
+        static.meta = None
+        static.file_path = None
+        _reset_delta()
+    return {"closed": True}
+
+
+@app.post("/api/static/save")
+def static_save(req: SaveReq):
+    if not static.meta:
+        raise HTTPException(status_code=404, detail="尚未打开文件")
+    if static.busy():
+        raise HTTPException(status_code=409, detail="静态引擎正在分析，请稍候")
+    return _guard(static.save_db, req.path)
+
+
+@app.get("/api/static/functions")
+def static_functions(max: int = 60000):
+    return _guard(static.call, "functions", {"max": max})
+
+
+@app.get("/api/static/disasm")
+def static_disasm(ea: int, max: int = 3000):
+    return _guard(static.call, "disasm", {"ea": ea, "max": max})
+
+
+@app.get("/api/static/lookup")
+def static_lookup(name: str):
+    return _guard(static.call, "lookup", {"name": name})
+
+
+@app.get("/api/static/decompile")
+def static_decompile(ea: int):
+    return _guard(static.call, "decompile", {"ea": ea})
+
+
+@app.get("/api/static/pseudo")
+def static_pseudo(ea: int, max: int = 1200, any: int = 0):
+    return _guard(static.call, "pseudo", {"ea": ea, "max": max, "any": bool(any)})
+
+
+@app.get("/api/static/xrefs")
+def static_xrefs(ea: int, dir: str = "to"):
+    return _guard(static.call, "xrefs", {"ea": ea, "dir": dir})
+
+
+@app.get("/api/static/strings")
+def static_strings(min_len: int = 4, max: int = 20000):
+    return _guard(static.call, "strings", {"min_len": min_len, "max": max})
+
+
+@app.get("/api/static/imports")
+def static_imports():
+    return _guard(static.call, "imports", {})
+
+
+@app.get("/api/static/entries")
+def static_entries():
+    return _guard(static.call, "entries", {})
+
+
+@app.get("/api/static/segments")
+def static_segments():
+    return _guard(static.call, "segments", {})
+
+
+@app.get("/api/static/hex")
+def static_hex(ea: int, size: int = 512):
+    return _guard(static.call, "hex", {"ea": ea, "size": size})
+
+
+@app.get("/api/static/search")
+def static_search(pattern: str, max: int = 200):
+    return _guard(static.call, "search", {"pattern": pattern, "max": max})
+
+
+@app.post("/api/static/rename")
+def static_rename(req: RenameReq):
+    return _guard(static.call, "rename", {"ea": req.ea, "name": req.name})
+
+
+@app.post("/api/static/comment")
+def static_comment(req: CommentReq):
+    return _guard(static.call, "comment", {"ea": req.ea, "text": req.text})
+
+
+@app.get("/api/static/names")
+def static_names(max: int = 60000, filter: str = ""):
+    return _guard(static.call, "names", {"max": max, "filter": filter})
+
+
+@app.get("/api/static/rel")
+def static_rel(ea: int):
+    return _guard(static.call, "func_rel", {"ea": ea})
+
+
+@app.post("/api/static/patch")
+def static_patch(req: PatchReq):
+    if not static.meta:
+        raise HTTPException(status_code=404, detail="尚未打开文件")
+    if static.busy():
+        raise HTTPException(status_code=409, detail="静态引擎正在分析，请稍候")
+    return _guard(static.call, "patch", {"ea": req.ea, "bytes": req.bytes, "file": req.file})
+
+
+@app.post("/api/static/export_c")
+def static_export_c(max: int = 2000):
+    if not static.meta:
+        raise HTTPException(status_code=404, detail="尚未打开文件")
+    if static.busy():
+        raise HTTPException(status_code=409, detail="静态分析正在进行，请稍候")
+    data = _guard(static.call, "decompile_all", {"max": max})
+    meta = static.meta
+    stem = re.sub(r"[^0-9A-Za-z_.-]", "_",
+                  Path(meta.get("path") or "program").stem).strip("._") or "program"
+    outdir = DATA / "exports"
+    outdir.mkdir(parents=True, exist_ok=True)
+    out = outdir / f"{stem}_decompiled.c"
+    head = [
+        "// TakeApart 反编译导出（Ghidra 反编译器；失败函数用启发式伪 C 兜底）",
+        f"// 源文件: {meta.get('path')}",
+        f"// 架构: {data.get('proc') or '未知'} / {data.get('bits') or '?'} 位",
+        (f"// 函数: 导出 {data['count']} 个；反编译失败回落伪 C {data['fallback']} 个；"
+         f"跳过库/跳板函数 {data['skipped']} 个"
+         + ("；已达上限，其余未导出" if data.get("truncated") else "")),
+        f"// 生成: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+        "",
+    ]
+    blocks = []
+    for it in data["items"]:
+        tag = "Ghidra" if it.get("source") == "decompiler" else "启发式伪C"
+        blocks.append(
+            "// ============================================================\n"
+            f"// 0x{it['ea']:X}  {it['name']}  [{tag}]\n"
+            "// ============================================================\n"
+            f"{it['text']}\n")
+    out.write_text("\n".join(head) + "\n" + "\n".join(blocks), encoding="utf-8")
+    return {"path": str(out), "size": out.stat().st_size, "count": data["count"],
+            "fallback": data["fallback"], "skipped": data["skipped"],
+            "truncated": data["truncated"], "decompiler": data["decompiler"]}
+
+
+@app.post("/api/export")
+def export_text(req: ExportReq):
+    name = re.sub(r"[^0-9A-Za-z_.-]", "_", os.path.basename(req.name or "")).strip("._") or "export"
+    if not req.text:
+        raise HTTPException(status_code=400, detail="导出内容为空")
+    outdir = DATA / "exports"
+    outdir.mkdir(parents=True, exist_ok=True)
+    out = outdir / name
+    out.write_text(req.text, encoding="utf-8")
+    return {"path": str(out), "size": out.stat().st_size}
+
+
+@app.get("/api/fs")
+def fs_list(path: str = ""):
+    if not path.strip():
+        drives = [f"{c}:\\" for c in string.ascii_uppercase if os.path.exists(f"{c}:\\")]
+        return {"path": "", "parent": "", "drives": drives, "dirs": [], "files": []}
+    p = Path(path).expanduser()
+    if p.is_file():
+        p = p.parent
+    if not p.exists() or not p.is_dir():
+        raise HTTPException(status_code=404, detail=f"目录不存在: {p}")
+    dirs, files = [], []
+    try:
+        entries = sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="没有访问权限")
+    for entry in entries:
+        try:
+            if entry.is_dir():
+                dirs.append({"name": entry.name, "path": str(entry)})
+            else:
+                st = entry.stat()
+                files.append({"name": entry.name, "path": str(entry), "size": st.st_size})
+        except OSError:
+            continue
+        if len(dirs) + len(files) > 1200:
+            break
+    parent = str(p.parent) if p.parent != p else ""
+    return {"path": str(p), "parent": parent, "drives": [], "dirs": dirs, "files": files}
+
+
+# ----------------------------- debug -----------------------------
+
+@app.get("/api/debug/state")
+def debug_state(force: int = 0):
+    snap = _guard(gdb.snapshot, bool(force))
+    snap["delta"] = DELTA["value"]
+    if snap.get("stopped") and not snap.get("exited") and DELTA["value"] is None:
+        meta = static.meta
+        # 同一停点只尝试解析一次，避免 900ms 轮询反复走 IDA IPC
+        key = (snap.get("stop_seq"), meta.get("path") if meta else None)
+        if not static.busy() and DELTA.get("key") != key:
+            DELTA["key"] = key
+            same = False
+            if meta and snap.get("file"):
+                try:
+                    same = Path(meta.get("path", "")).name.lower() == Path(snap["file"]).name.lower()
+                except Exception:
+                    same = False
+            if same:
+                try:
+                    runtime = _parse_addr(gdb.evaluate("&main"))
+                    found = static.call("lookup", {"name": "main"})
+                    DELTA["value"] = runtime - int(found["ea"])
+                    snap["delta"] = DELTA["value"]
+                except Exception:
+                    pass
+                if DELTA["value"] is None and snap.get("pid"):
+                    try:
+                        base = _module_base(int(snap["pid"]), Path(meta.get("path", "")).name)
+                        if base is not None:
+                            DELTA["value"] = base - int(meta.get("base") or 0)
+                            snap["delta"] = DELTA["value"]
+                    except Exception:
+                        pass
+                if DELTA["value"] is None and static.busy():
+                    DELTA["key"] = None
+    return snap
+
+
+@app.post("/api/debug/load")
+def debug_load(req: LoadReq):
+    cfg = _load_settings()
+    gdb_cmd = req.gdb_cmd.strip() or cfg.get("gdb_cmd") or _detect_gdb()
+    path = os.path.abspath(req.path.strip())
+    if not path or not os.path.exists(path):
+        raise HTTPException(status_code=404, detail=f"文件不存在: {req.path}")
+    arch = req.arch or _arch_from_meta(static.meta)
+    _reset_delta()
+    try:
+        if gdb.active and getattr(gdb, "last_cmd", None) not in (None, gdb_cmd):
+            gdb.stop_session()
+        gdb.start(gdb_cmd)
+        gdb.last_cmd = gdb_cmd
+        gdb.load(path, req.remote or cfg.get("remote", ""), arch)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    cfg["gdb_cmd"] = gdb_cmd
+    if req.remote:
+        cfg["remote"] = req.remote.strip()
+    _save_settings(cfg)
+    return gdb.snapshot()
+
+
+@app.post("/api/debug/run")
+def debug_run(req: RunReq):
+    try:
+        return gdb.run(req.args, req.cwd, stop_at_main=True, stdin_file=req.stdin)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/interrupt")
+def debug_interrupt():
+    try:
+        return gdb.interrupt()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/continue")
+def debug_continue():
+    try:
+        return gdb.cont()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/step/{mode}")
+def debug_step(mode: str):
+    if mode not in ("in", "over", "out"):
+        raise HTTPException(status_code=400, detail="mode 必须是 in/over/out")
+    try:
+        return gdb.step(mode)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/break")
+def debug_break(req: BreakReq):
+    try:
+        return gdb.break_insert(req.spec)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/debug/break/{number}")
+def debug_break_delete(number: int):
+    try:
+        return gdb.break_delete(number)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/break/condition")
+def debug_break_condition(req: BreakCondReq):
+    try:
+        return gdb.break_condition(req.number, req.cond)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/break/enable")
+def debug_break_enable(req: BreakEnableReq):
+    try:
+        return gdb.break_enable(req.number, req.enabled)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/break/ignore")
+def debug_break_ignore(req: BreakIgnoreReq):
+    try:
+        return gdb.break_ignore(req.number, req.count)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/watch")
+def debug_watch(req: WatchReq):
+    try:
+        return gdb.break_watch(req.expr, req.kind)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/thread")
+def debug_thread(req: ThreadReq):
+    try:
+        return gdb.thread_select(req.id)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/frame")
+def debug_frame(req: FrameReq):
+    try:
+        return gdb.frame_select(req.level)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/disasm")
+def debug_disasm(req: DisasmAtReq):
+    try:
+        return gdb.disasm_at(req.addr, req.count)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/decompile")
+def debug_decompile(req: DebugDecompileReq):
+    try:
+        return dbg_decomp.decompile(gdb, req.addr)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/proc/list")
+def proc_list():
+    return _guard(lambda: {"processes": _list_processes()})
+
+
+@app.post("/api/debug/attach")
+def debug_attach(req: AttachReq):
+    try:
+        return gdb.attach_pid(req.pid)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/mem/read")
+def debug_mem_read(req: MemReadReq):
+    try:
+        return gdb.mem_read(req.addr, req.len)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/mem/write")
+def debug_mem_write(req: MemWriteReq):
+    try:
+        return gdb.mem_write(req.addr, req.data)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/reg/write")
+def debug_reg_write(req: RegWriteReq):
+    try:
+        return gdb.reg_write(req.name, req.value)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/eval")
+def debug_eval(req: EvalReq):
+    try:
+        return {"value": gdb.evaluate(req.expr)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/debug/stop")
+def debug_stop():
+    try:
+        return gdb.stop_session()
+    finally:
+        _reset_delta()
+
+
+# ----------------------------- hardware -----------------------------
+
+class HwOpenReq(BaseModel):
+    path: str
+
+
+@app.post("/api/hw/open")
+def hw_open(req: HwOpenReq):
+    return _guard(hw.open, req.path)
+
+
+@app.get("/api/hw/state")
+def hw_state():
+    return hw.state()
+
+
+@app.get("/api/hw/svg")
+def hw_svg():
+    try:
+        return Response(content=hw.svg(), media_type="image/svg+xml")
+    except RuntimeError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.get("/api/hw/preview")
+def hw_preview():
+    try:
+        return Response(content=hw.preview(), media_type="image/png")
+    except RuntimeError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.post("/api/hw/close")
+def hw_close():
+    hw.reset()
+    return {"closed": True}
+
+
+# ----------------------------- mcp -----------------------------
+
+class McpStartReq(BaseModel):
+    name: str
+
+
+class McpCallReq(BaseModel):
+    server: str
+    tool: str
+    arguments: Optional[dict] = None
+
+
+@app.get("/api/mcp/status")
+def mcp_status():
+    return mcp.status()
+
+
+@app.post("/api/mcp/start")
+def mcp_start(req: McpStartReq):
+    try:
+        return mcp.start(req.name)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/mcp/stop")
+def mcp_stop(req: McpStartReq):
+    try:
+        return mcp.stop(req.name)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/mcp/reload")
+def mcp_reload():
+    return mcp.reload()
+
+
+@app.post("/api/mcp/call")
+def mcp_call(req: McpCallReq):
+    try:
+        return mcp.call(req.server, req.tool, req.arguments or {})
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# ----------------------------- agent -----------------------------
+
+class AgentChatReq(BaseModel):
+    text: str
+    addr: str = ""
+    func: str = ""
+    view: str = ""
+
+
+class AgentConfigReq(BaseModel):
+    provider: str = ""
+    base_url: Optional[str] = None
+    model: Optional[str] = None
+    cli_cmd: Optional[str] = None
+    api_key: str = ""
+    clear_key: bool = False
+    max_steps: Optional[int] = None
+    confirm_writes: Optional[bool] = None
+
+
+class AgentTestReq(BaseModel):
+    provider: str = ""
+    base_url: Optional[str] = None
+    model: Optional[str] = None
+    cli_cmd: Optional[str] = None
+    api_key: str = ""
+
+
+class AgentApproveReq(BaseModel):
+    id: str
+    approve: bool = False
+
+
+@app.get("/api/agent/state")
+def agent_state(since: int = 0):
+    return agent.state(since)
+
+
+@app.get("/api/agent/config")
+def agent_config_get():
+    return {"config": agent.masked_config(), "brain": agent.brain_status()}
+
+
+@app.post("/api/agent/config")
+def agent_config_set(req: AgentConfigReq):
+    patch = {}
+    if req.provider:
+        if req.provider not in ("openai", "local", "cli", "mock"):
+            raise HTTPException(status_code=400, detail="provider 必须是 openai/local/cli/mock")
+        patch["provider"] = req.provider
+    if req.base_url is not None:
+        patch["base_url"] = req.base_url.strip()
+    if req.model is not None:
+        patch["model"] = req.model.strip()
+    if req.cli_cmd is not None:
+        patch["cli_cmd"] = req.cli_cmd.strip()
+    if req.api_key:
+        patch["api_key"] = req.api_key.strip()
+    if req.clear_key:
+        patch["api_key"] = ""
+    if req.max_steps is not None:
+        patch["max_steps"] = max(1, min(int(req.max_steps), 40))
+    if req.confirm_writes is not None:
+        patch["confirm_writes"] = bool(req.confirm_writes)
+    try:
+        agent.save_config(patch)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    return {"config": agent.masked_config(), "brain": agent.brain_status()}
+
+
+@app.get("/api/agent/local")
+def agent_local_status():
+    return agent.local.status()
+
+
+@app.post("/api/agent/local/prepare")
+def agent_local_prepare():
+    try:
+        return agent.local.prepare()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/agent/local/stop")
+def agent_local_stop():
+    try:
+        return agent.local.stop()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/agent/test")
+def agent_test(req: AgentTestReq):
+    try:
+        return agent.test_brain({"provider": req.provider or None,
+                                 "base_url": req.base_url, "model": req.model,
+                                 "cli_cmd": req.cli_cmd, "api_key": req.api_key})
+    except Exception as e:
+        return {"ok": False, "detail": str(e)}
+
+
+@app.post("/api/agent/chat")
+def agent_chat(req: AgentChatReq):
+    try:
+        return agent.chat(req.text, {"addr": req.addr, "func": req.func, "view": req.view})
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/agent/quick")
+def agent_quick():
+    try:
+        return agent.quick_overview()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/agent/approve")
+def agent_approve(req: AgentApproveReq):
+    try:
+        return agent.approve(req.id, req.approve)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/agent/stop")
+def agent_stop():
+    return agent.stop()
+
+
+@app.post("/api/agent/reset")
+def agent_reset():
+    try:
+        return agent.reset()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
