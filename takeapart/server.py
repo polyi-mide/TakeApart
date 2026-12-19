@@ -87,7 +87,7 @@ def _load_settings():
         pass
     defaults["gdb_cmd"] = _resolve_rel(defaults["gdb_cmd"])
     cmd = defaults["gdb_cmd"] or ""
-    if os.path.basename(cmd).lower() not in ("gdb.exe", "gdb"):
+    if not _gdb_cmd_allowed(cmd):
         cmd = ""
     # 保存的路径可能因项目搬移而失效；找不到时回退内置 GDB
     if (not cmd) or (("\\" in cmd or "/" in cmd) and not os.path.exists(cmd)):
@@ -97,24 +97,52 @@ def _load_settings():
     return defaults
 
 
+def _dir_within(path, root):
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:  # 不同盘符
+        return False
+
+
+def _gdb_cmd_allowed(value):
+    """gdb_cmd 必须是名为 gdb(.exe) 的可执行文件，并且位于受信位置：
+    项目 vendor/gdb/ 目录下，或与 shutil.which("gdb") 解析出的结果一致。
+    拒绝 UNC 路径；裸名字只在系统 PATH 中存在时接受。"""
+    text = str(value or "").strip().strip('"')
+    if not text or os.path.basename(text).lower() not in ("gdb.exe", "gdb"):
+        return False
+    if text.startswith("\\\\") or text.startswith("//"):
+        return False
+    if "\\" not in text and "/" not in text:
+        return bool(shutil.which(text))
+    real = os.path.normcase(os.path.realpath(os.path.abspath(text)))
+    vendor = os.path.normcase(os.path.realpath(str(BASE / "vendor" / "gdb")))
+    if _dir_within(real, vendor):
+        return True
+    for name in ("gdb", "gdb.exe"):
+        found = shutil.which(name)
+        if found and os.path.normcase(os.path.realpath(found)) == real:
+            return True
+    return False
+
+
 def _check_gdb_cmd(value):
-    """只允许指向 GDB 可执行文件，避免设置接口被当成任意程序启动器。"""
+    """只允许指向受信位置的 GDB 可执行文件，避免设置接口被当成任意程序启动器。"""
     text = str(value or "").strip()
     if not text:
         return ""
-    if os.path.basename(text).lower() not in ("gdb.exe", "gdb"):
-        raise HTTPException(status_code=400, detail="gdb_cmd 只允许指向 GDB 可执行文件（gdb.exe / gdb）")
+    if not _gdb_cmd_allowed(_resolve_rel(text)):
+        raise HTTPException(
+            status_code=400,
+            detail="gdb_cmd 只允许指向项目 vendor/gdb/ 下的 gdb.exe / gdb，"
+                   "或与系统 PATH 中 gdb 一致的可执行文件；不接受 UNC 路径")
     return text
 
 
 def _detect_gdb():
-    candidates = [
-        str(BASE / "vendor" / "gdb" / "gdb.exe"),
-        str(BASE.parent / "gdb" / "bin" / "gdb.exe"),
-    ]
-    for c in candidates:
-        if os.path.exists(c):
-            return c
+    vendor = BASE / "vendor" / "gdb" / "gdb.exe"
+    if vendor.is_file():
+        return str(vendor)
     found = shutil.which("gdb")
     return found or "gdb"
 
@@ -156,6 +184,7 @@ class OpenReq(BaseModel):
 
 class FwScanReq(BaseModel):
     path: str
+    reveal: bool = False
 
 
 class FwExtractReq(BaseModel):
@@ -470,10 +499,19 @@ app.mount("/static", StaticFiles(directory=str(WEB)), name="static")
 async def _no_store(request: Request, call_next):
     path = request.url.path
     if path.startswith("/api/"):
-        supplied = request.headers.get("x-takeapart-token") or request.query_params.get("token") or ""
+        # 只认请求头：?token= 会留在地址栏/历史/日志里，接口一律不接受查询参数
+        supplied = request.headers.get("x-takeapart-token") or ""
         if not session_auth.check_token(supplied):
             return JSONResponse(
-                {"detail": "未授权的本地会话请求（缺少或错误的 X-TakeApart-Token）；请通过 TakeApart 窗口或 run.py 打印的带 token 地址访问"},
+                {"detail": "未授权的本地会话请求（缺少或错误的 X-TakeApart-Token 请求头）；请通过 TakeApart 窗口或 run.py 打印的带 token 地址访问"},
+                status_code=403,
+            )
+    elif path == "/":
+        # 仅页面入口允许 ?token=（窗口 URL 注入），页面脚本读完后立刻从地址栏抹掉
+        supplied = request.query_params.get("token")
+        if supplied is not None and not session_auth.check_token(supplied):
+            return JSONResponse(
+                {"detail": "会话令牌无效（可能是旧的页面地址），请重新启动 TakeApart 或使用 run.py 打印的新地址"},
                 status_code=403,
             )
     # 桌面版使用持久 WebView2 配置目录，禁止缓存界面资源以免升级后仍加载旧脚本
@@ -566,7 +604,7 @@ def fw_strings(req: FwStringsReq):
 
 @app.post("/api/fw/health")
 def fw_health(req: FwScanReq):
-    return _guard(analyze_rootfs, req.path)
+    return _guard(analyze_rootfs, req.path, req.reveal)
 
 
 @app.get("/api/static/status")
@@ -1609,3 +1647,8 @@ def agent_export():
         return agent.export_markdown()
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/agent/sessions/clear")
+def agent_sessions_clear():
+    return agent.clear_sessions()

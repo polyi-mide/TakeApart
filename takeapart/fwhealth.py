@@ -174,6 +174,17 @@ def _cred_skip(val):
     return False
 
 
+def _mask_secret(val):
+    """默认打码：只留首尾少量字符便于辨认，其余用 * 代替。"""
+    s = str(val or "")
+    n = len(s)
+    if n <= 4:
+        return "*" * n
+    if n <= 8:
+        return s[0] + "*" * (n - 2) + s[-1]
+    return s[:2] + "*" * 6 + s[-2:]
+
+
 def _scan_text_creds(text, rel, limit=200000):
     out = []
     for m in _RE_CRED.finditer(text[:limit]):
@@ -184,7 +195,9 @@ def _scan_text_creds(text, rel, limit=200000):
     return out
 
 
-def analyze_rootfs(root: str):
+def analyze_rootfs(root: str, reveal: bool = False):
+    """体检解包目录。硬编码凭据默认打码（避免明文进入云端模型上下文）；
+    reveal=True 时才返回明文，界面与 Agent 调用该模式都需要用户显式操作/确认。"""
     p = Path(str(root or "").strip().strip('"'))
     if not p.exists():
         raise RuntimeError(f"目录不存在: {p}")
@@ -213,13 +226,18 @@ def analyze_rootfs(root: str):
     total_files = 0
     total_bytes = 0
     truncated = False
+    limit_hit = False
 
     for dirpath, dirnames, filenames in os.walk(p, topdown=True, followlinks=False,
                                                 onerror=lambda e: None):
+        if limit_hit:
+            break
         dirnames[:] = sorted(d for d in dirnames if d not in ("proc", "sys"))
         for fn in sorted(filenames):
             if total_files >= MAX_FILES:
                 truncated = True
+                limit_hit = True
+                dirnames.clear()  # 不再下探子目录；外层的 limit_hit 结束整个 os.walk
                 break
             full = Path(dirpath) / fn
             try:
@@ -357,9 +375,10 @@ def analyze_rootfs(root: str):
                         continue
                     seen_cred_vals.add(val)
                     cred_count += 1
+                    shown = val[:72] if reveal else _mask_secret(val[:72])
                     add("high" if key.lower() in ("passwd", "password", "pass", "pwd", "secret",
                                                   "api_key", "apikey", "access_key", "token") else "medium",
-                        f"疑似硬编码凭据：{key}（{rel}）", rel, f"{key} = {val[:72]}")
+                        f"疑似硬编码凭据：{key}（{rel}）", rel, f"{key} = {shown}")
 
     for v in sorted(versions["busybox"]):
         for level, title, detail in _busybox_hints(v):
@@ -390,6 +409,9 @@ def analyze_rootfs(root: str):
         "files": total_files,
         "bytes": total_bytes,
         "truncated": truncated,
+        "reveal": bool(reveal),
+        "credentials": cred_count,
+        "credentials_masked": bool(cred_count and not reveal),
         "findings": findings,
         "summary": summary,
         "versions": {k: sorted(v) for k, v in versions.items()},
@@ -414,6 +436,10 @@ def format_report(r):
         f"扫描: {r['files']} 个文件 / {r['bytes'] / 1048576:.1f} MB" + ("（已截断）" if r.get("truncated") else ""),
         "结论: 高危 {} · 中危 {} · 低危 {} · 提示 {}".format(
             r["summary"]["high"], r["summary"]["medium"], r["summary"]["low"], r["summary"]["info"]),
+    ]
+    if r.get("credentials_masked"):
+        lines.append(f"脱敏: 硬编码凭据值已打码（共 {r.get('credentials', 0)} 处）；需要明文时在界面点“展开明文”")
+    lines += [
         "",
         "== 发现 ==",
     ]

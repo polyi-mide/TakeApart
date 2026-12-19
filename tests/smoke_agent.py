@@ -1,7 +1,8 @@
 """Agent smoke test (mock provider, no LLM/network needed).
 
-Run against a server already listening on 127.0.0.1:8721:
-    run.py --no-browser --port 8721
+Run against a server already listening on 127.0.0.1:8721, started in test mode
+so data/session.token is written:
+    TAKEAPART_TEST=1 vendor/python/python.exe run.py --no-browser --port 8721
 Then:
     vendor/python/python.exe tests/smoke_agent.py
 """
@@ -127,7 +128,8 @@ def main():
         evs2, st2, since = collect(since, 60, pending, "approval pending")
         p = st2["pending"]
         assert p["name"] == "dbg_run", p
-        print("    pending:", p["name"], p["args"])
+        assert p.get("reason") == "写操作", p
+        print("    pending:", p["name"], p["args"], "| reason:", p.get("reason"))
         req("POST", "/api/agent/approve", {"id": p["id"], "approve": True})
 
         def finished(evs, s):
@@ -149,7 +151,8 @@ def main():
         evs4, st4, since = collect(since, 60, finished, "deny finish")
         denied = [e for e in evs4 if e.get("kind") == "tool" and e.get("denied")]
         assert denied and "拒绝" in (denied[0].get("text") or ""), evs4
-        print("    denied event present:", denied[0]["name"])
+        assert denied[0].get("reason") == "写操作" and denied[0].get("write") is True, denied[0]
+        print("    denied event present:", denied[0]["name"], "| reason:", denied[0].get("reason"))
 
         print("[6] quick overview (offline, no model)")
         q = req("POST", "/api/agent/quick", timeout=180)
@@ -169,6 +172,16 @@ def main():
         ex_text = ex_path.read_text(encoding="utf-8")
         assert ex_text.startswith("# TakeApart 分析助手对话记录") and "## 用户" in ex_text and "## 助手" in ex_text, ex_text[:200]
         print("    exported:", ex_path.name, f"({ex['size']} bytes, {ex['lines']} lines)")
+
+        print("[6c] clear session transcripts")
+        sess_dir = ROOT / "data" / "agent_sessions"
+        before = list(sess_dir.glob("chat_*.md")) if sess_dir.exists() else []
+        assert before, "auto-saved session transcripts should exist after chats"
+        r = req("POST", "/api/agent/sessions/clear")
+        assert r["removed"] >= len(before), (r, len(before))
+        left = list(sess_dir.glob("chat_*.md")) if sess_dir.exists() else []
+        assert not left, left
+        print("    removed:", r["removed"], "| left:", len(left))
 
         print("[7] reset")
         req("POST", "/api/agent/reset")

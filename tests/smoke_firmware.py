@@ -16,6 +16,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 _vendor_py = ROOT / "vendor" / "python" / "python.exe"
 PY = _vendor_py if _vendor_py.exists() else Path(sys.executable)
 SAMPLE = ROOT / "samples" / "keygenme.exe"
@@ -156,8 +157,10 @@ def main():
     if not PY.exists():
         raise SystemExit(f"missing python: {PY}")
     old_token = TOKEN_FILE.read_text(encoding="utf-8") if TOKEN_FILE.exists() else None
+    env = dict(os.environ, TAKEAPART_TEST="1")
     srv = subprocess.Popen([str(PY), "run.py", "--no-browser", "--port", str(PORT)],
-                           cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                           cwd=str(ROOT), env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         health = wait_health()
         if (ROOT / "vendor" / "gdb").exists():
@@ -273,9 +276,50 @@ def main():
             assert "1.1.1k" in hl["versions"]["openssl"], hl["versions"]
             assert "telnetd" in titles, titles
             assert "固件解包体检报告" in hl["text"] and "BusyBox: 1.31.1" in hl["text"]
-            print("fw health:", hl["summary"], "|", [f["title"] for f in hl["findings"]][:3])
+            assert hl["reveal"] is False and hl["credentials"] >= 1 and hl["credentials_masked"] is True, hl["credentials"]
+            hjson = json.dumps(hl, ensure_ascii=False)
+            assert "TopSecret123" not in hjson and "To******23" in hjson, hjson[:500]
+            assert "TopSecret123" not in hl["text"] and "已打码" in hl["text"]
+            print("fw health:", hl["summary"], "| masked creds:", hl["credentials"], "|",
+                  [f["title"] for f in hl["findings"]][:3])
+            hr = req("POST", "/api/fw/health", {"path": str(troot), "reveal": True})
+            rjson = json.dumps(hr, ensure_ascii=False)
+            assert hr["reveal"] is True and hr["credentials_masked"] is False and "TopSecret123" in rjson, rjson[:500]
+            assert "TopSecret123" in hr["text"] and "已打码" not in hr["text"]
+            print("fw health reveal: plaintext exposed on demand only")
         finally:
             shutil.rmtree(troot, ignore_errors=True)
+
+        # 文件数上限：达到 MAX_FILES 后整棵树停止遍历（不应继续钻子目录）
+        from takeapart import fwhealth
+        lroot = Path(tempfile.mkdtemp(prefix="takeapart_fw_limit_"))
+        try:
+            for i in range(8):
+                d = lroot / f"d{i}" / "sub"
+                d.mkdir(parents=True)
+                for j in range(3):
+                    (d / f"f{j}.txt").write_text("x", encoding="utf-8")
+            orig_max, orig_walk = fwhealth.MAX_FILES, os.walk
+            walked = []
+
+            def counting_walk(*a, **kw):
+                for item in orig_walk(*a, **kw):
+                    walked.append(item[0])
+                    yield item
+
+            fwhealth.MAX_FILES = 2
+            os.walk = counting_walk
+            try:
+                lr = fwhealth.analyze_rootfs(str(lroot))
+            finally:
+                fwhealth.MAX_FILES = orig_max
+                os.walk = orig_walk
+            assert lr["truncated"] is True and lr["files"] == 2, (lr.get("truncated"), lr.get("files"))
+            # 根 + d0 + d0/sub + 最多再多 yield 一个目录；绝不应遍历完整棵树（1 + 8*2 = 17 个目录）
+            assert len(walked) <= 4, walked
+            print("fw health walk limit: MAX_FILES=2 stopped after", len(walked), "dir(s) of 17")
+        finally:
+            shutil.rmtree(lroot, ignore_errors=True)
 
         print("FIRMWARE SMOKE: PASS")
     finally:

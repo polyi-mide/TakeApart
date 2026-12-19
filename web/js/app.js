@@ -1,7 +1,20 @@
 "use strict";
 
-/* 每次启动随机生成的本地会话令牌，由 desktop.py / run.py 通过 ?token= 注入窗口 URL */
-const API_TOKEN = new URLSearchParams(location.search).get("token") || "";
+/* 每次启动随机生成的本地会话令牌，由 desktop.py / run.py 通过 ?token= 注入窗口 URL；
+   读出后立刻从地址栏去掉，避免残留在历史记录/截图里；后续 API 只走请求头 */
+const API_TOKEN = (() => {
+  let token = "";
+  try {
+    const params = new URLSearchParams(location.search);
+    token = params.get("token") || "";
+    if (params.has("token")) {
+      params.delete("token");
+      const qs = params.toString();
+      history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + (location.hash || ""));
+    }
+  } catch (e) { /* ignore */ }
+  return token;
+})();
 
 /* ============================ state ============================ */
 const S = {
@@ -1538,6 +1551,7 @@ function wireEvents() {
   $("#btnFwBrowse").addEventListener("click", () => openBrowse("fw"));
   $("#btnFwStrings").addEventListener("click", fwShowStrings);
   $("#btnFwHealth").addEventListener("click", () => fwRunHealth());
+  $("#btnFwReveal").addEventListener("click", fwRevealCreds);
   $("#btnFwSaveText").addEventListener("click", fwSaveText);
   $("#fwResults").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-fw]");
@@ -2026,9 +2040,9 @@ async function hwRenderAll(st) {
     $("#hwViewport").innerHTML = "";
   }
   if (st.has_preview) {
-    $("#hwPreviewImg").src = `/api/hw/preview?t=${Date.now()}`;
+    hwLoadPreview();
   } else {
-    $("#hwPreviewImg").removeAttribute("src");
+    hwResetPreviewSrc();
   }
   if (!st.has_svg && !st.has_preview) {
     $("#hwViewport").classList.add("hidden");
@@ -2057,6 +2071,36 @@ async function hwLoadSvg() {
   const vp = $("#hwViewport");
   vp.innerHTML = text;
   hwApplyLayerVisibility();
+}
+
+function hwResetPreviewSrc() {
+  const img = $("#hwPreviewImg");
+  if (img.dataset.blob) {
+    try { URL.revokeObjectURL(img.dataset.blob); } catch (e) { /* ignore */ }
+    delete img.dataset.blob;
+  }
+  img.removeAttribute("src");
+}
+
+async function hwLoadPreview() {
+  const img = $("#hwPreviewImg");
+  try {
+    const r = await fetch(`/api/hw/preview?t=${Date.now()}`, {
+      cache: "no-store",
+      headers: API_TOKEN ? { "X-TakeApart-Token": API_TOKEN } : {},
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const blob = await r.blob();
+    if (img.dataset.blob) {
+      try { URL.revokeObjectURL(img.dataset.blob); } catch (e) { /* ignore */ }
+    }
+    const url = URL.createObjectURL(blob);
+    img.dataset.blob = url;
+    img.src = url;
+  } catch (e) {
+    hwResetPreviewSrc();
+    $("#hwStatusLine").textContent = "位图预览加载失败：" + e.message;
+  }
 }
 
 function hwApplyLayerVisibility() {
@@ -2331,7 +2375,7 @@ async function hwClose() {
   $("#hwQuickStats").innerHTML = "";
   $("#hwStatusLine").textContent = "";
   $("#hwViewport").innerHTML = "";
-  $("#hwPreviewImg").removeAttribute("src");
+  hwResetPreviewSrc();
   $("#hwViewport").classList.add("hidden");
   $("#hwPreviewImg").classList.add("hidden");
   $("#btnHwPreview").classList.add("hidden");
@@ -2557,18 +2601,23 @@ async function fwExtract(h) {
     return null;
   }
 }
-async function fwRunHealth(dir) {
+async function fwRunHealth(dir, reveal) {
   if (S.fwBusy) return null;
   const input = ($("#fwPath").value || "").trim().replace(/^"|"$/g, "");
   const target = (dir || S.fwLastDir || input || "").replace(/^"|"$/g, "");
   if (!target) { toast("请先提取固件（tar/zip/cpio 等），或填入解包后的根文件系统目录", "error"); return null; }
+  const rb = $("#btnFwReveal");
+  if (rb) rb.classList.add("hidden");
   fwSetBusy("health");
-  $("#fwTextInfo").textContent = "固件体检中…";
+  $("#fwTextInfo").textContent = reveal ? "固件体检中（展开明文）…" : "固件体检中…";
   try {
-    const r = await api("/api/fw/health", { method: "POST", body: { path: target } });
+    const r = await api("/api/fw/health", { method: "POST", body: { path: target, reveal: !!reveal } });
     S.fwLastDir = r.root || target;
+    S.fwHealthTarget = S.fwLastDir;
     if (!S.fwDirSrc) S.fwDirSrc = S.fwPath || "";
-    fwSetText(r.text || "", `体检 · ${r.files} 文件 · 高危 ${r.summary.high} / 中危 ${r.summary.medium} / 低危 ${r.summary.low} / 提示 ${r.summary.info}`);
+    if (rb) rb.classList.toggle("hidden", !r.credentials_masked);
+    const extra = r.reveal ? " · 明文已展开" : (r.credentials_masked ? " · 凭据已打码" : "");
+    fwSetText(r.text || "", `体检 · ${r.files} 文件 · 高危 ${r.summary.high} / 中危 ${r.summary.medium} / 低危 ${r.summary.low} / 提示 ${r.summary.info}${extra}`, true);
     toast(`体检完成：高危 ${r.summary.high} · 中危 ${r.summary.medium} · 低危 ${r.summary.low}（详情见右侧）`,
       r.summary.high ? "error" : "ok", 8000);
     return r;
@@ -2580,12 +2629,22 @@ async function fwRunHealth(dir) {
     fwSetBusy("");
   }
 }
-function fwSetText(text, info) {
+async function fwRevealCreds() {
+  const target = S.fwHealthTarget || S.fwLastDir || "";
+  if (!target) return;
+  if (!confirm("展开硬编码凭据的明文？明文会显示在右侧详情中，可能被截图、复制或随报告外发。")) return;
+  await fwRunHealth(target, true);
+}
+function fwSetText(text, info, keepReveal) {
   S.fwText = text || "";
   const box = $("#fwText");
   box.textContent = S.fwText;
   box.scrollTop = 0;
   $("#fwTextInfo").textContent = info || "";
+  if (!keepReveal) {
+    const rb = $("#btnFwReveal");
+    if (rb) rb.classList.add("hidden");
+  }
 }
 async function fwShowUimage(h) {
   try {
@@ -2867,6 +2926,7 @@ function renderAgentPending() {
   const desc = agPendingDesc(p.name, p.args);
   box.innerHTML = `
     <div>助手请求执行 <b>${esc(agToolLabel(p.name))}</b> <span class="dim">（${esc(p.ts || "")}）</span></div>
+    ${p.reason ? `<div class="dim small" style="color:var(--orange)">需要确认的原因：${esc(p.reason)}</div>` : ""}
     ${desc ? `<div class="agpsum">模型说明：${desc}</div>` : ""}
     <div class="agraw">
       <div class="dim small">原始参数（以此为准，请核对后再决定）</div>
@@ -3036,6 +3096,14 @@ async function agExport() {
   } catch (e) { toast(e.message, "error", 5000); }
 }
 
+async function agClearSessions() {
+  if (!confirm("删除 data/agent_sessions 下自动保存的所有历史对话记录？\n当前对话与已导出的报告不受影响。")) return;
+  try {
+    const r = await api("/api/agent/sessions/clear", { method: "POST" });
+    toast(`已清除 ${r.removed} 份历史对话记录`, "ok", 3200);
+  } catch (e) { toast(e.message, "error", 5000); }
+}
+
 async function agQuickOverview() {
   if (S.agent.running) { toast("助手正在执行，稍等后再试", "error"); return; }
   const btn = $("#btnAgQuick");
@@ -3108,9 +3176,10 @@ function agentOpenSettings() {
   $("#agModel").value = c.model || "";
   $("#agApiKey").value = "";
   delete $("#agApiKey").dataset.autofill;
-  $("#agKeyHint").textContent = c.api_key_set
-    ? `已保存 ${c.api_key_hint || ""}，留空保持不变` : "未保存";
-  $("#btnAgClearKey").classList.toggle("hidden", !c.api_key_set);
+  $("#agKeyHint").textContent = c.api_key_error
+    ? c.api_key_error
+    : (c.api_key_set ? `已保存 ${c.api_key_hint || ""}，留空保持不变` : "未保存");
+  $("#btnAgClearKey").classList.toggle("hidden", !c.api_key_set && !c.api_key_error);
   $("#agPreset").value = agMatchPreset(c.base_url);
   $("#agCliCmd").value = c.cli_cmd || "";
   $("#agMaxSteps").value = c.max_steps || 16;
@@ -3286,6 +3355,7 @@ function wireAgent() {
   $("#btnAgStop").addEventListener("click", agStop);
   $("#btnAgReset").addEventListener("click", agReset);
   $("#btnAgExport").addEventListener("click", agExport);
+  $("#btnAgClearSessions").addEventListener("click", agClearSessions);
   $("#btnAgQuick").addEventListener("click", agQuickOverview);
   $("#btnAgSettings").addEventListener("click", agentOpenSettings);
   $("#agBrain").addEventListener("click", agentOpenSettings);

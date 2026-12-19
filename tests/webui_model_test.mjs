@@ -1,7 +1,7 @@
 // 模型分析工作区界面实测：打开 → 自检 → 编辑另存（原文件不动）→ 字节补丁 → 试跑（默认关闭）
 // 先启动服务（vendor\python\python.exe run.py --no-browser），再执行：node tests\webui_model_test.mjs
 // 样例模型由本脚本临时生成（最小 GGUF / safetensors / 未知格式），不依赖任何外部文件。
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -91,6 +91,17 @@ const blobBytes = buildBlob();
 fs.writeFileSync(BLOB, blobBytes);
 
 const sha = (b) => crypto.createHash("sha256").update(b).digest("hex");
+
+// 上次异常退出可能留下无头 Edge 占着调试端口，新实例就绑不上端口、CDP 会连到旧页面
+function killStaleEdge() {
+  if (process.platform !== "win32") return;
+  try {
+    spawnSync("powershell", ["-NoProfile", "-Command",
+      `Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*takeapart_model_edge_*' -or $_.CommandLine -like '*--remote-debugging-port=${PORT}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+    ], { stdio: "ignore" });
+  } catch { /* ignore */ }
+}
+killStaleEdge();
 
 const edge = spawn(EDGE, [
   "--headless=new",
@@ -367,8 +378,22 @@ main().catch((e) => { console.error("MODEL WEBUI TEST FAILED:", e.message); proc
   .finally(async () => {
     try { ws?.close(); } catch {}
     await api("POST", "/api/model/testcfg", DEFAULT_CFG).catch(() => {});
-    edge.kill();
-    await new Promise((res) => { edge.once("exit", res); setTimeout(res, 5000); });
+    if (process.platform === "win32") {
+      // Edge 的启动器 PID 会先退出，只按 PID 杀不全；按本次独有的 profile 名匹配进程树
+      const tag = path.basename(PROFILE);
+      try {
+        spawnSync("powershell", ["-NoProfile", "-Command",
+          `Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*${tag}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+        ], { stdio: "ignore" });
+      } catch { /* ignore */ }
+      if (edge.pid) {
+        try { spawnSync("taskkill", ["/PID", String(edge.pid), "/T", "/F"], { stdio: "ignore" }); } catch { /* ignore */ }
+      }
+    } else {
+      edge.kill();
+      await new Promise((res) => { edge.once("exit", res); setTimeout(res, 5000); });
+    }
+    await sleep(500);
     for (const d of [PROFILE, FIX]) {
       // Edge 退出后仍可能短暂占用 profile 里的文件，重试几次即可
       try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); } catch { /* 留给系统清理 */ }

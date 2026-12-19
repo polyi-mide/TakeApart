@@ -2,6 +2,8 @@
 
 密文以 ``dpapi:`` 前缀的 base64 存在 data/config.json 中，只有同一 Windows
 账户能解密；非 Windows 或不支持的旧值原样返回，保持向后兼容。
+换了 Windows 用户/电脑后密文无法解密，``unprotect`` 抛 ``DecryptError``，
+由上层明确提示用户重新填写，而不是静默当成“未填写”。
 """
 
 import base64
@@ -10,14 +12,19 @@ import os
 PREFIX = "dpapi:"
 
 
+class DecryptError(RuntimeError):
+    """DPAPI 密文无法用当前 Windows 用户解开（换了用户/电脑或密文损坏）。"""
+
+
 def protect(text):
     text = str(text or "")
     if not text or text.startswith(PREFIX) or os.name != "nt":
         return text
     try:
         return PREFIX + base64.b64encode(_crypt(text, True)).decode("ascii")
-    except Exception:
-        return text
+    except Exception as e:
+        # 绝不退回到明文落盘
+        raise RuntimeError(f"API Key 加密失败（DPAPI）: {e}") from e
 
 
 def unprotect(text):
@@ -26,8 +33,8 @@ def unprotect(text):
         return text
     try:
         return _crypt(text[len(PREFIX):], False)
-    except Exception:
-        return ""
+    except Exception as e:
+        raise DecryptError("密钥无法解密（可能更换了 Windows 用户或电脑，或密文损坏），请重新填写 API Key") from e
 
 
 def _crypt(value, encrypt):

@@ -320,6 +320,7 @@
           <span>详情 / 字符串</span>
           <span id="fwTextInfo" class="dim small"></span>
           <span class="grow"></span>
+          <button id="btnFwReveal" class="ghost small hidden" title="凭据默认打码；展开明文需二次确认，明文只在本机界面显示">展开明文</button>
           <button id="btnFwSaveText" class="ghost small">导出文本</button>
         </div>
         <div id="fwText" class="code fwtext"></div>
@@ -530,6 +531,7 @@
         <button id="btnAgSettings" class="ghost small">大脑设置</button>
         <button id="btnAgQuick" class="ghost small" title="不调用大模型，直接跑内置剖析流程">快速剖析</button>
         <button id="btnAgExport" class="ghost small" title="把当前对话导出为 Markdown 到 data/reports">导出对话</button>
+        <button id="btnAgClearSessions" class="ghost small" title="删除 data/agent_sessions 下自动保存的历史对话记录（含工具结果，可能带样本敏感字符串）">清除历史记录</button>
         <button id="btnAgReset" class="ghost small">清空对话</button>
       </div>
     </div>

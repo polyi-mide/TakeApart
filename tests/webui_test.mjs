@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -26,6 +26,7 @@ function resolveBrowser() {
 }
 const EDGE = resolveBrowser();
 const PORT = 9231;
+const PORT_SRV = 8721;
 const TOKEN = (() => { try { return fs.readFileSync(path.join(ROOT, "data", "session.token"), "utf8").trim(); } catch { return ""; } })();
 const URL = "http://127.0.0.1:8721/?v=" + Date.now() + "&token=" + encodeURIComponent(TOKEN);
 const SAMPLE = path.join(ROOT, "samples", "keygenme.exe");
@@ -51,6 +52,17 @@ if (!fs.existsSync(FW_PKG)) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 上次异常退出可能留下无头 Edge 占着调试端口，新实例就绑不上端口、CDP 会连到旧页面
+function killStaleEdge() {
+  if (process.platform !== "win32") return;
+  try {
+    spawnSync("powershell", ["-NoProfile", "-Command",
+      `Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*takeapart_edge_*' -or $_.CommandLine -like '*--remote-debugging-port=${PORT}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+    ], { stdio: "ignore" });
+  } catch { /* ignore */ }
+}
+killStaleEdge();
 
 const edge = spawn(EDGE, [
   "--headless=new",
@@ -128,7 +140,8 @@ async function main() {
     } else if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
       errors.push("console.error: " + msg.params.args.map((a) => a.value ?? a.description).join(" "));
     } else if (msg.method === "Log.entryAdded" && msg.params?.entry?.level === "error") {
-      errors.push("log: " + msg.params.entry.text);
+      const e = msg.params.entry;
+      errors.push("log: " + e.text + (e.url ? " @ " + e.url : ""));
     } else if (msg.method === "Network.responseReceived" && (msg.params?.response?.status || 0) >= 400) {
       const r = msg.params.response;
       errors.push(`http ${r.status}: ${r.url}`);
@@ -144,11 +157,16 @@ async function main() {
     width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false,
   });
 
-  // 干净起步：上一轮测试可能让服务端保留已打开文件，刷新后会自动恢复静态视图
-  await fetch("http://127.0.0.1:8721/api/static/close", { method: "POST", headers: { "X-TakeApart-Token": TOKEN } }).catch(() => {});
+  // 干净起步：上一轮测试可能让服务端保留已打开文件或调试会话，刷新后会自动恢复静态视图
+  const cleanHeaders = { "X-TakeApart-Token": TOKEN };
+  await fetch(`http://127.0.0.1:${PORT_SRV}/api/static/close`, { method: "POST", headers: cleanHeaders }).catch(() => {});
+  await fetch(`http://127.0.0.1:${PORT_SRV}/api/debug/stop`, { method: "POST", headers: cleanHeaders }).catch(() => {});
   await send("Page.navigate", { url: URL });
   await sleep(1500);
   await waitFor(`document.querySelector('#filePath') !== null`, 20000, "index loaded");
+  const locSearch = await evaluate("location.search");
+  if (String(locSearch).includes("token=")) throw new Error("token still in URL after load: " + locSearch);
+  console.log("[1b] token stripped from URL:", locSearch);
   await shot("ui_welcome.png");
   console.log("[1] welcome page ok, title:", await evaluate("document.title"));
 
@@ -344,7 +362,8 @@ async function main() {
   fs.rmSync(FW_ROOT, { recursive: true, force: true });
   fs.mkdirSync(path.join(FW_ROOT, "etc", "init.d"), { recursive: true });
   fs.writeFileSync(path.join(FW_ROOT, "etc", "shadow"), "root::0:0:99999:7:::\n", "utf8");
-  fs.writeFileSync(path.join(FW_ROOT, "etc", "init.d", "rcS"), "#!/bin/sh\ntelnetd -l /bin/sh\n", "utf8");
+  fs.writeFileSync(path.join(FW_ROOT, "etc", "init.d", "rcS"),
+    "#!/bin/sh\ntelnetd -l /bin/sh\nPASSWORD=\"TopSecret123\"\n", "utf8");
   fs.writeFileSync(path.join(FW_ROOT, "etc", "hosts"), "127.0.0.1 localhost\n", "utf8");
   await evaluate(`(() => {
     document.querySelector('#fwPath').value = ${JSON.stringify(FW_ROOT)};
@@ -354,12 +373,34 @@ async function main() {
   await waitFor(`(document.querySelector('#fwText').textContent || '').includes('固件解包体检报告')`, 30000, "fw health report");
   const fwH = await evaluate(`({
     info: document.querySelector('#fwTextInfo').textContent.trim(),
-    text: (document.querySelector('#fwText').textContent || '').slice(0, 400),
+    text: (document.querySelector('#fwText').textContent || '').slice(0, 800),
+    revealHidden: document.querySelector('#btnFwReveal').classList.contains('hidden'),
   })`);
   if (!fwH.info.includes("体检") || !fwH.text.includes("telnetd") || !fwH.text.includes("口令为空")) {
     throw new Error("fw health unexpected: " + JSON.stringify(fwH));
   }
+  if (fwH.text.includes("TopSecret123") || !fwH.text.includes("已打码")) {
+    throw new Error("fw health credentials not masked by default: " + JSON.stringify(fwH));
+  }
+  if (fwH.revealHidden) throw new Error("reveal button should be visible when credentials are masked");
   console.log("    health:", fwH.info);
+  await evaluate(`(() => {
+    window.__lastConfirm = '';
+    window.confirm = (m) => { window.__lastConfirm = m; return true; };
+    document.querySelector('#btnFwReveal').click();
+    return true;
+  })()`);
+  await waitFor(`(document.querySelector('#fwText').textContent || '').includes('TopSecret123')`, 30000, "fw reveal");
+  const fwR = await evaluate(`({
+    confirmMsg: window.__lastConfirm,
+    text: (document.querySelector('#fwText').textContent || '').slice(0, 1200),
+    revealHidden: document.querySelector('#btnFwReveal').classList.contains('hidden'),
+  })`);
+  if (!fwR.text.includes("TopSecret123") || !fwR.revealHidden) {
+    throw new Error("fw reveal unexpected: " + JSON.stringify(fwR));
+  }
+  if (!String(fwR.confirmMsg).includes("明文")) throw new Error("reveal confirm prompt missing: " + fwR.confirmMsg);
+  console.log("    reveal: plaintext shown after confirm, button hidden");
 
   console.log("[7a] agent workspace quick analysis");
   await evaluate("document.querySelector('#wsbar button[data-ws=\"agent\"]').click()");
@@ -416,21 +457,24 @@ async function main() {
     throw new Error("pending summary unexpected: " + pdesc);
   }
   const pendRaw = await evaluate(`(() => {
-    S.agent.pending = { name: 'patch_bytes', args: { ea: '0x140001000', bytes: '90 90' }, ts: '12:00:00' };
+    S.agent.pending = { name: 'patch_bytes', args: { ea: '0x140001000', bytes: '90 90' }, ts: '12:00:00', reason: '写操作' };
     renderAgentPending();
     const card = document.querySelector('#agPendCard');
     const res = {
       visible: !card.classList.contains('hidden'),
       raw: (card.querySelector('.agraw pre') || {}).textContent || '',
       note: (card.querySelector('.agraw') || {}).textContent || '',
+      text: (card.textContent || ''),
       btns: !!document.querySelector('#btnAgAllow') && !!document.querySelector('#btnAgDeny'),
+      clearBtn: !!document.querySelector('#btnAgClearSessions'),
     };
     S.agent.pending = null;
     renderAgentPending();
     return res;
   })()`);
   if (!pendRaw.visible || !pendRaw.raw.includes('"ea": "0x140001000"') || !pendRaw.raw.includes('"bytes": "90 90"') ||
-      !pendRaw.note.includes("原始参数") || !pendRaw.btns) {
+      !pendRaw.note.includes("原始参数") || !pendRaw.btns || !pendRaw.text.includes("需要确认的原因：写操作") ||
+      !pendRaw.clearBtn) {
     throw new Error("approval card raw args unexpected: " + JSON.stringify(pendRaw));
   }
   const plabel = await evaluate("agToolLabel('decompile')");
@@ -453,6 +497,23 @@ async function main() {
 main().catch((e) => { console.error("WEBUI TEST FAILED:", e.message); process.exitCode = 1; })
   .finally(async () => {
     try { ws?.close(); } catch {}
-    edge.kill();
-    await sleep(300);
+    try {
+      await fetch(`http://127.0.0.1:${PORT_SRV}/api/debug/stop`, { method: "POST", headers: { "X-TakeApart-Token": TOKEN } });
+    } catch { /* ignore */ }
+    if (process.platform === "win32") {
+      // Edge 的启动器 PID 会先退出，只按 PID 杀不全；按本次独有的 profile 名匹配进程树
+      const tag = path.basename(PROFILE);
+      try {
+        spawnSync("powershell", ["-NoProfile", "-Command",
+          `Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object { $_.CommandLine -like '*${tag}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+        ], { stdio: "ignore" });
+      } catch { /* ignore */ }
+      if (edge.pid) {
+        try { spawnSync("taskkill", ["/PID", String(edge.pid), "/T", "/F"], { stdio: "ignore" }); } catch { /* ignore */ }
+      }
+    } else {
+      edge.kill();
+    }
+    await sleep(500);
+    try { fs.rmSync(PROFILE, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); } catch { /* ignore */ }
   });

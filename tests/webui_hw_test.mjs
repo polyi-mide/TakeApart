@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -43,6 +43,18 @@ const SHOT_MASKS = [[ROOT, "TakeApart"], [path.dirname(ROOT), ".."], [HW_DIR, "s
 fs.mkdirSync(DOCS, { recursive: true });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 上次异常退出可能留下无头 Edge 占着调试端口，新实例就绑不上端口、CDP 会连到旧页面
+function killStaleEdge() {
+  if (process.platform !== "win32") return;
+  try {
+    spawnSync("powershell", ["-NoProfile", "-Command",
+      `Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*takeapart_hw_edge_*' -or $_.CommandLine -like '*--remote-debugging-port=${PORT}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+    ], { stdio: "ignore" });
+  } catch { /* ignore */ }
+}
+killStaleEdge();
+
 const edge = spawn(EDGE, [
   "--headless=new",
   `--remote-debugging-port=${PORT}`,
@@ -114,7 +126,8 @@ async function main() {
     } else if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
       errors.push("console.error: " + msg.params.args.map((a) => a.value ?? a.description).join(" "));
     } else if (msg.method === "Log.entryAdded" && msg.params?.entry?.level === "error") {
-      errors.push("log: " + msg.params.entry.text);
+      const e = msg.params.entry;
+      errors.push("log: " + e.text + (e.url ? " @ " + e.url : ""));
     }
   };
 
@@ -276,6 +289,20 @@ async function main() {
 main().catch((e) => { console.error("HARDWARE WEBUI TEST FAILED:", e.message); process.exitCode = 1; })
   .finally(async () => {
     try { ws?.close(); } catch {}
-    edge.kill();
-    await sleep(300);
+    if (process.platform === "win32") {
+      // Edge 的启动器 PID 会先退出，只按 PID 杀不全；按本次独有的 profile 名匹配进程树
+      const tag = path.basename(PROFILE);
+      try {
+        spawnSync("powershell", ["-NoProfile", "-Command",
+          `Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" | Where-Object { $_.CommandLine -like '*${tag}*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`,
+        ], { stdio: "ignore" });
+      } catch { /* ignore */ }
+      if (edge.pid) {
+        try { spawnSync("taskkill", ["/PID", String(edge.pid), "/T", "/F"], { stdio: "ignore" }); } catch { /* ignore */ }
+      }
+    } else {
+      edge.kill();
+    }
+    await sleep(500);
+    try { fs.rmSync(PROFILE, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* 留给系统清理 */ }
   });
