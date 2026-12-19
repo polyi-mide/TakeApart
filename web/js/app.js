@@ -58,6 +58,7 @@ const S = {
   hw: {
     state: null, busy: false, zoom: 1, mode: "vector",
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
+    tool: "", pending: null, markers: [], measures: [], activeMark: null, annPath: null,
   },
   openBusy: false,
   polling: false,
@@ -1803,7 +1804,18 @@ function wireEvents() {
       e.preventDefault(); $("#gotoAddr").focus(); $("#gotoAddr").select();
       return;
     }
+    if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "m" && S.ws === "hardware" && S.hw.state) {
+      e.preventDefault();
+      hwSetTool("measure");
+      return;
+    }
     if (typing) return;
+    if (e.key === "Escape" && S.ws === "hardware" && (S.hw.tool || S.hw.pending)) {
+      e.preventDefault();
+      hwSetTool("");
+      $("#hwStatusLine").textContent = "已退出标记 / 测量模式";
+      return;
+    }
     if (e.key === "F5") { e.preventDefault(); $("#btnDbgRun").click(); }
     if (e.key === "F9") { e.preventDefault(); setBreakpointAtSelection(); }
     if (e.key === "F10") { e.preventDefault(); $("#btnDbgStepOver").click(); }
@@ -2012,6 +2024,7 @@ async function openHardware(path) {
 }
 
 async function hwRenderAll(st) {
+  hwSyncAnnotations(st);
   const chip = $("#hwKindChip");
   chip.className = "chip ok";
   chip.textContent = hwKindLabel(st.kind) + " · " + fmtSize(st.size || 0);
@@ -2022,11 +2035,15 @@ async function hwRenderAll(st) {
   $("#hwStatusLine").textContent = (st.warnings && st.warnings.length)
     ? "提示：" + st.warnings.join("；")
     : hwMetaLine(st);
+  const canAnnotate = !!(st.has_svg && st.kind !== "project");
+  $("#btnHwMark").disabled = !canAnnotate;
+  $("#btnHwMeasure").disabled = !canAnnotate;
   $("#btnHwPreview").classList.toggle("hidden", !st.has_preview);
   $("#btnHwVector").classList.toggle("hidden", !st.has_svg);
   hwRenderLayers();
   hwRenderComps();
   hwRenderNets();
+  hwRenderMarks();
   hwRenderStats("#hwStats");
   hwRenderStats("#hwQuickStats");
   hwClearSelection(true);
@@ -2071,6 +2088,7 @@ async function hwLoadSvg() {
   const vp = $("#hwViewport");
   vp.innerHTML = text;
   hwApplyLayerVisibility();
+  hwRenderOverlay();
 }
 
 function hwResetPreviewSrc() {
@@ -2113,7 +2131,7 @@ function hwApplyLayerVisibility() {
 
 function hwSetTab(name) {
   $$("#hwTabs button").forEach((b) => b.classList.toggle("active", b.dataset.hwtab === name));
-  const map = { layers: "hwPaneLayers", comps: "hwPaneComps", nets: "hwPaneNets", stats: "hwPaneStats" };
+  const map = { layers: "hwPaneLayers", comps: "hwPaneComps", nets: "hwPaneNets", marks: "hwPaneMarks", stats: "hwPaneStats" };
   $$("#wsHardware .pane").forEach((p) => p.classList.remove("active"));
   const el = $("#" + (map[name] || "hwPaneLayers"));
   if (el) el.classList.add("active");
@@ -2131,11 +2149,13 @@ function hwRenderLayers() {
     const id = String(l.id);
     const on = !S.hw.hiddenLayers.has(id);
     const cnt = counts[id] || 0;
-    return `<div class="hwlayerrow${S.hw.activeLayer === l.id ? " active" : ""}" data-hw-layer="${l.id}" title="${esc(l.kind || "")}">
+    const shown = cnt > 0 ? cnt : (l.used ? "•" : "0");
+    const tip = `${l.kind || ""}${l.used ? " · 已使用" : " · 未使用"}${cnt ? " · 已解析 " + cnt + " 个图元" : ""}`;
+    return `<div class="hwlayerrow${S.hw.activeLayer === l.id ? " active" : ""}" data-hw-layer="${l.id}" title="${esc(tip)}">
       <input type="checkbox" data-hw-layercb="${l.id}" ${on ? "checked" : ""}>
       <span class="hwswatch" style="background:${esc(l.color || "#888")}"></span>
       <span class="lname">${esc(l.name || ("Layer " + l.id))}</span>
-      <span class="lcount">${cnt}</span>
+      <span class="lcount">${shown}</span>
     </div>`;
   }).join("") || `<div class="panehint">${(st.layers || []).length ? "没有匹配的图层" : "该文件没有 PCB 图层"}</div>`;
 }
@@ -2215,6 +2235,291 @@ function hwRenderStats(sel) {
     (warns.length ? warns.map((w) =>
       `<div class="hsrow"><span class="k warn">提示</span><span class="v warn">${esc(w)}</span></div>`).join("") : "");
   box.innerHTML = html || `<div class="panehint">没有统计数据</div>`;
+}
+
+function hwSvg() {
+  return $("#hwViewport").querySelector("svg");
+}
+
+function hwSvgToBoard(svg, x, y) {
+  const mode = svg.dataset.coord || "none";
+  if (mode === "board") {
+    const minx = parseFloat(svg.dataset.minX || "0") || 0;
+    const maxy = parseFloat(svg.dataset.maxY || "0") || 0;
+    return { x: x + minx, y: maxy - y };
+  }
+  if (mode === "sch") {
+    const h = parseFloat(svg.dataset.sheetH || "0") || 0;
+    return { x: x, y: h - y };
+  }
+  return { x: x, y: y };
+}
+
+function hwBoardToSvg(svg, x, y) {
+  const mode = svg.dataset.coord || "none";
+  if (mode === "board") {
+    const minx = parseFloat(svg.dataset.minX || "0") || 0;
+    const maxy = parseFloat(svg.dataset.maxY || "0") || 0;
+    return { x: x - minx, y: maxy - y };
+  }
+  if (mode === "sch") {
+    const h = parseFloat(svg.dataset.sheetH || "0") || 0;
+    return { x: x, y: h - y };
+  }
+  return { x: x, y: y };
+}
+
+function hwClientToBoard(evt) {
+  const svg = hwSvg();
+  if (!svg) return null;
+  const ctm = svg.getScreenCTM();
+  if (!ctm) return null;
+  const pt = svg.createSVGPoint();
+  pt.x = evt.clientX;
+  pt.y = evt.clientY;
+  const p = pt.matrixTransform(ctm.inverse());
+  return hwSvgToBoard(svg, p.x, p.y);
+}
+
+function hwMarksKey(path) {
+  return "takeapart.hw.marks:" + String(path || "").toLowerCase();
+}
+
+function hwLoadMarks(path) {
+  try {
+    const raw = localStorage.getItem(hwMarksKey(path));
+    const arr = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(arr)) return [];
+    const out = [];
+    for (const m of arr) {
+      const x = Number(m && m.x);
+      const y = Number(m && m.y);
+      if (Number.isFinite(x) && Number.isFinite(y)) out.push({ n: out.length + 1, x, y });
+    }
+    return out;
+  } catch (e) {
+    return [];
+  }
+}
+
+function hwSaveMarks() {
+  if (!S.hw.state) return;
+  try {
+    localStorage.setItem(hwMarksKey(S.hw.state.path), JSON.stringify(S.hw.markers));
+  } catch (e) { /* 隐私模式/配额不足时忽略 */ }
+}
+
+function hwResetTool() {
+  S.hw.tool = "";
+  S.hw.pending = null;
+  const stage = $("#hwStage");
+  if (stage) stage.classList.remove("hwtool");
+  const markBtn = $("#btnHwMark");
+  const measBtn = $("#btnHwMeasure");
+  if (markBtn) markBtn.classList.remove("active");
+  if (measBtn) measBtn.classList.remove("active");
+}
+
+function hwSyncAnnotations(st) {
+  if (S.hw.annPath === st.path) return;
+  S.hw.annPath = st.path || "";
+  S.hw.markers = hwLoadMarks(st.path);
+  S.hw.measures = [];
+  S.hw.activeMark = null;
+  hwResetTool();
+}
+
+function hwEnsureVector() {
+  const st = S.hw.state;
+  if (!st || !st.has_svg) {
+    toast("当前文件只有位图预览，无法标记/测量", "error", 4000);
+    return false;
+  }
+  const svg = hwSvg();
+  if (!svg || (svg.dataset.coord || "none") === "none") {
+    toast("当前视图缺少坐标信息，无法标记/测量", "error", 4000);
+    return false;
+  }
+  if (S.hw.mode !== "vector") {
+    S.hw.mode = "vector";
+    hwShowMode();
+  }
+  return true;
+}
+
+function hwSetTool(tool) {
+  const next = S.hw.tool === tool ? "" : tool;
+  if (next && !hwEnsureVector()) return;
+  S.hw.tool = next;
+  S.hw.pending = null;
+  const stage = $("#hwStage");
+  if (stage) stage.classList.toggle("hwtool", !!next);
+  const markBtn = $("#btnHwMark");
+  const measBtn = $("#btnHwMeasure");
+  if (markBtn) markBtn.classList.toggle("active", next === "mark");
+  if (measBtn) measBtn.classList.toggle("active", next === "measure");
+  if (next === "mark") {
+    $("#hwStatusLine").textContent = "标记模式：单击放置编号标记（Esc 退出）";
+  } else if (next === "measure") {
+    $("#hwStatusLine").textContent = "测量模式：依次单击两点（Ctrl+M / Esc 退出）";
+  } else if (S.hw.state) {
+    const w = S.hw.state.warnings || [];
+    $("#hwStatusLine").textContent = w.length ? "提示：" + w.join("；") : hwMetaLine(S.hw.state);
+  }
+  hwRenderOverlay();
+}
+
+function hwRenderOverlay() {
+  const svg = hwSvg();
+  if (!svg) return;
+  let layer = svg.querySelector("#hwOverlay");
+  if (!layer) {
+    layer = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    layer.setAttribute("id", "hwOverlay");
+    svg.appendChild(layer);
+  }
+  const vb = svg.viewBox && svg.viewBox.baseVal ? svg.viewBox.baseVal : { width: 100, height: 100 };
+  const span = Math.max(1, vb.width || 100, vb.height || 100);
+  const zoom = Math.max(0.25, Math.min(8, S.hw.zoom || 1));
+  const r = Math.max(0.12, (span * 0.009) / zoom);
+  const fs = Math.max(0.5, (span * 0.017) / zoom);
+  const parts = [];
+  for (const m of S.hw.markers) {
+    const p = hwBoardToSvg(svg, m.x, m.y);
+    parts.push(`<g class="hwmark${S.hw.activeMark === m.n ? " sel" : ""}" data-hw-mark="${m.n}">` +
+      `<circle cx="${p.x.toFixed(3)}" cy="${p.y.toFixed(3)}" r="${r.toFixed(3)}"/>` +
+      `<text x="${p.x.toFixed(3)}" y="${p.y.toFixed(3)}" font-size="${fs.toFixed(3)}" ` +
+      `dominant-baseline="central" text-anchor="middle">${m.n}</text></g>`);
+  }
+  for (const m of S.hw.measures) {
+    const a = hwBoardToSvg(svg, m.x1, m.y1);
+    const b = hwBoardToSvg(svg, m.x2, m.y2);
+    const mx = (a.x + b.x) / 2;
+    const my = (a.y + b.y) / 2 - r * 1.2;
+    parts.push(`<g class="hwmeasure">` +
+      `<line x1="${a.x.toFixed(3)}" y1="${a.y.toFixed(3)}" x2="${b.x.toFixed(3)}" y2="${b.y.toFixed(3)}"/>` +
+      `<circle class="pt" cx="${a.x.toFixed(3)}" cy="${a.y.toFixed(3)}" r="${(r * 0.5).toFixed(3)}"/>` +
+      `<circle class="pt" cx="${b.x.toFixed(3)}" cy="${b.y.toFixed(3)}" r="${(r * 0.5).toFixed(3)}"/>` +
+      `<text class="tm" x="${mx.toFixed(3)}" y="${my.toFixed(3)}" font-size="${fs.toFixed(3)}" ` +
+      `text-anchor="middle">#${m.n} ${m.label}</text></g>`);
+  }
+  if (S.hw.pending) {
+    const p = hwBoardToSvg(svg, S.hw.pending.x, S.hw.pending.y);
+    parts.push(`<circle class="hwpending" cx="${p.x.toFixed(3)}" cy="${p.y.toFixed(3)}" ` +
+      `r="${(r * 1.8).toFixed(3)}"/>`);
+  }
+  layer.innerHTML = parts.join("");
+}
+
+function hwRenderMarks() {
+  const box = $("#hwMarks");
+  if (!box) return;
+  const marks = S.hw.markers || [];
+  const measures = S.hw.measures || [];
+  const rows = [];
+  for (const m of marks) {
+    rows.push(`<div class="hwitem${S.hw.activeMark === m.n ? " active" : ""}" data-hw-mark="${m.n}">
+      <span class="hwname">#${m.n} <span class="dim">${m.x.toFixed(2)}, ${m.y.toFixed(2)} mm</span></span>
+      <button class="ghost small hwdel" data-hw-markdel="${m.n}" title="删除标记">×</button>
+    </div>`);
+  }
+  for (const m of measures) {
+    rows.push(`<div class="hwitem" data-hw-measure="${m.n}">
+      <span class="hwname">长度 #${m.n} <span class="dim">${m.label}</span></span>
+      <button class="ghost small hwdel" data-hw-measuredel="${m.n}" title="删除测量">×</button>
+    </div>`);
+  }
+  box.innerHTML = rows.join("") ||
+    `<div class="panehint">还没有标记。点上方“标记”后在图上单击放置；Ctrl+M 测量两点距离。</div>`;
+  const cnt = $("#hwMarkCount");
+  if (cnt) cnt.textContent = `${marks.length} 个标记 · ${measures.length} 条测量`;
+}
+
+function hwToolClick(b) {
+  if (S.hw.tool === "mark") {
+    const n = S.hw.markers.reduce((v, m) => Math.max(v, m.n), 0) + 1;
+    S.hw.markers.push({ n, x: b.x, y: b.y });
+    S.hw.activeMark = n;
+    hwSaveMarks();
+    hwRenderOverlay();
+    hwRenderMarks();
+    $("#hwStatusLine").textContent =
+      `已添加标记 #${n}：${b.x.toFixed(2)}, ${b.y.toFixed(2)} mm（Esc 退出标记模式）`;
+    return;
+  }
+  if (S.hw.tool === "measure") {
+    if (!S.hw.pending) {
+      S.hw.pending = { x: b.x, y: b.y };
+      hwRenderOverlay();
+      $("#hwStatusLine").textContent = "已选第一点：再单击第二点完成测量（Esc 取消）";
+      return;
+    }
+    const p = S.hw.pending;
+    S.hw.pending = null;
+    const dist = Math.hypot(b.x - p.x, b.y - p.y);
+    if (dist < 0.001) {
+      hwRenderOverlay();
+      return;
+    }
+    const n = S.hw.measures.reduce((v, m) => Math.max(v, m.n), 0) + 1;
+    S.hw.measures.push({
+      n, x1: p.x, y1: p.y, x2: b.x, y2: b.y,
+      label: `${dist.toFixed(2)} mm`,
+    });
+    hwRenderOverlay();
+    hwRenderMarks();
+    $("#hwStatusLine").textContent =
+      `测量 #${n}：${dist.toFixed(3)} mm（${(dist / 0.0254).toFixed(1)} mil）`;
+  }
+}
+
+function hwSelectMark(n) {
+  S.hw.activeMark = n;
+  hwRenderOverlay();
+  hwRenderMarks();
+  const m = (S.hw.markers || []).find((x) => x.n === n);
+  if (!m) return;
+  $("#hwSelection").className = "hwselection";
+  $("#hwSelection").innerHTML =
+    `<div><span class="k">标记：</span><span class="v">#${m.n}</span></div>` +
+    `<div><span class="k">坐标：</span><span class="v">${m.x.toFixed(3)} , ${m.y.toFixed(3)} mm</span></div>` +
+    `<div class="dim small">标记按文件保存在本机；“清除全部”可一次删除</div>`;
+}
+
+function hwSelectMeasure(n) {
+  const m = (S.hw.measures || []).find((x) => x.n === n);
+  if (!m) return;
+  $("#hwSelection").className = "hwselection";
+  $("#hwSelection").innerHTML =
+    `<div><span class="k">测量：</span><span class="v">#${m.n}</span></div>` +
+    `<div><span class="k">起点：</span><span class="v">${m.x1.toFixed(3)} , ${m.y1.toFixed(3)} mm</span></div>` +
+    `<div><span class="k">终点：</span><span class="v">${m.x2.toFixed(3)} , ${m.y2.toFixed(3)} mm</span></div>` +
+    `<div><span class="k">距离：</span><span class="v">${m.label}（${(Math.hypot(m.x2 - m.x1, m.y2 - m.y1) / 0.0254).toFixed(1)} mil）</span></div>`;
+}
+
+function hwDeleteMark(n) {
+  S.hw.markers = (S.hw.markers || []).filter((m) => m.n !== n);
+  if (S.hw.activeMark === n) S.hw.activeMark = null;
+  hwSaveMarks();
+  hwRenderOverlay();
+  hwRenderMarks();
+}
+
+function hwDeleteMeasure(n) {
+  S.hw.measures = (S.hw.measures || []).filter((m) => m.n !== n);
+  hwRenderOverlay();
+  hwRenderMarks();
+}
+
+function hwClearMarks() {
+  S.hw.markers = [];
+  S.hw.measures = [];
+  S.hw.activeMark = null;
+  S.hw.pending = null;
+  hwSaveMarks();
+  hwRenderOverlay();
+  hwRenderMarks();
+  $("#hwStatusLine").textContent = "已清除全部标记与测量";
 }
 
 function hwClearSvgHighlight() {
@@ -2333,6 +2638,7 @@ function hwApplyZoom() {
   vp.style.height = `${z * 100}%`;
   const btn = $("#btnHwZoomReset");
   if (btn) btn.textContent = `${Math.round(z * 100)}%`;
+  hwRenderOverlay();
 }
 
 function hwSetZoom(z) {
@@ -2362,6 +2668,11 @@ async function hwClose() {
   S.hw.state = null;
   S.hw.zoom = 1;
   S.hw.hiddenLayers = new Set();
+  S.hw.annPath = null;
+  S.hw.markers = [];
+  S.hw.measures = [];
+  S.hw.activeMark = null;
+  hwResetTool();
   hwClearSelection(true);
   $("#hwKindChip").className = "chip gray";
   $("#hwKindChip").textContent = "未打开";
@@ -2369,6 +2680,8 @@ async function hwClose() {
   $("#hwLayers").innerHTML = "";
   $("#hwComps").innerHTML = "";
   $("#hwNets").innerHTML = "";
+  $("#hwMarks").innerHTML = "";
+  $("#hwMarkCount").textContent = "";
   $("#hwCompCount").textContent = "";
   $("#hwNetCount").textContent = "";
   $("#hwStats").innerHTML = "";
@@ -2380,6 +2693,8 @@ async function hwClose() {
   $("#hwPreviewImg").classList.add("hidden");
   $("#btnHwPreview").classList.add("hidden");
   $("#btnHwVector").classList.add("hidden");
+  $("#btnHwMark").disabled = true;
+  $("#btnHwMeasure").disabled = true;
   $("#hwEmpty").classList.remove("hidden");
   $("#hwEmpty").innerHTML = '<div class="hwemptytitle">打开 Altium 硬件文件</div>' +
     '<div>支持 .SchDoc 原理图 / .PcbDoc PCB / .PcbLib 封装库 / .PrjPcb 工程</div>' +
@@ -2422,6 +2737,17 @@ function wireHardware() {
     const row = e.target.closest("[data-hw-net]");
     if (row) hwSelectNet(row.dataset.hwNet);
   });
+  $("#hwMarks").addEventListener("click", (e) => {
+    const delMark = e.target.closest("[data-hw-markdel]");
+    if (delMark) { hwDeleteMark(Number(delMark.dataset.hwMarkdel)); return; }
+    const delMeas = e.target.closest("[data-hw-measuredel]");
+    if (delMeas) { hwDeleteMeasure(Number(delMeas.dataset.hwMeasuredel)); return; }
+    const markRow = e.target.closest("[data-hw-mark]");
+    if (markRow) { hwSelectMark(Number(markRow.dataset.hwMark)); return; }
+    const measRow = e.target.closest("[data-hw-measure]");
+    if (measRow) hwSelectMeasure(Number(measRow.dataset.hwMeasure));
+  });
+  $("#btnHwMarkClear").addEventListener("click", hwClearMarks);
   $("#btnHwAllLayers").addEventListener("click", () => {
     S.hw.hiddenLayers.clear();
     hwApplyLayerVisibility();
@@ -2437,6 +2763,8 @@ function wireHardware() {
 
   $("#btnHwPreview").addEventListener("click", () => { S.hw.mode = "preview"; hwShowMode(); });
   $("#btnHwVector").addEventListener("click", () => { S.hw.mode = "vector"; hwShowMode(); });
+  $("#btnHwMark").addEventListener("click", () => hwSetTool("mark"));
+  $("#btnHwMeasure").addEventListener("click", () => hwSetTool("measure"));
   $("#btnHwFit").addEventListener("click", () => { S.hw.zoom = 1; hwApplyZoom(); });
   $("#btnHwZoomIn").addEventListener("click", () => hwSetZoom(S.hw.zoom * 1.25));
   $("#btnHwZoomOut").addEventListener("click", () => hwSetZoom(S.hw.zoom / 1.25));
@@ -2444,6 +2772,12 @@ function wireHardware() {
 
   $("#hwStage").addEventListener("click", (e) => {
     if (!S.hw.state) return;
+    const mk = e.target.closest("[data-hw-mark]");
+    if (mk && mk.closest("svg")) { hwSelectMark(Number(mk.getAttribute("data-hw-mark"))); return; }
+    if (S.hw.tool) {
+      const b = hwClientToBoard(e);
+      if (b) { hwToolClick(b); return; }
+    }
     const comp = e.target.closest("[data-comp]");
     if (comp && comp.getAttribute("data-comp")) { hwSelectComp(comp.getAttribute("data-comp")); return; }
     const net = e.target.closest("[data-net]");
@@ -2451,9 +2785,20 @@ function wireHardware() {
     hwClearSelection(false);
   });
   $("#hwStage").addEventListener("wheel", (e) => {
-    if (!e.ctrlKey || !S.hw.state) return;
-    e.preventDefault();
-    hwSetZoom(S.hw.zoom * (e.deltaY < 0 ? 1.12 : 0.89));
+    if (!S.hw.state) return;
+    if (e.ctrlKey) {
+      e.preventDefault();
+      hwSetZoom(S.hw.zoom * (e.deltaY < 0 ? 1.12 : 0.89));
+      return;
+    }
+    if (e.shiftKey) {
+      const stage = $("#hwStage");
+      if (stage.scrollWidth > stage.clientWidth + 1) {
+        e.preventDefault();
+        const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        stage.scrollLeft += delta;
+      }
+    }
   }, { passive: false });
 }
 

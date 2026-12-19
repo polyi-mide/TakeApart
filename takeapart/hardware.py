@@ -52,6 +52,20 @@ DEFAULT_LAYER_NAMES = {
     39: "Internal Plane 1", 56: "Keep-Out Layer", 73: "Drill Drawing",
     74: "Multi-Layer",
 }
+for _lid in range(2, 32):
+    DEFAULT_LAYER_NAMES.setdefault(_lid, "Mid-Layer %d" % (_lid - 1))
+for _lid in range(39, 55):
+    DEFAULT_LAYER_NAMES.setdefault(_lid, "Internal Plane %d" % (_lid - 38))
+for _lid in range(57, 73):
+    DEFAULT_LAYER_NAMES.setdefault(_lid, "Mechanical %d" % (_lid - 56))
+del _lid
+
+# V9_CACHE_LAYER*_LAYERID 的编码：高 16 位是层类别，低字节是类别内序号
+V9_SYSTEM_LAYERS = {
+    0x06: 33, 0x07: 34, 0x08: 35, 0x09: 36, 0x0A: 37, 0x0B: 38,
+    0x0C: 55, 0x0D: 56, 0x0E: 73, 0x0F: 74, 0x10: 75, 0x11: 76,
+    0x12: 77, 0x13: 78, 0x14: 79, 0x15: 80, 0x16: 81, 0x17: 82,
+}
 
 
 def _u8(data, off, default=0):
@@ -181,13 +195,6 @@ def _type_records(data, wanted=None):
         guard += 1
 
 
-def _layer_name(board_props, layer_id):
-    name = board_props.get("LAYER%dNAME" % layer_id, "")
-    if name:
-        return name
-    return DEFAULT_LAYER_NAMES.get(layer_id, "Layer %d" % layer_id)
-
-
 def _layer_kind(layer_id):
     kind = PCB_LAYER_KINDS.get(layer_id)
     if kind:
@@ -198,6 +205,8 @@ def _layer_kind(layer_id):
         return "plane"
     if 57 <= layer_id <= 72:
         return "mechanical"
+    if 75 <= layer_id <= 82:
+        return "system"
     return "other"
 
 
@@ -211,6 +220,80 @@ def _layer_color(layer_id):
     if 57 <= layer_id <= 72:
         return "#7d8b8f"
     return "#9aa4a8"
+
+
+def _v9_layer_id(raw):
+    try:
+        v = int(str(raw).strip(), 0)
+    except Exception:
+        return 0
+    kind = (v >> 16) & 0xFF
+    low = v & 0xFF
+    if kind == 0x00:
+        if low == 0xFF:
+            return 32
+        return low if 1 <= low <= 31 else 0
+    if kind == 0x01:
+        return 38 + low if 1 <= low <= 16 else 0
+    if kind == 0x02:
+        # 机械 17-32 没有 1-82 内的标准槽位，暂不纳入图层栏
+        return 56 + low if 1 <= low <= 16 else 0
+    if kind == 0x03:
+        return V9_SYSTEM_LAYERS.get(low, 0)
+    # 0x04 是介质层，不是可显示的设计层
+    return 0
+
+
+def _v9_layers(board_props):
+    """读取 Board6 的 V9_CACHE_LAYER*：Altium 自己的完整图层清单。"""
+    out = {}
+    for idx in range(512):
+        if ("V9_CACHE_LAYER%d_ID" % idx) not in board_props:
+            break
+        lid = _v9_layer_id(board_props.get("V9_CACHE_LAYER%d_LAYERID" % idx))
+        if not lid or lid in out:
+            continue
+        out[lid] = {
+            "id": lid,
+            "name": board_props.get("V9_CACHE_LAYER%d_NAME" % idx, ""),
+            "used": str(board_props.get("V9_CACHE_LAYER%d_USEDBYPRIMS" % idx, "")
+                        ).strip().upper() == "TRUE",
+            "mech": str(board_props.get("V9_CACHE_LAYER%d_MECHENABLED" % idx, "")
+                        ).strip().upper() == "TRUE",
+        }
+    return out
+
+
+def _copper_stack(board_props):
+    """按 LAYERnNEXT 邻接表还原铜层顺序，例如 [1, 2, 3, 4, 5, 32]。"""
+    try:
+        if int(str(board_props.get("LAYER1PREV", "0")).strip()) != 0:
+            return []
+    except Exception:
+        return []
+    order = []
+    seen = set()
+    lid = 1
+    while 1 <= lid <= 32 and lid not in seen and len(order) < 32:
+        order.append(lid)
+        seen.add(lid)
+        try:
+            nxt = int(str(board_props.get("LAYER%dNEXT" % lid, "0")).strip())
+        except Exception:
+            nxt = 0
+        if nxt == 32:
+            order.append(32)
+            break
+        if not 1 <= nxt <= 31:
+            break
+        lid = nxt
+    return order if len(order) >= 2 else []
+
+
+def _mech_enabled(board_props, layer_id, cached):
+    if cached and cached.get("mech"):
+        return True
+    return str(board_props.get("LAYER%dMECHENABLED" % layer_id, "")).strip().upper() == "TRUE"
 
 
 def _arc_points(cx, cy, r, start, end, steps=24):
@@ -461,9 +544,11 @@ class HardwareEngine:
         return self.state()
 
     def state(self):
-        if not self.path:
+        # 读取时先取快照：/api/hw/close 可能并发把 path 清空
+        path = self.path
+        if not path:
             return {"open": False}
-        m = self.model
+        m = self.model or {}
         outline = m.get("outline", [])
         if isinstance(outline, list):
             outline = outline[:20000]
@@ -479,10 +564,10 @@ class HardwareEngine:
                     layer_counts[lid] = layer_counts.get(lid, 0) + 1
         return {
             "open": True,
-            "path": self.path,
-            "name": os.path.basename(self.path),
+            "path": path,
+            "name": os.path.basename(path),
             "kind": m.get("kind", self.kind),
-            "size": os.path.getsize(self.path) if os.path.exists(self.path) else 0,
+            "size": os.path.getsize(path) if os.path.exists(path) else 0,
             "summary": m.get("summary", {}),
             "layers": m.get("layers", []),
             "components": m.get("components", [])[:4000],
@@ -499,16 +584,16 @@ class HardwareEngine:
         }
 
     def svg(self):
-        if not self.path:
+        text = self.svg_text
+        if not self.path or not text:
             raise RuntimeError("尚未打开硬件文件")
-        return self.svg_text
+        return text
 
     def preview(self):
-        if not self.path:
-            raise RuntimeError("尚未打开硬件文件")
-        if not self.preview_png:
+        data = self.preview_png
+        if not self.path or not data:
             raise RuntimeError("该文件没有内嵌原理图预览")
-        return self.preview_png
+        return data
 
     # ------------------------------------------------------------------ PCB
     def _load_pcb(self, path, ole):
@@ -593,17 +678,65 @@ class HardwareEngine:
         }
 
     def _pcb_layers(self, board_props, prims):
-        used = set()
+        counts = {}
         for p in prims:
             lid = p.get("layer", 0)
             if isinstance(lid, int) and lid > 0:
-                used.add(lid)
-        used.update({1, 32, 33, 34})
+                counts[lid] = counts.get(lid, 0) + 1
+        cache = _v9_layers(board_props)
+        stack = _copper_stack(board_props)
+        keep = []
+
+        def add(lid):
+            if lid and 1 <= lid <= 82 and lid not in keep:
+                keep.append(lid)
+
+        # 铜层：层栈顺序优先，其次是带图元但不在栈里的层
+        for lid in stack:
+            add(lid)
+        for lid in range(1, 33):
+            if counts.get(lid):
+                add(lid)
+        # 丝印/阻焊/助焊/钻孔属于标准层，即使没有图元也应在图层栏出现
+        for lid in (33, 34, 35, 36, 37, 38, 55, 56, 73, 74):
+            add(lid)
+        # 内电层：有图元或 Altium 标记为已使用
+        for lid in range(39, 55):
+            d = cache.get(lid)
+            if counts.get(lid) or (d and d.get("used")):
+                add(lid)
+        # 机械层：启用或有图元
+        for lid in range(57, 73):
+            d = cache.get(lid)
+            if counts.get(lid) or _mech_enabled(board_props, lid, d) or (d and d.get("used")):
+                add(lid)
+
+        stack_pos = {lid: i for i, lid in enumerate(stack)}
+
+        def sort_key(lid):
+            if lid in stack_pos:
+                return (0, stack_pos[lid])
+            if 1 <= lid <= 32:
+                return (0, 100 + lid)
+            if 39 <= lid <= 54:
+                return (1, lid)
+            if 33 <= lid <= 38:
+                return (2, lid)
+            if 55 <= lid <= 56:
+                return (3, lid)
+            if 57 <= lid <= 72:
+                return (4, lid)
+            return (5, lid)
+
         out = []
-        for lid in sorted(used, key=lambda x: (x not in (1, 32, 33, 34), x)):
+        for lid in sorted(keep, key=sort_key):
+            d = cache.get(lid) or {}
+            name = (d.get("name") or board_props.get("LAYER%dNAME" % lid)
+                    or DEFAULT_LAYER_NAMES.get(lid) or "Layer %d" % lid)
             out.append({
-                "id": lid, "name": _layer_name(board_props, lid),
+                "id": lid, "name": name,
                 "kind": _layer_kind(lid), "color": _layer_color(lid),
+                "used": bool(counts.get(lid) or d.get("used")),
             })
         return out
 
@@ -914,6 +1047,9 @@ def _layer_id_by_name(board_props, name):
     m = re.match(r"MID(?:-LAYER)?\s*(\d+)", s)
     if m:
         return int(m.group(1)) + 1
+    m = re.match(r"INTERNAL\s*PLANE\s*(\d+)", s)
+    if m:
+        return int(m.group(1)) + 38
     m = re.match(r"MECHANICAL\s*(\d+)", s)
     if m:
         return int(m.group(1)) + 56
@@ -996,7 +1132,8 @@ def _render_pcb(m):
     layers = m["layers"]
     out = []
     out.append('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %.3f %.3f" '
-               'preserveAspectRatio="xMidYMid meet" class="hwsvg">' % (w, h))
+               'preserveAspectRatio="xMidYMid meet" class="hwsvg" data-coord="board" '
+               'data-min-x="%.4f" data-max-y="%.4f">' % (w, h, minx, maxy))
     out.append('<defs><clipPath id="boardClip"><path d="%s" fill-rule="evenodd"/></clipPath></defs>' %
                _poly_path(m.get("contours") or [m.get("outline") or []], X, Y))
     out.append('<style>'
@@ -1336,7 +1473,8 @@ def _render_sch(w, h, components, wires, labels, texts, sheet_props, bbox=None):
     else:
         vx, vy, vw, vh = 0.0, 0.0, w, h
     out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="%.3f %.3f %.3f %.3f" '
-           'preserveAspectRatio="xMidYMid meet" class="hwsvg">' % (vx, vy, vw, vh)]
+           'preserveAspectRatio="xMidYMid meet" class="hwsvg" data-coord="sch" '
+           'data-sheet-h="%.3f">' % (vx, vy, vw, vh, h)]
     out.append('<defs><pattern id="hwgrid" width="2.54" height="2.54" patternUnits="userSpaceOnUse">'
                '<path d="M 2.54 0 L 0 0 0 2.54" fill="none" stroke="#16242a" stroke-width=".06"/>'
                '</pattern></defs>')
@@ -1451,7 +1589,7 @@ def _load_project_impl(path):
         "stats": {"documents": len(docs)}, "warnings": [],
         "documents": docs,
     }
-    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 300">'
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 300" data-coord="none">'
            '<rect width="800" height="300" fill="#0e1417"/>'
            '<text x="30" y="50" fill="#e8d96a" font-family="Consolas" font-size="24">Altium 工程</text>'
            '<text x="30" y="90" fill="#8fd3a6" font-family="Consolas" font-size="14">'

@@ -349,6 +349,7 @@
           <button data-hwtab="layers" class="active">图层</button>
           <button data-hwtab="comps">元件</button>
           <button data-hwtab="nets">网络</button>
+          <button data-hwtab="marks">标记</button>
           <button data-hwtab="stats">概况</button>
         </div>
         <div class="tabbody">
@@ -370,6 +371,13 @@
             <div id="hwNets" class="list"></div>
             <div id="hwNetCount" class="listfoot"></div>
           </div>
+          <div id="hwPaneMarks" class="pane">
+            <div class="row hwtools">
+              <span id="hwMarkCount" class="dim small grow"></span>
+              <button id="btnHwMarkClear" class="ghost small">清除全部</button>
+            </div>
+            <div id="hwMarks" class="list"></div>
+          </div>
           <div id="hwPaneStats" class="pane">
             <div id="hwStats" class="hwstats"></div>
           </div>
@@ -383,6 +391,8 @@
             <span class="grow"></span>
             <button id="btnHwPreview" class="ghost small hidden">原理图预览</button>
             <button id="btnHwVector" class="ghost small hidden">矢量视图</button>
+            <button id="btnHwMark" class="ghost small" disabled title="标记模式：在图上单击放置编号标记（Esc 退出）">标记</button>
+            <button id="btnHwMeasure" class="ghost small" disabled title="测量两点距离（Ctrl+M，Esc 退出）">测量</button>
             <button id="btnHwFit" class="ghost small" title="适应窗口">适应</button>
             <button id="btnHwZoomIn" class="ghost small" title="放大">＋</button>
             <button id="btnHwZoomOut" class="ghost small" title="缩小">－</button>

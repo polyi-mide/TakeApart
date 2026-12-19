@@ -39,6 +39,11 @@ else:
     assert st["stats"]["tracks"] == 14 and st["stats"]["vias"] == 16
     assert "signal" in st["net_counts"] and st["net_counts"]["signal"] > 0
     assert st["layer_counts"]
+    layer_names = {l["name"] for l in st["layers"]}
+    # 标准丝印/阻焊/助焊层与已启用的机械层不能因为“没有解析到图元”而丢失
+    assert {"Top Overlay", "Bottom Overlay", "Top Paste", "Bottom Paste",
+            "Top Solder", "Bottom Solder", "Keep-Out Layer", "Multi-Layer"} <= layer_names
+    assert "Mechanical 13" in layer_names and "Mechanical 1" in layer_names
     svg = HW.svg()
     root = ET.fromstring(svg)
     assert root.tag.endswith("svg")
