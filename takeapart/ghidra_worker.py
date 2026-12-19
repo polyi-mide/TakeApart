@@ -18,6 +18,7 @@ import shutil
 import socket
 import sys
 import tempfile
+import threading
 import traceback
 
 from contextlib import contextmanager
@@ -46,6 +47,95 @@ LANG_MAP = {
     "riscv64": "RISCV:LE:64:RV64GC",
     "rv64": "RISCV:LE:64:RV64GC",
 }
+
+
+class _FilteredLog:
+    """过滤 PyGhidra/JPype 初始化时的已知噪声，保留真实错误。
+
+    PyGhidra 3.2 会为每个 Java 类打印一组
+    "Failed to add property customizations ... Java slot is null" 堆栈，
+    一次启动几百行，容易把真正的错误淹没。这里只丢弃这一组固定模式。
+    """
+
+    def __init__(self, raw):
+        self._raw = raw
+        self._buf = ""
+        self._drop = False
+        self._groups = 0
+        self._lines = 0
+        self._lock = threading.Lock()
+        self.encoding = "utf-8"
+        self.errors = "replace"
+
+    def write(self, text):
+        if isinstance(text, (bytes, bytearray)):
+            text = bytes(text).decode("utf-8", "replace")
+        elif not isinstance(text, str):
+            text = str(text)
+        with self._lock:
+            self._buf += text
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                keep = self._accept(line)
+                if keep is not None:
+                    self._raw.write(keep + "\n")
+        return len(text)
+
+    def _accept(self, line):
+        s = line.strip()
+        if self._drop:
+            if (line.startswith("  File ")
+                    or line.startswith("    ")
+                    or s == "Traceback (most recent call last):"
+                    or s.startswith("AttributeError: Java slot is null")
+                    or not s):
+                self._lines += 1
+                return None
+            self._drop = False
+        if line.startswith("Failed to add property customizations for <java class"):
+            self._drop = True
+            self._groups += 1
+            self._lines += 1
+            return None
+        return line
+
+    def flush(self):
+        with self._lock:
+            if self._buf:
+                keep = self._accept(self._buf)
+                if keep is not None:
+                    self._raw.write(keep)
+                self._buf = ""
+            self._raw.flush()
+
+    def close(self):
+        with self._lock:
+            if self._buf:
+                keep = self._accept(self._buf)
+                if keep is not None:
+                    self._raw.write(keep)
+                self._buf = ""
+            if self._groups:
+                self._raw.write(
+                    "[takeapart] 已过滤 %d 组 JPype property customization 警告"
+                    "（约 %d 行，不影响分析）\n" % (self._groups, self._lines))
+                self._groups = 0
+            try:
+                self._raw.flush()
+            finally:
+                self._raw.close()
+
+    def fileno(self):
+        return self._raw.fileno()
+
+    def isatty(self):
+        return False
+
+    def writable(self):
+        return True
+
+    def reconfigure(self, **kwargs):
+        return None
 
 
 def _hexdump(data, base):
@@ -1459,7 +1549,9 @@ def main():
     token = sys.argv[2]
     log_path = sys.argv[3]
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
-    log = open(log_path, "a", encoding="utf-8", buffering=1)
+    # 每次 worker 启动重写日志，避免上一次的 JPype 噪声残留
+    raw_log = open(log_path, "w", encoding="utf-8", buffering=1)
+    log = _FilteredLog(raw_log)
     sys.stdout = log
     sys.stderr = log
 
@@ -1530,6 +1622,10 @@ def main():
         # 父进程断开连接或 quit 时都要把 Ghidra 工程目录删干净，不留 data/db/projects 垃圾
         try:
             worker._close_program(save=False)
+        except Exception:
+            pass
+        try:
+            log.close()
         except Exception:
             pass
 

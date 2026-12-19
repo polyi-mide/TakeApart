@@ -42,7 +42,24 @@ jobs:
           Expand-Archive -Path stage/repo.zip -DestinationPath $stage
           Remove-Item stage/repo.zip
           Copy-Item dist/TakeApart.exe "$stage/TakeApart.exe"
-          $zip = "dist/TakeApart-$ver-windows-x64.zip"
+          $note = @(
+            "TakeApart $ver - source + launcher package (NOT a portable build)"
+            ""
+            "This zip contains the source tree and TakeApart.exe only. It does NOT contain"
+            "vendor/ (Python, GDB, Node, Ghidra, JDK), so TakeApart.exe will report an"
+            "incomplete directory until the runtime is prepared."
+            ""
+            "To run it:"
+            "  1. Prepare vendor/ as described in README 快速开始 (scripts\fetch-ghidra.ps1"
+            "     downloads Ghidra/JDK/PyGhidra; Python/GDB/Node must come from a portable"
+            "     build or a prepared checkout)."
+            "  2. Double-click TakeApart.exe, or run start.bat."
+            ""
+            "For an out-of-the-box portable build, on a prepared checkout run:"
+            "  powershell -ExecutionPolicy Bypass -File .\build.ps1 -Zip -BundleGhidra"
+          ) -join "`n"
+          Set-Content -Path "$stage/RELEASE-README.txt" -Value $note -Encoding utf8
+          $zip = "dist/TakeApart-$ver-source-windows-x64.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zip -CompressionLevel Optimal
           Remove-Item -Recurse -Force stage
           $lines = Get-FileHash -Algorithm SHA256 "dist/TakeApart.exe", $zip | ForEach-Object {
@@ -56,7 +73,7 @@ jobs:
         with:
           subject-path: |
             dist/TakeApart.exe
-            dist/TakeApart-${{ github.ref_name }}-windows-x64.zip
+            dist/TakeApart-${{ github.ref_name }}-source-windows-x64.zip
 
       - name: Create GitHub release
         shell: pwsh
@@ -65,7 +82,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $ver = "${{ github.ref_name }}"
-          $zip = "dist/TakeApart-$ver-windows-x64.zip"
+          $zip = "dist/TakeApart-$ver-source-windows-x64.zip"
           gh release create $ver $zip dist/TakeApart.exe dist/SHA256SUMS.txt `
             --title "TakeApart $ver" `
             --generate-notes `

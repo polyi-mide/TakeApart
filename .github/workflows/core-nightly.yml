@@ -1,0 +1,60 @@
+name: Core smoke (self-hosted vendor)
+
+# 静态分析（Ghidra/JDK）与动态调试（GDB）必须有 vendor/ 才能跑，
+# GitHub 托管 runner 没有这些二进制，所以放到带 vendor 的自托管 Windows runner 上。
+# 注册 runner 时加上标签：self-hosted, windows, x64, takeapart-vendor
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    runs-on: [self-hosted, windows, x64, takeapart-vendor]
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Check vendor runtime
+        shell: pwsh
+        run: |
+          $need = @(
+            "vendor\python\python.exe",
+            "vendor\gdb\gdb.exe",
+            "vendor\ghidra\support\analyzeHeadless.bat",
+            "vendor\jdk\bin\java.exe"
+          )
+          foreach ($p in $need) {
+            if (-not (Test-Path $p)) { throw "缺少 $p；请在 runner 上准备 vendor/（见 README 快速开始）" }
+          }
+
+      - name: Static smoke - Ghidra open / decompile / rename / save
+        run: vendor\python\python.exe tests\smoke_static.py
+
+      - name: Debug smoke - GDB stdin attach / breakpoint / step / memory
+        run: vendor\python\python.exe tests\smoke_debug.py
+
+      - name: Root filesystem smoke (SquashFS LE/BE)
+        run: vendor\python\python.exe tests\smoke_rootfs.py
+
+      - name: REA smoke (optional; skips when ../rea is absent)
+        run: vendor\python\python.exe tests\smoke_rea.py
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: core-failure-logs
+          path: data/*.log
+          if-no-files-found: ignore
+          retention-days: 7

@@ -59,6 +59,8 @@ class McpServer:
         self.note = str(self.cfg.get("note") or "")
         self.requires = [str(x) for x in (self.cfg.get("requires") or [])]
         self.timeout = float(self.cfg.get("timeout") or timeout)
+        self.env = dict(self.cfg.get("env") or {})
+        self.base_dir = Path(self.cfg.get("_base_dir") or Path(__file__).resolve().parent.parent)
         self.enabled = True
         self.proc = None
         self.status = "stopped"
@@ -71,6 +73,7 @@ class McpServer:
         self._lock = threading.RLock()
         self._reader = None
         self._err_reader = None
+        self._provider_env = None
 
     # ---------------- lifecycle ----------------
     def availability(self):
@@ -99,6 +102,46 @@ class McpServer:
             argv = ["cmd", "/d", "/s", "/c", subprocess.list2cmdline(argv)]
         return argv
 
+    def _provider_env_for_rea(self):
+        """REA 默认找不到本机分析引擎；把项目自带的 Ghidra/JDK 指给它。
+
+        只在服务名以 rea 开头时生效，且不覆盖用户已显式设置的变量。
+        Windows 下 REA 的 Ghidra 后端目前是 P0（只读），需要发布包自带的
+        native 控件；源码检出缺少 native/windows/build 时不强制指定 provider，
+        但路径仍然准备好，换成分发包后可直接生效。
+        """
+        if self._provider_env is not None:
+            return self._provider_env
+        env = {}
+        if self.name.lower().startswith("rea"):
+            ghidra = self.base_dir / "vendor" / "ghidra"
+            jdk = self.base_dir / "vendor" / "jdk"
+            if ghidra.is_dir() and jdk.is_dir():
+                root = self.base_dir
+                try:
+                    # 中文安装路径下 JVM/Ghidra 需要 ASCII 联接；复用静态分析同一套逻辑
+                    from .static_engine import ascii_root
+                    root = ascii_root()
+                except Exception:
+                    root = self.base_dir
+                env["GHIDRA_INSTALL_DIR"] = str(root / "vendor" / "ghidra")
+                env["JAVA_HOME"] = str(root / "vendor" / "jdk")
+                manifest = Path(self.cwd) / "native" / "windows" / "build" / "manifest.json" if self.cwd else None
+                if manifest and manifest.is_file():
+                    env["REA_ANALYSIS_PROVIDER"] = "ghidra"
+        self._provider_env = env
+        return env
+
+    def _effective_env(self):
+        env = os.environ.copy()
+        # 用户显式设置的环境变量优先于自动探测
+        for key, value in self._provider_env_for_rea().items():
+            env.setdefault(key, str(value))
+        for key, value in self.env.items():
+            if value is not None:
+                env[str(key)] = str(value)
+        return env
+
     def start(self):
         with self._lock:
             if self.proc and self.status in ("starting", "ready"):
@@ -112,7 +155,7 @@ class McpServer:
                 raise McpError(hint)
             self.status = "starting"
             self.error = ""
-            env = os.environ.copy()
+            env = self._effective_env()
             env.setdefault("PYTHONIOENCODING", "utf-8")
             env.setdefault("NO_COLOR", "1")
             try:
@@ -330,6 +373,8 @@ class McpServer:
             "cwd": self.cwd,
             "tools": self.tools,
             "tool_count": len(self.tools),
+            "read_only_count": sum(1 for t in self.tools if t.get("read_only")),
+            "provider_env": self._provider_env_for_rea(),
             "stderr": self._stderr[-8:],
         }
 
@@ -358,7 +403,8 @@ class McpManager:
                     "args": ["scripts/rea.mjs", "mcp"],
                     "cwd": "../rea",
                     "requires": ["dist/mcp/main.js", "node_modules"],
-                    "note": "外部 REA 源码（可选；放到 TakeApart 同级目录，先执行 npm install && npm run compile）",
+                    "timeout": 600,
+                    "note": "REA 7.0（MIT，284 个 MCP 工具，可选）；自动复用 vendor/ghidra 与 vendor/jdk。源码检出缺少 Windows native 控件时，Ghidra 后端不可用，离线 inspect_* 工具仍可用。",
                 },
                 {
                     "name": "rea-npx",
@@ -367,7 +413,8 @@ class McpManager:
                     "args": ["-y", "rea-agents@7.0.0", "mcp"],
                     "cwd": "",
                     "requires": [],
-                    "note": "REA 在线包（可选；首次启动需联网下载）",
+                    "timeout": 600,
+                    "note": "REA 发布包（含 Windows native 控件；首次启动需联网）。本地源码缺少 native/windows/build 时优先用它。",
                 },
             ]
         }
@@ -383,6 +430,16 @@ class McpManager:
             # 只有明确的路径才解析；单纯命令名（npx/python）交给 PATH
             out["command"] = _expand(cmd, base)
         out["cwd"] = _expand(out.get("cwd") or "", base) if out.get("cwd") else ""
+        env = out.get("env")
+        if isinstance(env, dict):
+            clean = {}
+            for key, value in env.items():
+                text = str(value)
+                if ROOT_TOKEN in text or "/" in text or "\\" in text:
+                    text = _expand(text, base)
+                clean[str(key)] = text
+            out["env"] = clean
+        out["_base_dir"] = str(base)
         return out
 
     def save_config(self, servers):
@@ -392,8 +449,13 @@ class McpManager:
             if not isinstance(cfg, dict):
                 continue
             item = dict(cfg)
+            item.pop("_base_dir", None)
             item["command"] = _relativize(item.get("command"), self.base_dir)
             item["cwd"] = _relativize(item.get("cwd"), self.base_dir)
+            env = item.get("env")
+            if isinstance(env, dict):
+                item["env"] = {str(k): _relativize(v, self.base_dir) if isinstance(v, str) else v
+                               for k, v in env.items()}
             items.append(item)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.config_path.write_text(

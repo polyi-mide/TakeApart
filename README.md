@@ -73,7 +73,8 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
 - 顶栏「固件扫描」：对 `.bin/.img/升级包` 一键扫描，识别 gzip / xz / bzip2 / zstd / lz4 / SquashFS / cramfs / JFFS2 / UBI / cpio / tar / ext / FAT / uImage / DTB / Android boot / TRX / ELF / PE，并给出偏移、大小、熵
 - 扫描结果逐条可操作：**提取**内嵌镜像、查看 **uImage 头部**（加载/入口/CRC 校验）、**解析设备树（DTB）** 为文本、把识别出的 ELF / PE **载入**静态分析
 - **提取字符串**（ASCII / UTF-16LE，可调最小长度），详情区可导出为文本到 `data/exports/`
-- **固件体检**：解包（tar/zip/cpio 等）完成后自动对根目录跑体检，也可点顶栏「固件体检」复查：批量解析 ELF 加固（PIE / NX / Canary / RELRO 汇总与清单）、硬编码口令/密钥与内嵌私钥、`/etc/shadow` 空口令与弱哈希（DES / MD5）、UID 0 非 root 账户、启动脚本里的 `telnetd` / `ftpd` / `-l /bin/sh`、识别 BusyBox / OpenSSL / OpenSSH 版本并给出已知 CVE 提示；报告写入右侧详情区并可导出文本，助手侧对应 `fw_health` 工具
+- **根文件系统解包（SquashFS 4.0）**：LE/BE、gzip/lzma/xz/lz4 压缩、稀疏块、fragment、目录与符号链接；提取到 `data/fw/<样本>_<偏移>_squashfs/` 后自动进入固件体检。自研解析器不包含 squashfs-tools 代码；LZO/ZSTD 压缩未内置时会回退为只切出镜像并在结果里说明
+- **固件体检**：解包（tar/zip/cpio/SquashFS 等）完成后自动对根目录跑体检，也可点顶栏「固件体检」复查：批量解析 ELF 加固（PIE / NX / Canary / RELRO 汇总与清单）、硬编码口令/密钥与内嵌私钥、`/etc/shadow` 空口令与弱哈希（DES / MD5）、UID 0 非 root 账户、启动脚本里的 `telnetd` / `ftpd` / `-l /bin/sh`、识别 BusyBox / OpenSSL / OpenSSH 版本并给出已知 CVE 提示；报告写入右侧详情区并可导出文本，助手侧对应 `fw_health` 工具
 - 欢迎页「固件载入」：raw 镜像按架构载入（`ARM:ARMv7-M`、`ARM:ARMv7`、`ARM:ARMv8-A`、`mipsl/mipsb`、`ppc/ppc64`、`riscv`（RV64）、`XTENSA`、`8051`、`AVR`、`msp430`、`TRICORE`…），指定载入基址（如 `0x08000000`）
 - **MIPS / PPC / RISC-V 裸镜像**：直接用对应 Ghidra 语言描述符（如 `MIPS:LE:32:default`、`PowerPC:BE:32:default`、`RISCV:LE:64:RV64GC`）载入，位宽与端序由语言确定，不会再出现“裸镜像被当成 64 位分析”的问题；原始 `.bin` 不会被改动
 - 入口留空时自动按 **Cortex-M 向量表** 取复位入口（基址+4 的 PC 值 `& ~1`），也可手填
@@ -130,7 +131,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\fetch-llm.ps1
 
 > **English README**: [README.en.md](README.en.md)
 >
-> **关于 GitHub 仓库**：仓库只收录源码、脚本、测试与截图；`vendor/` 运行时（Python/GDB/Node/Ghidra/JDK 等）、`TakeApart.exe`、`dist/` 构建产物与 `data/` 本机数据不入库（见 `.gitignore`）；`samples/*.exe` 是刻意保留的极小测试夹具。要直接使用请拿 Releases 便携分发包，或在本地准备好 `vendor/` 后运行（`scripts/fetch-ghidra.ps1`、`scripts/fetch-llm.ps1` 可下载 Ghidra/JDK 与本地小模型）。
+> **关于 GitHub 仓库**：仓库只收录源码、脚本、测试与截图；`vendor/` 运行时（Python/GDB/Node/Ghidra/JDK 等）、`TakeApart.exe`、`dist/` 构建产物与 `data/` 本机数据不入库（见 `.gitignore`）；`samples/*.exe` 是刻意保留的极小测试夹具。**Releases 里的 zip 是“源码 + 启动器”包，不含 `vendor/`，下载后不能直接双击运行**；真正开箱即用的便携包请在已准备好 `vendor/` 的机器上执行 `build.ps1 -Zip -BundleGhidra` 生成（`scripts/fetch-ghidra.ps1`、`scripts/fetch-llm.ps1` 可下载 Ghidra/JDK 与本地小模型）。
 
 ## 自包含架构（重要）
 
@@ -238,10 +239,10 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -BundleLLM
 
 ### 发布与杀毒误报
 
-- 仓库**不收录** `TakeApart.exe` 与便携包，发布走 GitHub Releases（`build.ps1 -Zip` 生成 zip）；仓库里只有 `samples/` 下三个极小的测试夹具（`keygenme.exe` 61KB、`sleepy.exe` 60KB、`injection_notice.bin` 1KB，前两个源码在同目录），用于冒烟测试、提示注入对抗评测与截图，不含恶意代码。
-- tag 触发的发布流程（`.github/workflows/release.yml`，推送 `v*` tag）：在 `windows-latest` 用 MSYS2 的 gcc 从 `launcher/TakeApart.c` 编译 `TakeApart.exe` → 打包 `TakeApart-<tag>-windows-x64.zip`（仓库源码 + 该 exe，不含 `vendor/`，运行时仍按「快速开始」用脚本准备）→ 生成 `SHA256SUMS.txt` → 用 `actions/attest-build-provenance` 为 exe 与 zip 生成构建来源证明（Sigstore，无需付费代码签名）→ 创建 GitHub Release。任何人拿到资产都可以核对：
+- 仓库**不收录** `TakeApart.exe` 与便携包；真正开箱即用的便携包由 `build.ps1 -Zip` 在本地生成（可加 `-BundleGhidra` / `-BundleLLM`），GitHub Releases 只提供源码 + 启动器包。仓库里只有 `samples/` 下三个极小的测试夹具（`keygenme.exe` 61KB、`sleepy.exe` 60KB、`injection_notice.bin` 1KB，前两个源码在同目录），用于冒烟测试、提示注入对抗评测与截图，不含恶意代码。
+- tag 触发的发布流程（`.github/workflows/release.yml`，推送 `v*` tag）：在 `windows-latest` 用 MSYS2 的 gcc 从 `launcher/TakeApart.c` 编译 `TakeApart.exe` → 打包 `TakeApart-<tag>-source-windows-x64.zip`（仓库源码 + 该 exe + `RELEASE-README.txt`；**不含 `vendor/`，不是便携包**）→ 生成 `SHA256SUMS.txt` → 用 `actions/attest-build-provenance` 为 exe 与 zip 生成构建来源证明（Sigstore，无需付费代码签名）→ 创建 GitHub Release。任何人拿到资产都可以核对：
   ```bash
-  gh attestation verify TakeApart-<tag>-windows-x64.zip --repo polyi-mide/TakeApart
+  gh attestation verify TakeApart-<tag>-source-windows-x64.zip --repo polyi-mide/TakeApart
   ```
 - 未签名的启动器去拉起 `pythonw.exe` 的“释放器”行为容易被 Defender / 杀软启发式误报。建议在每个 Release 说明里附上 zip 与 `TakeApart.exe` 的 SHA-256（`Get-FileHash .\TakeApart.exe -Algorithm SHA256`）以及 VirusTotal 检测链接；使用者也可以完全不信任 exe：直接用 `start.bat`，或用 gcc 从 `launcher\TakeApart.c` 自行重编（等价命令见 `build.ps1` 第 2 步，仅链接 `user32`），再与 Release 的哈希 / 构建证明比对。
 - CI（`.github/workflows/ci.yml`）带 `concurrency` 取消重复运行、`pip-audit` 依赖审计、Dependabot（pip 与 github-actions，每周）、所有 actions 固定到 commit SHA，失败时上传 `data/*.log` 工件；release 流程的 attestation 依赖 `attestations: write` 与 `id-token: write` 权限。
@@ -259,9 +260,11 @@ set TAKEAPART_TEST=1 && vendor\python\python.exe run.py --no-browser
 vendor\python\python.exe tests\smoke_static.py   :: Ghidra 打开、反汇编、反编译、搜索、改名、存库
 vendor\python\python.exe tests\smoke_debug.py    :: 内置 GDB：stdin 附加、断点、单步、内存、暂停、退出
 vendor\python\python.exe tests\smoke_firmware.py :: 自起服务：ARM/Cortex-M/MIPS(LE/BE)/ARM64/PPC 载入+反编译（无 Ghidra 自动跳过）、扫描、gzip 提取、容器安全解包、固件体检（默认打码 / 展开明文 / 遍历上限）
+vendor\python\python.exe tests\smoke_rootfs.py   :: 自建 SquashFS 4.0（LE/BE）镜像：目录/文件/符号链接/路径安全 + 提取链路；设 TAKEAPART_FW_SAMPLE 可加测真实固件
 vendor\python\python.exe tests\smoke_security.py :: 自起服务：token 策略/Host 校验、DPAPI 与解密失败提示、gdb_cmd 受信目录、confirm_writes 二次确认、argv 执行、防注入标签、dbg_eval 副作用审批、路径白名单与审批记忆、历史记录清理
 vendor\python\python.exe tests\smoke_hw.py       :: Altium SchDoc/PcbDoc/PcbLib 离线解析与 SVG 渲染（需 Altium 样本，缺失时自动跳过）
 vendor\python\python.exe tests\smoke_mcp.py      :: MCP 客户端：mock 服务启动/工具列举/调用/停止
+vendor\python\python.exe tests\smoke_rea.py      :: 可选：同级 rea 已构建时，启动 REA、列出 284 工具并调用 inspect_pe_imports
 vendor\python\python.exe tests\smoke_release.py  :: 退出自动释放：强杀/正常退出后子进程（Ghidra worker+JVM、gdb、调试目标）全部结束，临时文件与工程目录被清掉（需 Ghidra + GDB）
 vendor\python\python.exe tests\smoke_api.py      :: 先启动服务；覆盖静态/调试/固件 HTTP 接口
 vendor\python\python.exe tests\smoke_agent.py    :: 先启动服务；mock 大脑跑工具循环、写审批（含原因）、快速剖析、清除历史记录（不联网）
@@ -273,7 +276,9 @@ node tests\webui_hw_test.mjs                     :: 先启动服务；硬件工�
 node tests\webui_model_test.mjs                  :: 先启动服务；模型工作区 UI：自检 / 编辑另存 / 字节补丁 / 试跑开关（样例由脚本临时生成）
 ```
 
-GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上跑**不依赖 Ghidra / GDB** 的冒烟测试：安装锁定版本的 `requirements.txt` 并跑 `pip-audit` → Python/JS 语法检查 → 评测集自检 → 硬件 / MCP / 安全 / 固件（含体检）冒烟；带 `concurrency` 取消重复运行、actions 固定 commit SHA、失败时上传 `data/*.log`。依赖更新由 Dependabot 每周提 PR，tag 发布见「发布与杀毒误报」。
+GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上跑**不依赖 Ghidra / GDB** 的冒烟测试：安装锁定版本的 `requirements.txt` 并跑 `pip-audit` → Python/JS 语法检查 → 评测集自检 → 硬件 / MCP / 安全 / 固件（含体检）/ SquashFS 根文件系统冒烟；带 `concurrency` 取消重复运行、actions 固定 commit SHA、失败时上传 `data/*.log`。依赖更新由 Dependabot 每周提 PR，tag 发布见「发布与杀毒误报」。
+
+静态与调试主链路需要 `vendor/`（Ghidra/JDK/GDB），GitHub 托管 runner 没有这些二进制，因此放在 `.github/workflows/core-nightly.yml`：在带 `takeapart-vendor` 标签的自托管 Windows runner 上每日 03:00 或手动触发，依次跑 `smoke_static`（打开 / 反编译 / 改名 / 存库）、`smoke_debug`（stdin attach / 断点 / 单步 / 内存）、`smoke_rootfs`（SquashFS LE/BE）和可选的 `smoke_rea`（同级 `../rea` 不存在时自动跳过）。
 
 界面测试会把截图写到 `docs\`（即 README 里的截图）；截图前会自动把页面中的本机绝对路径换成相对写法，不会把用户名或个人目录名拍进去。
 
@@ -336,4 +341,4 @@ GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上跑**不�
 - **硬件 / IoT 安全真正落地的是固件分析**：已内置固件特征扫描、提取与多架构 raw 载入（ARM / MIPS / PPC / RISC-V / Xtensa / 8051 / AVR / MSP430 / TriCore），其中 ARM / MIPS / PPC / RISC-V 可直接 Ghidra 反编译，这覆盖了路由器、摄像头、IoT 设备升级包的大多数静态分析场景。
 - **分析助手（为什么自己搓而不是套壳）**：现成的 AI 编程助手多以图形界面或交互式终端为主，不适合作为可被程序反复调用的分析后端。因此助手按“取各家之长”的思路自研：工具循环（规划 → 调工具 → 读结果 → 再规划）、写操作确认、中文任务面板与上下文注入，工具全部绑定项目内已有的 Ghidra/GDB 引擎，且提供完全离线的「快速剖析」兜底。OpenAI 兼容后端默认预填 DeepSeek，也可换成任意兼容接口或本地小模型。
 - **本地小模型（为什么是 0.5B）**：内置推理走 llama.cpp（MIT）+ Qwen2.5-0.5B-Instruct Q4_K_M（Apache-2.0），模型约 0.5GB、常驻内存约 0.7GB，纯 CPU、无显卡要求，首次由界面或脚本下载，之后完全离线。0.5B 的能力边界很明确：适合解释短反编译片段、总结工具结果、回答“这个函数大概在干什么”，不擅长长链推理；复杂分析请切回云端 API（默认 DeepSeek）。选它而不是 1.5B/3B，是为了不把内存和启动时间压到普通办公本上。
-- 未采用为内置引擎：`rea` 仓库是 MCP agent 桥（驱动 Ghidra/IDA/Cutter/Hopper），不含自己的反汇编/反编译核心。现在以**可选 MCP 服务**方式接入：跑 `scripts\fetch-rea.ps1` 拉到同级目录后，在“分析助手 → MCP 服务”里启动即可，280+ 工具随取随用；不安装也不影响其余功能。
+- **外部 REA（可选，MIT）**：`rea` 是 MCP 逆向桥（驱动 Ghidra/IDA/Cutter/Hopper），不含自己的反汇编/反编译核心，因此不并入本仓库，而是以**可选 MCP 服务**接入。跑 `scripts\fetch-rea.ps1` 拉到同级目录并编译后，在“分析助手 → MCP/REA”卡片启动即可，当前版本提供 **284 个 MCP 工具**（PE/ELF/Mach-O/固件/Android/Web/浏览器包等离线检查，以及 Ghidra/IDA 会话工具）；不安装不影响其余功能。启动时程序会自动把 `vendor/ghidra` 与 `vendor/jdk` 通过 ASCII 联接路径写进 REA 的 `GHIDRA_INSTALL_DIR` / `JAVA_HOME`，无需另装一套 Ghidra；Windows 下 REA 的 Ghidra 后端目前是只读 P0，源码检出还需要发布包自带的 `native/windows/build` 控件，缺它时 Ghidra 会话工具不可用，但 `inspect_*` 等离线工具照常可用（也可启用配置里的 `rea-npx` 发布包方案）。REA 工具默认走写操作审批；它自己标注为只读的工具（如 `gdb_session_status`）直接执行。

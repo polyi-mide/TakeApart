@@ -10,7 +10,7 @@ A **desktop** reverse-engineering workbench (native window, not a web page) comb
 - **Six top-level workspaces**: Static Analysis / Dynamic Debugging / Firmware Analysis / Hardware Analysis / Model Analysis / Analysis Agent.
 - **Static engine**: Ghidra 12.2 + PyGhidra, using Ghidra's own decompiler across architectures (x86/x64, ARM/ARM64, MIPS, PowerPC, RISC-V, and whatever else Ghidra supports). Ghidra + JDK are fetched from official sources by a script pinned to exact versions and SHA-256 hashes.
 - **Dynamic engine**: bundled GDB/MI (MinGW-w64 gdb for PE; WSL / remote gdbserver for ELF).
-- **Firmware engine**: multi-format signature scan & extraction, raw images loaded per architecture, Cortex-M vector-table entry detection, **post-unpack rootfs health check** (ELF hardening summary, hard-coded credentials / private keys, `/etc/shadow` weak or empty passwords, telnetd / passwordless shell in init scripts, BusyBox / OpenSSL / OpenSSH versions with CVE hints).
+- **Firmware engine**: multi-format signature scan & extraction, **SquashFS 4.0 rootfs unpack** (LE/BE, gzip/lzma/xz/lz4, sparse blocks, fragments, symlinks, path-safety), raw images loaded per architecture, Cortex-M vector-table entry detection, **post-unpack rootfs health check** (ELF hardening summary, hard-coded credentials / private keys, `/etc/shadow` weak or empty passwords, telnetd / passwordless shell in init scripts, BusyBox / OpenSSL / OpenSSH versions with CVE hints).
 - **Hardware engine**: offline parser for Altium `.SchDoc` / `.PcbDoc` / `.PcbLib` / `.PrjPcb` (built-in OLE compound file + record stream parser, no Altium Designer required) producing layers / nets / components / primitives and an SVG view.
 - **Model engine**: offline analysis of GGUF/GGML, safetensors, ONNX, PyTorch/pickle, TFLite, RKNN, ncnn, HDF5, NPY/NPZ, Paddle, CoreML — tensor listing, dangerous-pickle audit, strings, hex view, metadata/tensor editing that always saves to a new file.
 - **Runtime**: bundled embeddable Python 3.12 + FastAPI / uvicorn / capstone + pywebview / pythonnet — zero pip installs.
@@ -68,8 +68,9 @@ Hardware screenshots use test fixtures from the open-source [altium2kicad](https
 **Firmware / IoT**
 - Firmware scan identifies gzip / xz / bzip2 / zstd / lz4 / SquashFS / cramfs / JFFS2 / UBI / cpio / tar / ext / FAT / uImage / DTB / Android boot / TRX / ELF / PE with offset, size and entropy. Deep scan uses a bundled binwalk 2.4.3 magic database (470 signatures).
 - Per-hit actions: extract embedded images / decompress streams, inspect uImage headers (load/entry/CRC), render DTB device trees as text, load ELF/PE into static analysis, extract strings (ASCII / UTF-16LE).
+- **SquashFS root filesystem unpack**: clean-room read-only SquashFS 4.0 parser (LE/BE, gzip/lzma/xz/lz4, sparse blocks, fragments, symlinks, path-safety); extracts to `data/fw/` and runs the health check automatically. LZO/ZSTD images fall back to carving the image with a clear note.
 - Raw firmware loading with architecture and base address (e.g. `0x08000000`), automatic Cortex-M reset vector detection.
-- **Firmware health check** (`固件体检`): runs automatically after a tar/zip/cpio unpack, or on demand against any extracted rootfs directory:
+- **Firmware health check** (`固件体检`): runs automatically after a tar/zip/cpio/SquashFS unpack, or on demand against any extracted rootfs directory:
   - ELF hardening summary and per-binary table (PIE, NX, stack canary, RELRO full/partial/none);
   - hard-coded passwords / API keys / tokens in scripts and configs, embedded private keys;
   - `/etc/shadow` empty passwords, weak hashes (DES-crypt, MD5-crypt), hash-type census; non-root UID 0 accounts in `/etc/passwd`;
@@ -109,7 +110,7 @@ Requires Windows x64. Nothing else — no system Ghidra / JDK / GDB / Python.
    ```
 1. Launch **`TakeApart.exe`** (compile it from `launcher\TakeApart.c` with gcc — see `build.ps1` — or use the zip from Releases, or `start.bat`). Close the window to exit. Browser mode for UI debugging: `vendor\python\python.exe run.py` prints and opens a URL containing the per-launch session token; open that URL from the console. After page load, `history.replaceState` strips `?token=` from the address bar; `/api/*` accepts the `X-TakeApart-Token` header only, and only the page entry `/` accepts `?token=`. `data/session.token` is written only when `TAKEAPART_TEST=1` (automation/tests). The default port is 8721 and auto-probes up to 30 ports.
 2. Type `samples\keygenme.exe` → Open → click `verify` in the function list; switch to Dynamic Debugging → Load → pick a stdin file containing `takeapart` → Run.
-3. Try firmware: switch to Firmware Analysis → choose a firmware/update package → Scan. Extract a tar/zip/cpio → the health check runs automatically.
+3. Try firmware: switch to Firmware Analysis → choose a firmware/update package → Scan. Extract a tar/zip/cpio/SquashFS → the health check runs automatically.
 4. Try the agent: analysis agent workspace → "Quick Overview" needs no model; open Brain Settings to configure DeepSeek, local Ollama / LM Studio, the bundled 0.5B model, or a CLI brain.
 
 On first launch a junction `%LOCALAPPDATA%\TakeApart\ascii-root` points to the project (JVM classpaths dislike non-ASCII paths on Windows); it is recreated automatically if the project is moved.
@@ -148,10 +149,10 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -BundleLLM            # als
 
 ### Releases and antivirus false positives
 
-- The repository does **not** track `TakeApart.exe` or portable bundles; distribution should use GitHub Releases (`build.ps1 -Zip`). The only executables in the repo are tiny test fixtures under `samples/` (`keygenme.exe` 61 KB, `sleepy.exe` 60 KB, `injection_notice.bin` 1 KB; sources alongside) used by smoke tests, the prompt-injection eval and screenshots.
-- Tag-triggered release workflow (`.github/workflows/release.yml`, pushing a `v*` tag): on `windows-latest`, gcc from MSYS2 compiles `TakeApart.exe` from `launcher/TakeApart.c` → packages `TakeApart-<tag>-windows-x64.zip` (repository source + that exe; `vendor/` is still prepared with the Quick start scripts) → generates `SHA256SUMS.txt` → uses `actions/attest-build-provenance` to attach build provenance (Sigstore, no paid code signing) to the exe and zip → creates a GitHub Release. Anyone can verify the artifacts:
+- The repository does **not** track `TakeApart.exe` or portable bundles. GitHub Releases provides a **source + launcher** package only; an out-of-the-box portable build is produced locally with `build.ps1 -Zip -BundleGhidra` (or `-BundleLLM`). The only executables in the repo are tiny test fixtures under `samples/` (`keygenme.exe` 61 KB, `sleepy.exe` 60 KB, `injection_notice.bin` 1 KB; sources alongside) used by smoke tests, the prompt-injection eval and screenshots.
+- Tag-triggered release workflow (`.github/workflows/release.yml`, pushing a `v*` tag): on `windows-latest`, gcc from MSYS2 compiles `TakeApart.exe` from `launcher/TakeApart.c` → packages `TakeApart-<tag>-source-windows-x64.zip` (repository source + that exe + `RELEASE-README.txt`; **no `vendor/`, not a portable build**) → generates `SHA256SUMS.txt` → uses `actions/attest-build-provenance` to attach build provenance (Sigstore, no paid code signing) to the exe and zip → creates a GitHub Release. Anyone can verify the artifacts:
   ```bash
-  gh attestation verify TakeApart-<tag>-windows-x64.zip --repo polyi-mide/TakeApart
+  gh attestation verify TakeApart-<tag>-source-windows-x64.zip --repo polyi-mide/TakeApart
   ```
 - An unsigned launcher that spawns `pythonw.exe` is a classic heuristic trigger for Defender / AV engines. Each Release should list SHA-256 hashes for the zip and `TakeApart.exe` (`Get-FileHash .\TakeApart.exe -Algorithm SHA256`) and, where available, a VirusTotal link. Users can skip the exe entirely: run `start.bat`, or compile `launcher\TakeApart.c` themselves with gcc (the exact command is in step 2 of `build.ps1`; it only links `user32`) and compare hashes / provenance.
 - CI (`.github/workflows/ci.yml`) uses `concurrency` to cancel superseded runs, runs `pip-audit`, has Dependabot (pip + github-actions, weekly), pins every action to a commit SHA, and uploads `data/*.log` artifacts on failure. The release attestation uses the `attestations: write` and `id-token: write` permissions.
@@ -169,6 +170,7 @@ set TAKEAPART_TEST=1 && vendor\python\python.exe run.py --no-browser
 vendor\python\python.exe tests\smoke_static.py    :: Ghidra open / disasm / decompile / search / rename / save
 vendor\python\python.exe tests\smoke_debug.py     :: bundled GDB: stdin attach, breakpoints, step, memory, pause, exit
 vendor\python\python.exe tests\smoke_firmware.py  :: self-hosted server: multi-arch load+decompile (skipped without Ghidra), scan, extraction, safe unpack, fw health (masked / reveal / walk limit)
+vendor\python\python.exe tests\smoke_rootfs.py    :: synthetic SquashFS 4.0 (LE/BE): dirs/files/symlinks/path-safety + extract pipeline; set TAKEAPART_FW_SAMPLE to add a real firmware
 vendor\python\python.exe tests\smoke_security.py  :: self-hosted server: token policy/Host checks, DPAPI + decrypt-failure prompt, gdb_cmd trusted dir, confirm_writes ack, argv exec, prompt-injection tags, dbg_eval side-effect approval, path allowlist + approval memory, transcript cleanup
 vendor\python\python.exe tests\smoke_hw.py        :: Altium SchDoc/PcbDoc/PcbLib offline parsing + SVG (skips missing fixtures)
 vendor\python\python.exe tests\smoke_mcp.py       :: MCP client: mock server start / list tools / call / stop
@@ -182,7 +184,9 @@ node tests\webui_hw_test.mjs                      :: hardware workspace UI test 
 node tests\webui_model_test.mjs                   :: model workspace UI test (generates its own fixtures)
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the Ghidra/GDB-free smoke suite on `windows-latest`: install pinned `requirements.txt` + `pip-audit`, Python/JS syntax checks, eval selftest, hardware / MCP / security / firmware (including health check) smoke; `concurrency` cancels superseded runs, actions are pinned to commit SHAs, and `data/*.log` artifacts are uploaded on failure. Dependabot opens weekly PRs for pip and actions; tag releases are described under Releases and antivirus false positives.
+GitHub Actions (`.github/workflows/ci.yml`) runs the Ghidra/GDB-free smoke suite on `windows-latest`: install pinned `requirements.txt` + `pip-audit`, Python/JS syntax checks, eval selftest, hardware / MCP / security / firmware (including health check) / SquashFS rootfs smoke; `concurrency` cancels superseded runs, actions are pinned to commit SHAs, and `data/*.log` artifacts are uploaded on failure. Dependabot opens weekly PRs for pip and actions; tag releases are described under Releases and antivirus false positives.
+
+The static and dynamic core paths need `vendor/` (Ghidra/JDK/GDB), which GitHub-hosted runners do not have. They live in `.github/workflows/core-nightly.yml`: a self-hosted Windows runner labelled `takeapart-vendor` runs `smoke_static` (open / decompile / rename / save), `smoke_debug` (stdin attach / breakpoints / step / memory), `smoke_rootfs` (SquashFS LE/BE) and optional `smoke_rea` daily at 03:00 or on manual dispatch; REA-related steps skip automatically when `../rea` is absent.
 
 ## License
 

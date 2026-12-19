@@ -3428,9 +3428,13 @@ function renderMcp() {
     const hint = s.hint ? `<div class="mcperr">${esc(s.hint)}</div>` : "";
     const err = s.error && s.status === "error" ? `<div class="mcperr">${esc(s.error)}</div>` : "";
     const note = s.note ? `<div class="mcpnote">${esc(s.note)}</div>` : "";
+    const env = s.provider_env || {};
+    const prov = env.GHIDRA_INSTALL_DIR
+      ? `<div class="mcpnote">Ghidra 后端：${esc(env.GHIDRA_INSTALL_DIR)}</div>` : "";
     const names = (s.tools || []).slice(0, 12).map((t) => t.name).join("、");
+    const ro = (s.read_only_count || 0) > 0 ? `（只读 ${s.read_only_count}）` : "";
     const toolLine = s.status === "ready"
-      ? `<div class="mcptools" title="${esc(names)}">工具 ${s.tool_count || 0}：${esc(names)}${(s.tool_count || 0) > 12 ? " …" : ""}</div>`
+      ? `<div class="mcptools" title="${esc(names)}">工具 ${s.tool_count || 0}${ro}：${esc(names)}${(s.tool_count || 0) > 12 ? " …" : ""}</div>`
       : "";
     return `<div class="mcprow">
       <div class="mcptop">
@@ -3438,7 +3442,7 @@ function renderMcp() {
         ${agMcpChip(s.status)}
         <span class="mcpbtns">${btn}</span>
       </div>
-      ${note}${hint}${err}${toolLine}
+      ${note}${prov}${hint}${err}${toolLine}
     </div>`;
   }).join("") || `<div class="panehint">data/mcp.json 里没有启用的服务</div>`;
 }

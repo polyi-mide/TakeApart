@@ -56,6 +56,9 @@ jobs:
       - name: Firmware smoke (scanner / unpack / health masking; Ghidra checks auto-skip)
         run: python tests/smoke_firmware.py
 
+      - name: Root filesystem smoke (SquashFS LE/BE, no external tools)
+        run: python tests/smoke_rootfs.py
+
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

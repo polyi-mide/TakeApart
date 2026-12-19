@@ -4,6 +4,7 @@ import bz2
 import io
 import lzma
 import math
+import shutil
 import struct
 import tarfile
 import threading
@@ -13,6 +14,8 @@ import zlib
 
 from collections import Counter
 from pathlib import Path
+
+from . import rootfs
 
 MAX_SCAN = 512 * 1024 * 1024
 MAX_HITS = 300
@@ -493,9 +496,31 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
             return _unpack_firmware(p, blob, kind, offset)
         except Exception as e:
             raise RuntimeError(f"{kind} 解包失败: {e}")
+
+    out_dir = Path(__file__).resolve().parent.parent / "data" / "fw"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = p.stem.replace(" ", "_")[:40] or "firmware"
     note = ""
+    if kind == "squashfs":
+        base = _unique_dir(out_dir, stem, offset, kind)
+        try:
+            stats = rootfs.unpack(blob, kind, base)
+        except rootfs.UnsupportedRootfs as e:
+            shutil.rmtree(base, ignore_errors=True)
+            note = _note_add(note, f"根文件系统解包暂不支持：{e}；已切出镜像文件")
+        except rootfs.RootfsError as e:
+            shutil.rmtree(base, ignore_errors=True)
+            note = _note_add(note, f"根文件系统解包失败：{e}；已切出镜像文件")
+        else:
+            return {"path": str(base), "size": stats.get("size", 0),
+                    "files": stats.get("files", 0), "kind": kind,
+                    "source": str(path), "offset": offset,
+                    "note": stats.get("note", ""), "dir": True,
+                    "dirs": stats.get("dirs", 0), "links": stats.get("links", 0),
+                    "compression": stats.get("compression", "")}
+
     if declared > 0 and len(blob) < min(declared, MAX_SCAN):
-        note = "文件在声明大小前结束"
+        note = _note_add(note, "文件在声明大小前结束")
     out = blob
     try:
         if kind in ("gzip", "zlib"):
@@ -535,6 +560,8 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
             hit_size = _hit_size(blob, kind, 0)
             if hit_size:
                 out = blob[:hit_size]
+            if kind in ("ext", "fat", "cramfs", "ubifs", "jffs2", "ubi"):
+                note = _note_add(note, "根文件系统解包暂不支持该格式，已切出镜像文件")
         elif kind == "zstd":
             raise RuntimeError("zstd 解压需要额外依赖，请先提取原始数据再用 zstd 解压")
     except RuntimeError:
@@ -542,9 +569,6 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
     except Exception as e:
         raise RuntimeError(f"{kind} 解压失败: {e}")
 
-    out_dir = Path(__file__).resolve().parent.parent / "data" / "fw"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    stem = p.stem.replace(" ", "_")[:40] or "firmware"
     dst = out_dir / f"{stem}_{offset:08x}.{_carve_ext(kind)}"
     dst.write_bytes(out)
     return {"path": str(dst), "size": len(out), "files": 1, "kind": kind,
