@@ -14,6 +14,8 @@ sys.path.insert(0, str(ROOT))
 
 import uvicorn
 
+from takeapart import session_auth
+
 
 def _log_path():
     d = ROOT / "data"
@@ -50,12 +52,13 @@ def pick_port(preferred=8721):
     raise RuntimeError("找不到可用端口")
 
 
-def wait_ready(base, timeout=20):
+def wait_ready(base, token, timeout=20):
     t0 = time.time()
     health = base.rstrip("/") + "/api/health"
     while time.time() - t0 < timeout:
         try:
-            with urllib.request.urlopen(health, timeout=1) as r:
+            req = urllib.request.Request(health, headers={"X-TakeApart-Token": token})
+            with urllib.request.urlopen(req, timeout=1) as r:
                 if r.status == 200:
                     return True
         except Exception:
@@ -133,10 +136,12 @@ def main():
     except RuntimeError as e:
         _msgbox(str(e), error=True)
         return 1
-    url = f"http://127.0.0.1:{port}/"
+    token = session_auth.get_token()
+    base = f"http://127.0.0.1:{port}"
+    url = f"{base}/?token={token}"
     server, th = start_server(port)
     try:
-        if not wait_ready(url):
+        if not wait_ready(base, token):
             _msgbox("本地服务启动失败，详情见 data\\desktop.log", error=True)
             return 1
         if not run_window(url):

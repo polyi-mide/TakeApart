@@ -1,5 +1,8 @@
 "use strict";
 
+/* 每次启动随机生成的本地会话令牌，由 desktop.py / run.py 通过 ?token= 注入窗口 URL */
+const API_TOKEN = new URLSearchParams(location.search).get("token") || "";
+
 /* ============================ state ============================ */
 const S = {
   meta: null,
@@ -37,6 +40,8 @@ const S = {
   fwHits: [],
   fwHitsPath: "",
   fwBusy: false,
+  fwLastDir: "",
+  fwDirSrc: "",
   hw: {
     state: null, busy: false, zoom: 1, mode: "vector",
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
@@ -93,6 +98,7 @@ function debounce(fn, ms = 140) {
 
 async function api(path, opts = {}) {
   const init = { method: opts.method || "GET", headers: {} };
+  if (API_TOKEN) init.headers["X-TakeApart-Token"] = API_TOKEN;
   if (opts.body !== undefined) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(opts.body);
@@ -266,6 +272,7 @@ function uploadDroppedFile(file, onProgress) {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/api/upload?name=${encodeURIComponent(file.name || "drop.bin")}`);
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    if (API_TOKEN) xhr.setRequestHeader("X-TakeApart-Token", API_TOKEN);
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
     };
@@ -1513,7 +1520,7 @@ function wireEvents() {
     await dbgAction(async () => {
       const st = await api("/api/debug/load", {
         method: "POST",
-        body: { path, gdb_cmd: S.settings.gdb_cmd || "", remote: $("#dbgRemote").value.trim(), arch: "" },
+        body: { path, remote: $("#dbgRemote").value.trim(), arch: "" },
       });
       S.dbgCur = 0;
       S.dbgPseudoSig = "";
@@ -1530,6 +1537,7 @@ function wireEvents() {
   $("#btnFwDeep").addEventListener("click", runFwDeep);
   $("#btnFwBrowse").addEventListener("click", () => openBrowse("fw"));
   $("#btnFwStrings").addEventListener("click", fwShowStrings);
+  $("#btnFwHealth").addEventListener("click", () => fwRunHealth());
   $("#btnFwSaveText").addEventListener("click", fwSaveText);
   $("#fwResults").addEventListener("click", async (e) => {
     const b = e.target.closest("button[data-fw]");
@@ -2036,7 +2044,10 @@ async function hwRenderAll(st) {
 }
 
 async function hwLoadSvg() {
-  const r = await fetch("/api/hw/svg", { cache: "no-store" });
+  const r = await fetch("/api/hw/svg", {
+    cache: "no-store",
+    headers: API_TOKEN ? { "X-TakeApart-Token": API_TOKEN } : {},
+  });
   if (!r.ok) {
     let detail = `HTTP ${r.status}`;
     try { const d = await r.json(); detail = d.detail || detail; } catch (e) { /* ignore */ }
@@ -2413,6 +2424,8 @@ function fwSetBusy(task) {
   $("#btnFwGo").disabled = !!task;
   $("#btnFwDeep").disabled = !!task;
   $("#btnFwStrings").disabled = !!task;
+  const hb = $("#btnFwHealth");
+  if (hb) { hb.disabled = !!task; hb.textContent = task === "health" ? "体检中…" : "固件体检"; }
   const depth = $("#fwDepth");
   if (depth) depth.disabled = !!task;
   $("#btnFwGo").textContent = task === "scan" ? "扫描中…" : "扫描";
@@ -2448,6 +2461,7 @@ async function runFwScan() {
   try {
     const r = await api("/api/fw/scan", { method: "POST", body: { path } });
     S.fwPath = r.path;
+    if (S.fwDirSrc && S.fwDirSrc !== r.path) S.fwLastDir = "";
     S.fwHitsPath = r.path;
     S.fwHits = r.hits || [];
     const flags = [];
@@ -2480,6 +2494,7 @@ async function runFwDeep() {
       method: "POST", body: { path, offset: 0, size: depth, max_hits: 400 },
     });
     S.fwPath = r.path;
+    if (S.fwDirSrc && S.fwDirSrc !== r.path) S.fwLastDir = "";
     if (S.fwHitsPath !== r.path) {
       S.fwHits = [];
       S.fwHitsPath = r.path;
@@ -2531,10 +2546,38 @@ async function fwExtract(h) {
       : `已提取 ${fmtSize(r.size)}`;
     const extra = r.note ? `（${r.note}）` : "";
     toast(`${what}${extra} → ${r.path}`, "ok", 8000);
+    if (r.dir) {
+      S.fwLastDir = r.path;
+      S.fwDirSrc = S.fwPath || $("#fwPath").value.trim();
+      fwRunHealth(r.path);
+    }
     return r;
   } catch (e) {
     toast(e.message, "error", 7000);
     return null;
+  }
+}
+async function fwRunHealth(dir) {
+  if (S.fwBusy) return null;
+  const input = ($("#fwPath").value || "").trim().replace(/^"|"$/g, "");
+  const target = (dir || S.fwLastDir || input || "").replace(/^"|"$/g, "");
+  if (!target) { toast("请先提取固件（tar/zip/cpio 等），或填入解包后的根文件系统目录", "error"); return null; }
+  fwSetBusy("health");
+  $("#fwTextInfo").textContent = "固件体检中…";
+  try {
+    const r = await api("/api/fw/health", { method: "POST", body: { path: target } });
+    S.fwLastDir = r.root || target;
+    if (!S.fwDirSrc) S.fwDirSrc = S.fwPath || "";
+    fwSetText(r.text || "", `体检 · ${r.files} 文件 · 高危 ${r.summary.high} / 中危 ${r.summary.medium} / 低危 ${r.summary.low} / 提示 ${r.summary.info}`);
+    toast(`体检完成：高危 ${r.summary.high} · 中危 ${r.summary.medium} · 低危 ${r.summary.low}（详情见右侧）`,
+      r.summary.high ? "error" : "ok", 8000);
+    return r;
+  } catch (e) {
+    $("#fwTextInfo").textContent = "";
+    toast(e.message, "error", 7000);
+    return null;
+  } finally {
+    fwSetBusy("");
   }
 }
 function fwSetText(text, info) {
@@ -2656,16 +2699,19 @@ const AG_PRESETS = {
     help: "智谱：open.bigmodel.cn → API Keys 创建（glm-4-flash 有免费额度）。" },
   openai: { base: "https://api.openai.com/v1", model: "gpt-4o-mini",
     help: "OpenAI：platform.openai.com → API keys 创建（需要能直连）。" },
-  ollama: { base: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:7b", key: "ollama",
-    keyPlaceholder: "本地 Ollama 不校验 Key，填 ollama 占位",
-    help: "本地 Ollama：先 ollama serve，再 ollama pull qwen2.5-coder:7b；全程不出本机。" },
-  custom: { help: "任何 OpenAI 兼容接口：base_url 填到 /v1（或 /v4），模型名按服务商文档填。" },
+  ollama: { base: "http://127.0.0.1:11434/v1", model: "qwen2.5-coder:7b",
+    keyPlaceholder: "本地 Ollama 不需要 API Key，可留空（只保存在本机 data/config.json）",
+    help: "本地 Ollama：先 ollama serve，再 ollama pull qwen2.5-coder:7b；接口走 OpenAI 兼容模式，全程不出本机。" },
+  lmstudio: { base: "http://127.0.0.1:1234/v1", model: "qwen2.5-coder-7b-instruct",
+    keyPlaceholder: "本地 LM Studio 不需要 API Key，可留空（只保存在本机 data/config.json）",
+    help: "本地 LM Studio：在 Developer 标签启动本地服务器（默认 1234 端口），加载任意模型即可；全程不出本机。" },
+  custom: { help: "任何 OpenAI 兼容接口：base_url 填到 /v1（或 /v4），模型名按服务商文档填。本机地址（127.0.0.1 / localhost）可不填 API Key。" },
 };
 
 const AG_EMPTY_HTML = `<div class="agempty">
   <h2>分析助手</h2>
   <p>这是 TakeApart 自带的逆向 / pwn 助手：像人一样<b>分步调用工具</b>——反汇编、反编译、交叉引用、gadget 扫描、GDB 调试、补丁——每条结论都要求给出地址或数据证据。</p>
-  <p>要接入自己的大模型：点下面的按钮（或右上角 <b>大脑设置</b>）→ 选服务商预设 → 粘贴 API Key → <b>测试连接</b> → 保存。Key 只保存在本机 <code>data/config.json</code>，不会上传。</p>
+  <p>要接入自己的大模型：点下面的按钮（或右上角 <b>大脑设置</b>）→ 选服务商预设 → 粘贴 API Key → <b>测试连接</b> → 保存。Key 用 Windows DPAPI 加密后只保存在本机 <code>data/config.json</code>，不会上传。也可以直接用本机 <b>Ollama / LM Studio</b>（OpenAI 兼容接口，免 Key）。</p>
   <p>不想用云端：在同一处选 <b>本地内置小模型</b>，一键下载 llama.cpp + Qwen2.5-0.5B（约 0.5GB，仅首次），之后纯 CPU、全程离线。</p>
   <div class="agcta"><button class="small" data-agsettings>填写 API Key / 选择模型</button>
   <span class="dim small">支持 DeepSeek / 通义 / Kimi / 智谱 / OpenAI / 本地 Ollama / 本地内置小模型</span></div>
@@ -2821,8 +2867,11 @@ function renderAgentPending() {
   const desc = agPendingDesc(p.name, p.args);
   box.innerHTML = `
     <div>助手请求执行 <b>${esc(agToolLabel(p.name))}</b> <span class="dim">（${esc(p.ts || "")}）</span></div>
-    ${desc ? `<div class="agpsum">${desc}</div>` : ""}
-    <details class="agraw"><summary>查看原始参数</summary><pre>${esc(JSON.stringify(p.args || {}, null, 1))}</pre></details>
+    ${desc ? `<div class="agpsum">模型说明：${desc}</div>` : ""}
+    <div class="agraw">
+      <div class="dim small">原始参数（以此为准，请核对后再决定）</div>
+      <pre>${esc(JSON.stringify(p.args || {}, null, 1))}</pre>
+    </div>
     <div class="agpbtns">
       <button id="btnAgAllow" class="small">允许</button>
       <button id="btnAgDeny" class="ghost danger small">拒绝</button>
@@ -2980,6 +3029,13 @@ async function agReset() {
   } catch (e) { toast(e.message, "error"); }
 }
 
+async function agExport() {
+  try {
+    const r = await api("/api/agent/export", { method: "POST" });
+    toast(`对话已导出为 Markdown → ${r.path}`, "ok", 6000);
+  } catch (e) { toast(e.message, "error", 5000); }
+}
+
 async function agQuickOverview() {
   if (S.agent.running) { toast("助手正在执行，稍等后再试", "error"); return; }
   const btn = $("#btnAgQuick");
@@ -3041,7 +3097,7 @@ function agApplyPreset(fill) {
     }
   }
   keyInput.placeholder = p.keyPlaceholder ||
-    "留空表示保持不变（只保存在本机 data/config.json）";
+    "留空表示保持不变（Windows 下用 DPAPI 加密保存在本机 data/config.json）";
   $("#agKeyHelp").textContent = p.help || "";
 }
 
@@ -3193,6 +3249,7 @@ async function agTestBrain() {
 
 async function agSaveSettings() {
   const steps = parseInt($("#agMaxSteps").value, 10);
+  const confirmWrites = $("#agConfirmWrites").checked;
   const body = {
     provider: $("#agProvider").value,
     base_url: $("#agBaseUrl").value.trim(),
@@ -3200,14 +3257,21 @@ async function agSaveSettings() {
     cli_cmd: $("#agCliCmd").value.trim(),
     api_key: $("#agApiKey").value.trim(),
     max_steps: Number.isFinite(steps) ? steps : 16,
-    confirm_writes: $("#agConfirmWrites").checked,
+    confirm_writes: confirmWrites,
   };
+  if (!confirmWrites) {
+    const ok = confirm(
+      "关闭后，助手的写操作（补丁 / 内存写 / 断点 / 运行 / 重命名）将不再请求你确认而直接执行，\n" +
+      "样本内容若包含提示注入可能被直接利用。\n\n确定要关闭写操作确认吗？");
+    if (!ok) return;
+    body.ack_disable_guard = true;
+  }
   try {
     const r = await api("/api/agent/config", { method: "POST", body });
     S.agent.cfg = r.config;
     renderAgentBrain(r.brain);
     closeModal("agentModal");
-    toast("助手设置已保存（Key 只存在本机 data/config.json）", "ok", 2600);
+    toast("助手设置已保存（Key 已用 DPAPI 加密存于本机 data/config.json）", "ok", 2600);
   } catch (e) { toast(e.message, "error", 5000); }
 }
 
@@ -3221,6 +3285,7 @@ function wireAgent() {
   });
   $("#btnAgStop").addEventListener("click", agStop);
   $("#btnAgReset").addEventListener("click", agReset);
+  $("#btnAgExport").addEventListener("click", agExport);
   $("#btnAgQuick").addEventListener("click", agQuickOverview);
   $("#btnAgSettings").addEventListener("click", agentOpenSettings);
   $("#agBrain").addEventListener("click", agentOpenSettings);

@@ -26,7 +26,8 @@ function resolveBrowser() {
 }
 const EDGE = resolveBrowser();
 const PORT = 9231;
-const URL = "http://127.0.0.1:8721/?v=" + Date.now();
+const TOKEN = (() => { try { return fs.readFileSync(path.join(ROOT, "data", "session.token"), "utf8").trim(); } catch { return ""; } })();
+const URL = "http://127.0.0.1:8721/?v=" + Date.now() + "&token=" + encodeURIComponent(TOKEN);
 const SAMPLE = path.join(ROOT, "samples", "keygenme.exe");
 const FW_PKG = path.join(ROOT, "data", "fw_test_pkg.bin");
 // 每次运行用独立 profile：固定 profile 会让 Edge 复用旧实例，截到陈旧合成帧
@@ -144,7 +145,7 @@ async function main() {
   });
 
   // 干净起步：上一轮测试可能让服务端保留已打开文件，刷新后会自动恢复静态视图
-  await fetch("http://127.0.0.1:8721/api/static/close", { method: "POST" }).catch(() => {});
+  await fetch("http://127.0.0.1:8721/api/static/close", { method: "POST", headers: { "X-TakeApart-Token": TOKEN } }).catch(() => {});
   await send("Page.navigate", { url: URL });
   await sleep(1500);
   await waitFor(`document.querySelector('#filePath') !== null`, 20000, "index loaded");
@@ -338,6 +339,28 @@ async function main() {
   console.log("    fw:", JSON.stringify(fw));
   await shot("ui_firmware.png");
 
+  console.log("[7-2] firmware health check (固件体检)");
+  const FW_ROOT = path.join(ROOT, "data", "fw_test_rootfs");
+  fs.rmSync(FW_ROOT, { recursive: true, force: true });
+  fs.mkdirSync(path.join(FW_ROOT, "etc", "init.d"), { recursive: true });
+  fs.writeFileSync(path.join(FW_ROOT, "etc", "shadow"), "root::0:0:99999:7:::\n", "utf8");
+  fs.writeFileSync(path.join(FW_ROOT, "etc", "init.d", "rcS"), "#!/bin/sh\ntelnetd -l /bin/sh\n", "utf8");
+  fs.writeFileSync(path.join(FW_ROOT, "etc", "hosts"), "127.0.0.1 localhost\n", "utf8");
+  await evaluate(`(() => {
+    document.querySelector('#fwPath').value = ${JSON.stringify(FW_ROOT)};
+    document.querySelector('#btnFwHealth').click();
+    return true;
+  })()`);
+  await waitFor(`(document.querySelector('#fwText').textContent || '').includes('固件解包体检报告')`, 30000, "fw health report");
+  const fwH = await evaluate(`({
+    info: document.querySelector('#fwTextInfo').textContent.trim(),
+    text: (document.querySelector('#fwText').textContent || '').slice(0, 400),
+  })`);
+  if (!fwH.info.includes("体检") || !fwH.text.includes("telnetd") || !fwH.text.includes("口令为空")) {
+    throw new Error("fw health unexpected: " + JSON.stringify(fwH));
+  }
+  console.log("    health:", fwH.info);
+
   console.log("[7a] agent workspace quick analysis");
   await evaluate("document.querySelector('#wsbar button[data-ws=\"agent\"]').click()");
   await waitFor(`document.querySelector('#wsAgent').classList.contains('active')`, 5000, "agent workspace");
@@ -391,6 +414,24 @@ async function main() {
   const pdesc = await evaluate("agPendingDesc('patch_bytes', {ea:'0x140001000', bytes:'90 90'})");
   if (!String(pdesc).includes("0x140001000") || !String(pdesc).includes("<code>")) {
     throw new Error("pending summary unexpected: " + pdesc);
+  }
+  const pendRaw = await evaluate(`(() => {
+    S.agent.pending = { name: 'patch_bytes', args: { ea: '0x140001000', bytes: '90 90' }, ts: '12:00:00' };
+    renderAgentPending();
+    const card = document.querySelector('#agPendCard');
+    const res = {
+      visible: !card.classList.contains('hidden'),
+      raw: (card.querySelector('.agraw pre') || {}).textContent || '',
+      note: (card.querySelector('.agraw') || {}).textContent || '',
+      btns: !!document.querySelector('#btnAgAllow') && !!document.querySelector('#btnAgDeny'),
+    };
+    S.agent.pending = null;
+    renderAgentPending();
+    return res;
+  })()`);
+  if (!pendRaw.visible || !pendRaw.raw.includes('"ea": "0x140001000"') || !pendRaw.raw.includes('"bytes": "90 90"') ||
+      !pendRaw.note.includes("原始参数") || !pendRaw.btns) {
+    throw new Error("approval card raw args unexpected: " + JSON.stringify(pendRaw));
   }
   const plabel = await evaluate("agToolLabel('decompile')");
   if (plabel !== "反编译") throw new Error("tool label unexpected: " + plabel);

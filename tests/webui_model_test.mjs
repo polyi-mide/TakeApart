@@ -28,7 +28,8 @@ function resolveBrowser() {
 }
 const EDGE = resolveBrowser();
 const PORT = 9233;
-const URL = "http://127.0.0.1:8721/?v=" + Date.now();
+const TOKEN = (() => { try { return fs.readFileSync(path.join(ROOT, "data", "session.token"), "utf8").trim(); } catch { return ""; } })();
+const URL = "http://127.0.0.1:8721/?v=" + Date.now() + "&token=" + encodeURIComponent(TOKEN);
 const BASE = "http://127.0.0.1:8721";
 const DEFAULT_CFG = { enabled: false, command: "", threads: 4, ctx: 512, max_tokens: 64, timeout: 120 };
 const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), "takeapart_model_edge_"));
@@ -149,7 +150,7 @@ async function shot(name) {
 async function api(method, p, body) {
   const r = await fetch(BASE + p, {
     method,
-    headers: body ? { "Content-Type": "application/json" } : {},
+    headers: body ? { "Content-Type": "application/json", "X-TakeApart-Token": TOKEN } : { "X-TakeApart-Token": TOKEN },
     body: body ? JSON.stringify(body) : undefined,
   });
   return r.json();

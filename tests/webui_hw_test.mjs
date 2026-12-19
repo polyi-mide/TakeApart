@@ -25,7 +25,8 @@ function resolveBrowser() {
 }
 const EDGE = resolveBrowser();
 const PORT = 9232;
-const URL = "http://127.0.0.1:8721/?v=" + Date.now();
+const TOKEN = (() => { try { return fs.readFileSync(path.join(ROOT, "data", "session.token"), "utf8").trim(); } catch { return ""; } })();
+const URL = "http://127.0.0.1:8721/?v=" + Date.now() + "&token=" + encodeURIComponent(TOKEN);
 // Altium 样本目录：默认探 %TEMP%\altium2kicad\Tests，可用 TAKEAPART_HW_SAMPLES 指定
 const HW_DIR = process.env.TAKEAPART_HW_SAMPLES
   || path.join(os.tmpdir(), "altium2kicad", "Tests");
@@ -125,7 +126,7 @@ async function main() {
   await send("Emulation.setDeviceMetricsOverride", { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
 
   // 清空服务端硬件状态，保证从初始态进入
-  await fetch("http://127.0.0.1:8721/api/hw/close", { method: "POST" }).catch(() => {});
+  await fetch("http://127.0.0.1:8721/api/hw/close", { method: "POST", headers: { "X-TakeApart-Token": TOKEN } }).catch(() => {});
   await send("Page.navigate", { url: URL });
   await sleep(1200);
   await waitFor(`document.querySelector('#wsHardware') !== null`, 20000, "index loaded");
@@ -268,7 +269,7 @@ async function main() {
 
   console.log("[7] errors:", errors.length ? errors : "none");
   if (errors.length) throw new Error("page errors detected");
-  await fetch("http://127.0.0.1:8721/api/hw/close", { method: "POST" }).catch(() => {});
+  await fetch("http://127.0.0.1:8721/api/hw/close", { method: "POST", headers: { "X-TakeApart-Token": TOKEN } }).catch(() => {});
   console.log("HARDWARE WEBUI TEST: PASS");
 }
 

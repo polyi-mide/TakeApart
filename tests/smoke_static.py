@@ -63,7 +63,7 @@ def main():
         print("    total:", len(st["strings"]), "hits:", [(hex(h["ea"]), h["text"]) for h in hits[:4]])
 
         print("[7] search KEY bytes")
-        sr = eng.call("search", {"pattern": "52 45 56 42 45 4e 43 48", "max": 20})
+        sr = eng.call("search", {"pattern": "54 41 4b 45 41 50 41 52 54", "max": 20})
         print("    results:", [hex(r) for r in sr["results"][:5]])
 
         print("[8] segments")

@@ -13,6 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import uvicorn
 
+from takeapart import session_auth
+
 
 def pick_port(preferred: int) -> int:
     for port in range(preferred, preferred + 30):
@@ -34,10 +36,12 @@ def main():
     args = ap.parse_args()
 
     port = pick_port(args.port)
-    url = f"http://127.0.0.1:{port}/"
+    token = session_auth.get_token()
+    url = f"http://127.0.0.1:{port}/?token={token}"
     print("=" * 58)
     print("  TakeApart · 静态分析 + 动态调试")
     print(f"  打开浏览器访问: {url}")
+    print("  （token 每次启动随机生成，仅本次会话有效）")
     print("  按 Ctrl+C 退出")
     print("=" * 58)
 

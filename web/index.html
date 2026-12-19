@@ -306,6 +306,7 @@
           <option value="33554432">范围 32 MB</option>
         </select>
         <button id="btnFwStrings" class="ghost" title="提取可打印字符串（ASCII / UTF-16LE）">提取字符串</button>
+        <button id="btnFwHealth" class="ghost" title="体检解包后的根文件系统目录：ELF 加固、硬编码凭据、/etc/shadow、启动脚本、组件版本与 CVE 提示">固件体检</button>
       </div>
       <div id="fwSummary" class="dim small"></div>
     </div>
@@ -528,6 +529,7 @@
       <div class="row">
         <button id="btnAgSettings" class="ghost small">大脑设置</button>
         <button id="btnAgQuick" class="ghost small" title="不调用大模型，直接跑内置剖析流程">快速剖析</button>
+        <button id="btnAgExport" class="ghost small" title="把当前对话导出为 Markdown 到 data/reports">导出对话</button>
         <button id="btnAgReset" class="ghost small">清空对话</button>
       </div>
     </div>
@@ -705,7 +707,8 @@
           <option value="kimi">Kimi / Moonshot（kimi-latest）</option>
           <option value="zhipu">智谱 GLM（glm-4-flash）</option>
           <option value="openai">OpenAI（gpt-4o-mini）</option>
-          <option value="ollama">本地 Ollama（qwen2.5-coder）</option>
+          <option value="ollama">本地 Ollama（qwen2.5-coder，OpenAI 兼容）</option>
+          <option value="lmstudio">本地 LM Studio（127.0.0.1:1234，OpenAI 兼容）</option>
           <option value="custom">自定义 / 其他 OpenAI 兼容接口</option>
         </select>
         <label>接口地址 base_url</label>
@@ -714,7 +717,7 @@
         <input id="agModel" spellcheck="false" placeholder="deepseek-chat">
         <label>API Key <span id="agKeyHint" class="dim small"></span></label>
         <div class="row">
-          <input id="agApiKey" type="password" spellcheck="false" class="grow" placeholder="留空表示保持不变（只保存在本机 data/config.json）">
+          <input id="agApiKey" type="password" spellcheck="false" class="grow" placeholder="留空表示保持不变（Windows 下用 DPAPI 加密保存在本机 data/config.json）">
           <button id="btnAgClearKey" class="ghost small hidden" type="button">清除 Key</button>
         </div>
         <div class="hint" id="agKeyHelp"></div>

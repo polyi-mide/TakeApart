@@ -3,6 +3,8 @@
 import gzip
 import io
 import json
+import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -14,15 +16,25 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PY = ROOT / "vendor" / "python" / "python.exe"
+_vendor_py = ROOT / "vendor" / "python" / "python.exe"
+PY = _vendor_py if _vendor_py.exists() else Path(sys.executable)
 SAMPLE = ROOT / "samples" / "keygenme.exe"
+TOKEN_FILE = ROOT / "data" / "session.token"
 PORT = 8798
 BASE = f"http://127.0.0.1:{PORT}"
+
+
+def _token():
+    try:
+        return TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 def req(method, path, body=None, timeout=240):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     r = urllib.request.Request(BASE + path, data=data, method=method)
+    r.add_header("X-TakeApart-Token", _token())
     if data is not None:
         r.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(r, timeout=timeout) as resp:
@@ -56,82 +68,103 @@ def has_char_A(text):
     return "'a'" in low or "0x41" in low or "65" in low
 
 
+def static_checks():
+    """依赖内置 Ghidra 的多架构反编译检查；CI 环境没有 vendor/ghidra 时跳过。"""
+    if not (ROOT / "vendor" / "ghidra").exists():
+        print("skip Ghidra-dependent decompile checks (vendor/ghidra missing)")
+        return
+    # ARMv7（A 系列）：A32 代码 + 显式入口，直接反编译
+    raw = Path(tempfile.gettempdir()) / "takeapart_fw_arm.bin"
+    blob = bytearray(0x200)
+    # int verify(char *p) { return *p != 'A'; }
+    blob[0x100:0x100 + 28] = bytes.fromhex(
+        "10402de90040a0e10010d4e5410051e30000a0030100a0131080bde8")
+    raw.write_bytes(bytes(blob))
+
+    meta = wait_job_after({"path": str(raw), "proc": "ARM:ARMv7",
+                           "base": "0x08000000", "entry": "0x08000100"})
+    print("arm meta:", meta["proc"], meta["bits"], hex(meta["base"]), "entry", hex(meta["entry"]))
+    assert meta["proc"] == "ARM" and meta["bits"] == 32
+    assert meta["base"] == 0x08000000 and meta["entry"] == 0x08000100
+    dec = req("GET", f"/api/static/decompile?ea={0x08000100}")
+    assert has_char_A(dec["text"]), dec["text"][:300]
+    print("arm decompile:", dec["text"].strip().splitlines()[0])
+
+    # Cortex-M：向量表自动取复位向量（Thumb）
+    mcu = Path(tempfile.gettempdir()) / "takeapart_fw_mcu.bin"
+    mblob = bytearray(0x400)
+    mblob[0:4] = (0x20001000).to_bytes(4, "little")
+    mblob[4:8] = (0x08000101).to_bytes(4, "little")  # Thumb 地址（bit0=1）
+    mblob[0x100:0x112] = bytes.fromhex(
+        "10b504462178412901d1002000e0012010bd")
+    mcu.write_bytes(bytes(mblob))
+    mm = wait_job_after({"path": str(mcu), "proc": "ARM:ARMv7-M", "base": "0x08000000"})
+    assert mm["entry"] == 0x08000100, hex(mm["entry"])  # 向量表 PC & ~1
+    dt = req("GET", f"/api/static/decompile?ea={0x08000100}")
+    assert has_char_A(dt["text"]), dt["text"][:300]
+    print("cortex-m decompile:", dt["text"].strip().splitlines()[0])
+
+    # 裸 MIPS32（小端/大端）：worker 会自动套 ELF 头，按 32 位加载并反编译
+    mips_words = [0x27BDFFF8, 0xAFBF0004, 0x90820000, 0x38420041,
+                  0x2C420001, 0x8FBF0004, 0x03E00008, 0x27BD0008]
+    for label, proc, base, endian in [
+            ("mipsle", "mipsl", 0x80000000, "<"),
+            ("mipsbe", "mipsb", 0x80000000, ">")]:
+        p = Path(tempfile.gettempdir()) / f"takeapart_fw_{label}.bin"
+        p.write_bytes(b"".join(struct.pack(endian + "I", w) for w in mips_words))
+        m = wait_job_after({"path": str(p), "proc": proc,
+                            "base": hex(base), "entry": hex(base)})
+        print(f"{label} meta:", m["proc"], m["bits"], hex(m["base"]))
+        assert m["proc"] == proc and m["bits"] == 32, m
+        assert m["base"] == base and m["entry"] == base, m
+        d = req("GET", f"/api/static/decompile?ea={base}")
+        assert has_char_A(d["text"]), d["text"][:300]
+        print(f"{label} decompile:", d["text"].strip().splitlines()[0])
+
+    # 裸 ARM64：原生 binary loader + ARMv8-A
+    p64 = Path(tempfile.gettempdir()) / "takeapart_fw_arm64.bin"
+    p64.write_bytes(b"\x00" * 0x100 + struct.pack("<II", 0x52800820, 0xD65F03C0))
+    m64 = wait_job_after({"path": str(p64), "proc": "ARM:ARMv8-A", "entry": "0x100"})
+    print("arm64 meta:", m64["proc"], m64["bits"])
+    assert m64["proc"] == "ARM" and m64["bits"] == 64, m64
+    d64 = req("GET", f"/api/static/decompile?ea={0x100}")
+    assert has_char_A(d64["text"]), d64["text"][:300]
+
+    # 裸 PPC32 大端：ELF 垫片 + hexppc
+    ppc = Path(tempfile.gettempdir()) / "takeapart_fw_ppc.bin"
+    ppc.write_bytes(b"".join(struct.pack(">I", w) for w in [0x38600041, 0x4E800020]))
+    mp = wait_job_after({"path": str(ppc), "proc": "ppc",
+                         "base": "0x400000", "entry": "0x400000"})
+    print("ppc meta:", mp["proc"], mp["bits"], hex(mp["base"]))
+    assert mp["proc"] == "PPC" and mp["bits"] == 32, mp
+    dp = req("GET", f"/api/static/decompile?ea={0x400000}")
+    assert has_char_A(dp["text"]), dp["text"][:300]
+
+
+def _restore_token(old):
+    try:
+        if old is None:
+            if TOKEN_FILE.exists():
+                TOKEN_FILE.unlink()
+        else:
+            TOKEN_FILE.write_text(old, encoding="utf-8")
+    except OSError:
+        pass
+
+
 def main():
     if not PY.exists():
-        raise SystemExit(f"missing bundled python: {PY}")
+        raise SystemExit(f"missing python: {PY}")
+    old_token = TOKEN_FILE.read_text(encoding="utf-8") if TOKEN_FILE.exists() else None
     srv = subprocess.Popen([str(PY), "run.py", "--no-browser", "--port", str(PORT)],
                            cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         health = wait_health()
-        assert str(ROOT) in health["gdb"], health["gdb"]
+        if (ROOT / "vendor" / "gdb").exists():
+            assert str(ROOT) in health["gdb"], health["gdb"]
         print("bundled gdb:", health["gdb"])
 
-        # ARMv7（A 系列）：A32 代码 + 显式入口，直接反编译
-        raw = Path(tempfile.gettempdir()) / "takeapart_fw_arm.bin"
-        blob = bytearray(0x200)
-        # int verify(char *p) { return *p != 'A'; }
-        blob[0x100:0x100 + 28] = bytes.fromhex(
-            "10402de90040a0e10010d4e5410051e30000a0030100a0131080bde8")
-        raw.write_bytes(bytes(blob))
-
-        meta = wait_job_after({"path": str(raw), "proc": "ARM:ARMv7",
-                               "base": "0x08000000", "entry": "0x08000100"})
-        print("arm meta:", meta["proc"], meta["bits"], hex(meta["base"]), "entry", hex(meta["entry"]))
-        assert meta["proc"] == "ARM" and meta["bits"] == 32
-        assert meta["base"] == 0x08000000 and meta["entry"] == 0x08000100
-        dec = req("GET", f"/api/static/decompile?ea={0x08000100}")
-        assert has_char_A(dec["text"]), dec["text"][:300]
-        print("arm decompile:", dec["text"].strip().splitlines()[0])
-
-        # Cortex-M：向量表自动取复位向量（Thumb）
-        mcu = Path(tempfile.gettempdir()) / "takeapart_fw_mcu.bin"
-        mblob = bytearray(0x400)
-        mblob[0:4] = (0x20001000).to_bytes(4, "little")
-        mblob[4:8] = (0x08000101).to_bytes(4, "little")  # Thumb 地址（bit0=1）
-        mblob[0x100:0x112] = bytes.fromhex(
-            "10b504462178412901d1002000e0012010bd")
-        mcu.write_bytes(bytes(mblob))
-        mm = wait_job_after({"path": str(mcu), "proc": "ARM:ARMv7-M", "base": "0x08000000"})
-        assert mm["entry"] == 0x08000100, hex(mm["entry"])  # 向量表 PC & ~1
-        dt = req("GET", f"/api/static/decompile?ea={0x08000100}")
-        assert has_char_A(dt["text"]), dt["text"][:300]
-        print("cortex-m decompile:", dt["text"].strip().splitlines()[0])
-
-        # 裸 MIPS32（小端/大端）：worker 会自动套 ELF 头，按 32 位加载并反编译
-        mips_words = [0x27BDFFF8, 0xAFBF0004, 0x90820000, 0x38420041,
-                      0x2C420001, 0x8FBF0004, 0x03E00008, 0x27BD0008]
-        for label, proc, base, endian in [
-                ("mipsle", "mipsl", 0x80000000, "<"),
-                ("mipsbe", "mipsb", 0x80000000, ">")]:
-            p = Path(tempfile.gettempdir()) / f"takeapart_fw_{label}.bin"
-            p.write_bytes(b"".join(struct.pack(endian + "I", w) for w in mips_words))
-            m = wait_job_after({"path": str(p), "proc": proc,
-                                "base": hex(base), "entry": hex(base)})
-            print(f"{label} meta:", m["proc"], m["bits"], hex(m["base"]))
-            assert m["proc"] == proc and m["bits"] == 32, m
-            assert m["base"] == base and m["entry"] == base, m
-            d = req("GET", f"/api/static/decompile?ea={base}")
-            assert has_char_A(d["text"]), d["text"][:300]
-            print(f"{label} decompile:", d["text"].strip().splitlines()[0])
-
-        # 裸 ARM64：原生 binary loader + ARMv8-A
-        p64 = Path(tempfile.gettempdir()) / "takeapart_fw_arm64.bin"
-        p64.write_bytes(b"\x00" * 0x100 + struct.pack("<II", 0x52800820, 0xD65F03C0))
-        m64 = wait_job_after({"path": str(p64), "proc": "ARM:ARMv8-A", "entry": "0x100"})
-        print("arm64 meta:", m64["proc"], m64["bits"])
-        assert m64["proc"] == "ARM" and m64["bits"] == 64, m64
-        d64 = req("GET", f"/api/static/decompile?ea={0x100}")
-        assert has_char_A(d64["text"]), d64["text"][:300]
-
-        # 裸 PPC32 大端：ELF 垫片 + hexppc
-        ppc = Path(tempfile.gettempdir()) / "takeapart_fw_ppc.bin"
-        ppc.write_bytes(b"".join(struct.pack(">I", w) for w in [0x38600041, 0x4E800020]))
-        mp = wait_job_after({"path": str(ppc), "proc": "ppc",
-                             "base": "0x400000", "entry": "0x400000"})
-        print("ppc meta:", mp["proc"], mp["bits"], hex(mp["base"]))
-        assert mp["proc"] == "PPC" and mp["bits"] == 32, mp
-        dp = req("GET", f"/api/static/decompile?ea={0x400000}")
-        assert has_char_A(dp["text"]), dp["text"][:300]
+        static_checks()
 
         pkg = Path(tempfile.gettempdir()) / "takeapart_fw_pkg.bin"
         payload = SAMPLE.read_bytes()
@@ -222,6 +255,28 @@ def main():
         assert any(h["kind"] == "zip" for h in fast["hits"]), fast["hits"][:5]
         print("fast weak-signature guard: zip survives JFFS2-like noise")
 
+        # 固件体检：对合成根文件系统目录跑 /api/fw/health
+        troot = Path(tempfile.mkdtemp(prefix="takeapart_fw_rootfs_"))
+        try:
+            (troot / "etc" / "init.d").mkdir(parents=True)
+            (troot / "bin").mkdir()
+            (troot / "etc" / "shadow").write_text("root::0:0:99999:7:::\n", encoding="utf-8")
+            (troot / "etc" / "passwd").write_text("root:x:0:0:root:/root:/bin/sh\n", encoding="utf-8")
+            (troot / "etc" / "init.d" / "rcS").write_text(
+                "#!/bin/sh\ntelnetd -l /bin/sh -p 23\nPASSWORD=\"TopSecret123\"\n", encoding="utf-8")
+            (troot / "bin" / "busybox").write_bytes(
+                b"BusyBox v1.31.1 (2020-01-01)\x00OpenSSL 1.1.1k\x00")
+            hl = req("POST", "/api/fw/health", {"path": str(troot)})
+            titles = " | ".join(f["title"] for f in hl["findings"])
+            assert hl["summary"]["high"] >= 3, hl["summary"]
+            assert "1.31.1" in hl["versions"]["busybox"], hl["versions"]
+            assert "1.1.1k" in hl["versions"]["openssl"], hl["versions"]
+            assert "telnetd" in titles, titles
+            assert "固件解包体检报告" in hl["text"] and "BusyBox: 1.31.1" in hl["text"]
+            print("fw health:", hl["summary"], "|", [f["title"] for f in hl["findings"]][:3])
+        finally:
+            shutil.rmtree(troot, ignore_errors=True)
+
         print("FIRMWARE SMOKE: PASS")
     finally:
         srv.terminate()
@@ -229,6 +284,7 @@ def main():
             srv.wait(timeout=10)
         except Exception:
             srv.kill()
+        _restore_token(old_token)
 
 
 def wait_job_after(body):

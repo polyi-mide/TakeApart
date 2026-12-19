@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies (pinned)
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Syntax check (Python + JS)
+        run: |
+          python -m py_compile takeapart/server.py takeapart/agent.py takeapart/fwhealth.py takeapart/session_auth.py takeapart/secretstore.py run.py
+          node --check web/js/app.js
+
+      - name: Agent eval selftest (scoring harness, no LLM)
+        run: python tests/agent_eval.py --selftest
+
+      - name: Hardware smoke (offline Altium engine)
+        run: python tests/smoke_hw.py
+
+      - name: MCP smoke (mock stdio server)
+        run: python tests/smoke_mcp.py
+
+      - name: Security smoke (token / Host / DPAPI / argv / prompt tags)
+        run: python tests/smoke_security.py
+
+      - name: Firmware smoke (scanner / unpack / health; Ghidra checks auto-skip)
+        run: python tests/smoke_firmware.py

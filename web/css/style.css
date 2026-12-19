@@ -525,9 +525,8 @@ aside, section { background: var(--bg); min-width: 0; min-height: 0; }
 .agtool .agtdeny { color: var(--orange); }
 .agpend .agpsum { color: #dbe7f6; line-height: 1.7; }
 .agpend .agpsum code { font-family: var(--mono); font-size: 11px; color: #9fd0ff; overflow-wrap: anywhere; }
-.agpend details.agraw { color: var(--dim); font-size: 11px; }
-.agpend details.agraw summary { cursor: pointer; }
-.agpend details.agraw pre { margin-top: 6px; }
+.agpend div.agraw { color: var(--dim); font-size: 11px; }
+.agpend div.agraw pre { margin-top: 6px; max-height: 150px; }
 .agtestok { color: var(--green); }
 .agtesterr { color: var(--red); }
 

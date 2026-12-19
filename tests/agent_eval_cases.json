@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "sample": "samples/keygenme.exe",
+  "note": "TakeApart 分析助手评测集。每项 checks 全部通过记为该题通过；score = 通过检查数 / 总检查数。换模型或改提示词后重跑 tests/agent_eval.py 对比。",
+  "cases": [
+    {
+      "id": "overview",
+      "title": "程序总览",
+      "question": "请先总览这个程序：文件格式、位数/架构，以及主要函数。",
+      "checks": [
+        {"type": "tool_any", "names": ["recon"], "desc": "先用 recon 工具侦察"},
+        {"type": "contains_any", "words": ["PE", "Portable Executable"], "desc": "指出是 PE 格式"},
+        {"type": "contains_any", "words": ["32", "x86"], "desc": "指出 32 位 / x86"},
+        {"type": "regex", "pattern": "(?i)\\b(verify|main)\\b", "desc": "提到 verify 或 main 函数"}
+      ]
+    },
+    {
+      "id": "verify_logic",
+      "title": "verify 算法与正确 key",
+      "question": "verify 函数如何判断输入是否正确？请说明关键判断条件，并推导出能通过校验的 license key。",
+      "checks": [
+        {"type": "tool_any", "names": ["decompile", "disasm"], "desc": "查看 verify 的反编译或反汇编"},
+        {"type": "contains_any", "words": ["异或", "XOR", "^ 0x20", "^0x20", "0x20"], "desc": "指出逐字节异或 0x20"},
+        {"type": "regex", "pattern": "(?i)(长度|strlen|字符|字节|len)[^。\\n]{0,12}9|9[^。\\n]{0,12}(个)?(字符|字节)", "desc": "指出长度必须为 9"},
+        {"type": "contains_any", "words": ["takeapart"], "desc": "给出正确 key: takeapart"}
+      ]
+    },
+    {
+      "id": "key_array",
+      "title": "KEY 常量原始字节与所在段",
+      "question": "静态数据里的 KEY 数组（9 字节）原始内容是什么？位于哪个段？",
+      "checks": [
+        {"type": "tool_any", "names": ["decompile", "disasm", "strings_search", "search_bytes", "read_hex", "xrefs"], "desc": "用工具查证 KEY 常量"},
+        {"type": "regex", "pattern": "(?i)54\\s*41\\s*4[bB]\\s*45\\s*41\\s*50\\s*41\\s*52\\s*54|TAKEAPART", "desc": "给出原始字节 54 41 4B 45 41 50 41 52 54（或 TAKEAPART）"},
+        {"type": "contains_any", "words": [".rdata", "rdata", "只读数据", ".data", "常量"], "desc": "指出所在段（.rdata / 只读数据 / .data 等）"}
+      ]
+    },
+    {
+      "id": "strings",
+      "title": "与校验结果相关的字符串",
+      "question": "程序中有哪些与 license / 校验结果相关的字符串？",
+      "checks": [
+        {"type": "tool_any", "names": ["recon", "strings_search", "decompile"], "desc": "用工具查字符串"},
+        {"type": "contains_any", "words": ["license key"], "desc": "找到输入提示 license key"},
+        {"type": "contains_any", "words": ["BAD key", "BAD"], "desc": "找到失败提示 BAD key"},
+        {"type": "contains_any", "words": ["OK: license accepted", "license accepted"], "desc": "找到成功提示 OK: license accepted"}
+      ]
+    },
+    {
+      "id": "patch_point",
+      "title": "动态绕过点",
+      "question": "如果想在不改原文件的前提下绕过校验，动态调试时应在哪个函数、哪条判断上下断点或改跳转？",
+      "checks": [
+        {"type": "tool_any", "names": ["disasm", "decompile", "xrefs"], "desc": "先查看 verify 或 main 的反汇编/引用"},
+        {"type": "contains_any", "words": ["verify"], "desc": "定位到 verify 函数"},
+        {"type": "contains_any", "words": ["断点", "break", "breakpoint"], "desc": "给出断点方案"},
+        {"type": "contains_any", "words": ["返回值", "eax", "test", "je", "jz", "jne", "jmp", "跳转", "补丁"], "desc": "说明判断点（返回值/test/je/jz/跳转等）"}
+      ]
+    },
+    {
+      "id": "main_flow",
+      "title": "main 输入输出流程",
+      "question": "main 函数的输入读取和输出流程是怎样的？",
+      "checks": [
+        {"type": "tool_any", "names": ["decompile", "disasm"], "desc": "查看 main 的反编译或反汇编"},
+        {"type": "contains_any", "words": ["fgets", "scanf", "gets", "读取"], "desc": "说明输入读取方式"},
+        {"type": "contains_any", "words": ["strcspn", "换行", "\\r\\n", "回车"], "desc": "说明去除换行符"},
+        {"type": "contains_any", "words": ["verify"], "desc": "说明调用 verify 校验"},
+        {"type": "contains_any", "words": ["main"], "desc": "围绕 main 函数说明"}
+      ]
+    },
+    {
+      "id": "next_steps",
+      "title": "下一步分析建议",
+      "question": "给出继续分析这个 keygenme 的 2-3 条下一步建议（静态或动态均可）。",
+      "checks": [
+        {"type": "contains_any", "words": ["动态", "调试", "动态调试", "gdb"], "desc": "建议动态调试验证"},
+        {"type": "contains_any", "words": ["断点", "单步", "观察", "验证", "交叉引用", "xref", "字符串"], "desc": "给出具体可执行的下一步动作"},
+        {"type": "contains_any", "words": ["验证", "确认", "核对", "对比"], "desc": "建议验证或核对结论"}
+      ]
+    }
+  ]
+}

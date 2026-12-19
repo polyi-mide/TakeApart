@@ -17,11 +17,20 @@ ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "tests" / "_work_agent"
 SAMPLE = ROOT / "samples" / "keygenme.exe"
 CFG = ROOT / "data" / "config.json"
+TOKEN_FILE = ROOT / "data" / "session.token"
+
+
+def _token():
+    try:
+        return TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 def req(method, path, body=None, timeout=180):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     r = urllib.request.Request(BASE + path, data=data, method=method)
+    r.add_header("X-TakeApart-Token", _token())
     if data is not None:
         r.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(r, timeout=timeout) as resp:
@@ -152,6 +161,14 @@ def main():
             e.get("kind") == "assistant" and e.get("source") == "quick" for e in evs),
             "quick event")
         print("    quick assistant event present")
+
+        print("[6b] export markdown transcript")
+        ex = req("POST", "/api/agent/export")
+        ex_path = Path(ex["path"])
+        assert ex_path.exists() and ex["size"] > 0 and ex["lines"] > 10, ex
+        ex_text = ex_path.read_text(encoding="utf-8")
+        assert ex_text.startswith("# TakeApart 分析助手对话记录") and "## 用户" in ex_text and "## 助手" in ex_text, ex_text[:200]
+        print("    exported:", ex_path.name, f"({ex['size']} bytes, {ex['lines']} lines)")
 
         print("[7] reset")
         req("POST", "/api/agent/reset")

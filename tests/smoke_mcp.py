@@ -10,7 +10,8 @@ sys.path.insert(0, str(BASE))
 
 from takeapart.mcp_client import McpManager
 
-PY = str(BASE / "vendor" / "python" / "python.exe")
+_vendor_py = BASE / "vendor" / "python" / "python.exe"
+PY = str(_vendor_py if _vendor_py.exists() else sys.executable)
 MOCK = str(BASE / "tests" / "mock_mcp.py")
 
 print("[1] default config includes REA presets")

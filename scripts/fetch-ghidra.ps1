@@ -1,15 +1,19 @@
 ﻿# 拉取 Ghidra 静态分析内核（开源替代 IDA）与配套 JDK
 # 用法：powershell -ExecutionPolicy Bypass -File .\scripts\fetch-ghidra.ps1
 #       .\scripts\fetch-ghidra.ps1 -Force          # 强制重新下载
-#       .\scripts\fetch-ghidra.ps1 -SkipJdk        # 已有 JDK 21+，只装 Ghidra
+#       .\scripts\fetch-ghidra.ps1 -SkipJdk        # 已有 JDK 25，只装 Ghidra
 # 说明：装到 vendor\ghidra、vendor\jdk，并把 pyghidra/jpype1 解包进 vendor\python。
 #       全部来自官方源（NSA GitHub Releases / Adoptium / PyPI），不含任何本机绝对路径。
+#       版本与 SHA-256 全部写死：Ghidra 12.2 build 20261016、Temurin JDK 25.0.5.1+2、
+#       pyghidra 3.2.0、jpype1 1.8.1、packaging 26.4；下载后逐一校验，不匹配即删除并中止。
 #       Ghidra 12.2 要求 JDK 25（见 Ghidra\application.properties 的 application.java.min）。
 [CmdletBinding()]
 param(
     [string]$GhidraVersion = "12.2",
     [string]$GhidraBuild = "20261016",
-    [string]$JdkVersion = "25",
+    [string]$GhidraSha256 = "2c2cd776db3c1f6a097ba418922378ac3649cadd5e844a6f5f088ae628a7be67",
+    [string]$JdkUrl = "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.1_2.zip",
+    [string]$JdkSha256 = "849d380ab0a64d9098e7d3a2de28beb73841c3b255c8284f019ccd8748c5eb5b",
     [string]$CacheDir = "",
     [switch]$SkipJdk,
     [switch]$ReinstallWheels,
@@ -49,6 +53,16 @@ function Get-File([string]$url, [string]$dest) {
     return $dest
 }
 
+function Assert-Sha256([string]$path, [string]$expected, [string]$label) {
+    if (-not $expected) { return }
+    Say ("校验 SHA-256：" + $label)
+    $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower()
+    if ($actual -ne $expected.ToLower()) {
+        Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        Fail ("SHA-256 不匹配（" + $label + "）：期望 " + $expected + "，实际 " + $actual + "；已删除该文件，请重试下载")
+    }
+}
+
 function Expand-Zip([string]$zip, [string]$dest) {
     if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
@@ -72,6 +86,7 @@ if ((Test-Path $headless) -and -not $Force) {
     $url = "https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_" +
            $GhidraVersion + "_build/" + $zipName
     $zip = Get-File $url (Join-Path $CacheDir $zipName)
+    Assert-Sha256 $zip $GhidraSha256 ("Ghidra " + $GhidraVersion)
     $tmp = Join-Path $CacheDir "_ghidra_extract"
     Expand-Zip $zip $tmp
     $inner = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1
@@ -95,8 +110,10 @@ if ($SkipJdk) {
 } elseif (-not $needJdk) {
     Say ("已存在 JDK：" + $jdkDest)
 } else {
-    $api = "https://api.adoptium.net/v3/binary/latest/$JdkVersion/ga/windows/x64/jdk/hotspot/normal/eclipse?project=jdk"
-    $zip = Get-File $api (Join-Path $CacheDir ("temurin-" + $JdkVersion + "-jdk-win-x64.zip"))
+    # 写死版本与 SHA-256（Temurin 25.0.5.1+2），不再跟随 "latest" 漂移
+    $jdkZipName = Split-Path -Leaf ([uri]::UnescapeDataString($JdkUrl))
+    $zip = Get-File $JdkUrl (Join-Path $CacheDir $jdkZipName)
+    Assert-Sha256 $zip $JdkSha256 "Temurin JDK"
     $tmp = Join-Path $CacheDir "_jdk_extract"
     Expand-Zip $zip $tmp
     $inner = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1
@@ -109,16 +126,15 @@ if ($SkipJdk) {
 }
 
 # ---------------- 3. PyGhidra（纯 Python 侧绑定） ----------------
-function Get-WheelUrl([string]$project, [string]$match) {
-    $meta = Invoke-RestMethod -Uri ("https://pypi.org/pypi/" + $project + "/json") -TimeoutSec 120
-    $files = $meta.releases.($meta.info.version)
-    foreach ($f in $files) {
+function Get-WheelUrl([string]$project, [string]$version, [string]$match) {
+    $meta = Invoke-RestMethod -Uri ("https://pypi.org/pypi/" + $project + "/" + $version + "/json") -TimeoutSec 120
+    foreach ($f in $meta.urls) {
         if ($f.filename -like $match) { return $f.url }
     }
     return $null
 }
 
-function Install-Wheel([string]$project, [string]$match, [string]$module = "") {
+function Install-Wheel([string]$project, [string]$version, [string]$match, [string]$sha256, [string]$module = "") {
     $targets = @((Join-Path $SitePackages $project), (Join-Path $SitePackages ($project.Replace("-", "_"))))
     if ($module) { $targets += (Join-Path $SitePackages $module) }
     $present = $false
@@ -128,10 +144,11 @@ function Install-Wheel([string]$project, [string]$match, [string]$module = "") {
         Say ($project + " 已存在，跳过")
         return
     }
-    $url = Get-WheelUrl $project $match
+    $url = Get-WheelUrl $project $version $match
     if (-not $url) { Fail ("找不到适配当前 Python 的 " + $project + " wheel（" + $match + "）") }
     $name = Split-Path -Leaf ([uri]::UnescapeDataString($url))
     $whl = Get-File $url (Join-Path $CacheDir $name)
+    Assert-Sha256 $whl $sha256 ($project + " wheel")
     $tmp = Join-Path $CacheDir ("_whl_" + $project)
     if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -161,9 +178,9 @@ function Install-Wheel([string]$project, [string]$match, [string]$module = "") {
 }
 
 if (-not (Test-Path $SitePackages)) { Fail "缺少 vendor\python\Lib\site-packages（Python 运行时未随项目携带）" }
-Install-Wheel "pyghidra" "pyghidra-*.whl" "pyghidra"
-Install-Wheel "jpype1" "jpype1-*cp312*win_amd64.whl" "jpype"
-Install-Wheel "packaging" "packaging-*-py3-none-any.whl" "packaging"
+Install-Wheel "pyghidra" "3.2.0" "pyghidra-3.2.0-*.whl" "9a8c4a5825daa51fc1a94c13380c9526c7ceda2e51bdba5e05c6f035c3c6d971" "pyghidra"
+Install-Wheel "jpype1" "1.8.1" "jpype1-1.8.1-cp312-cp312-win_amd64.whl" "0a13024e78f15ce818d2c464e5c777cf27666b20416ea944d93b449e9fc269b2" "jpype"
+Install-Wheel "packaging" "26.4" "packaging-26.4-py3-none-any.whl" "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2" "packaging"
 
 # ---------------- 4. 自检 + 状态 ----------------
 $py = Join-Path $Vendor "python\python.exe"

@@ -15,11 +15,20 @@ ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "tests" / "_work"
 SAMPLE = ROOT / "samples" / "keygenme.exe"
 SLEEPY = ROOT / "samples" / "sleepy.exe"
+TOKEN_FILE = ROOT / "data" / "session.token"
+
+
+def _token():
+    try:
+        return TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 def req(method, path, body=None, timeout=180):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     r = urllib.request.Request(BASE + path, data=data, method=method)
+    r.add_header("X-TakeApart-Token", _token())
     if data is not None:
         r.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(r, timeout=timeout) as resp:

@@ -13,9 +13,10 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .static_engine import StaticEngine
 from .gdb_engine import GdbSession
@@ -27,7 +28,9 @@ from .firmware import (
 from .agent import AgentManager
 from .hardware import HardwareEngine
 from .mcp_client import McpManager
+from .fwhealth import analyze_rootfs
 from . import modelfmt
+from . import session_auth
 
 BASE = Path(__file__).resolve().parent.parent
 WEB = BASE / "web"
@@ -84,10 +87,24 @@ def _load_settings():
         pass
     defaults["gdb_cmd"] = _resolve_rel(defaults["gdb_cmd"])
     cmd = defaults["gdb_cmd"] or ""
+    if os.path.basename(cmd).lower() not in ("gdb.exe", "gdb"):
+        cmd = ""
     # 保存的路径可能因项目搬移而失效；找不到时回退内置 GDB
     if (not cmd) or (("\\" in cmd or "/" in cmd) and not os.path.exists(cmd)):
         defaults["gdb_cmd"] = _detect_gdb()
+    else:
+        defaults["gdb_cmd"] = cmd
     return defaults
+
+
+def _check_gdb_cmd(value):
+    """只允许指向 GDB 可执行文件，避免设置接口被当成任意程序启动器。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if os.path.basename(text).lower() not in ("gdb.exe", "gdb"):
+        raise HTTPException(status_code=400, detail="gdb_cmd 只允许指向 GDB 可执行文件（gdb.exe / gdb）")
+    return text
 
 
 def _detect_gdb():
@@ -210,7 +227,6 @@ class CommentReq(BaseModel):
 
 class LoadReq(BaseModel):
     path: str
-    gdb_cmd: str = ""
     remote: str = ""
     arch: str = ""
 
@@ -445,14 +461,23 @@ async def lifespan(app):
 
 
 app = FastAPI(title="TakeApart", lifespan=lifespan)
+# 只接受本机 Host，挡掉 DNS 重绑定页面对 127.0.0.1 的跨域访问
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 app.mount("/static", StaticFiles(directory=str(WEB)), name="static")
 
 
 @app.middleware("http")
 async def _no_store(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/"):
+        supplied = request.headers.get("x-takeapart-token") or request.query_params.get("token") or ""
+        if not session_auth.check_token(supplied):
+            return JSONResponse(
+                {"detail": "未授权的本地会话请求（缺少或错误的 X-TakeApart-Token）；请通过 TakeApart 窗口或 run.py 打印的带 token 地址访问"},
+                status_code=403,
+            )
     # 桌面版使用持久 WebView2 配置目录，禁止缓存界面资源以免升级后仍加载旧脚本
     resp = await call_next(request)
-    path = request.url.path
     if path == "/" or path.startswith("/static/") or path.startswith("/api/"):
         resp.headers["Cache-Control"] = "no-store"
     return resp
@@ -466,12 +491,14 @@ def index():
 @app.get("/api/health")
 def health():
     settings = _load_settings()
+    # 不回传 agent 配置（可能含密钥密文），只给界面需要的字段
+    safe_settings = {k: settings.get(k, "") for k in ("gdb_cmd", "remote", "last_path")}
     return {
         "ok": True,
         "static_alive": static.alive(),
         "static_log": str(static.log_path),
         "gdb": settings.get("gdb_cmd", ""),
-        "settings": settings,
+        "settings": safe_settings,
         "static_open": bool(static.meta),
         "debug_active": bool(gdb.active),
         "local_llm_ready": bool(agent.local.status().get("ready")),
@@ -487,7 +514,7 @@ def get_settings():
 def post_settings(req: SettingsReq):
     cfg = _load_settings()
     if req.gdb_cmd.strip():
-        cfg["gdb_cmd"] = req.gdb_cmd.strip()
+        cfg["gdb_cmd"] = _check_gdb_cmd(req.gdb_cmd)
     if req.remote is not None:
         cfg["remote"] = req.remote.strip()
     if req.last_path:
@@ -535,6 +562,11 @@ def fw_dtb(req: FwOffsetReq):
 @app.post("/api/fw/strings")
 def fw_strings(req: FwStringsReq):
     return _guard(firmware_strings, req.path, req.offset, req.size, req.min_len, req.max)
+
+
+@app.post("/api/fw/health")
+def fw_health(req: FwScanReq):
+    return _guard(analyze_rootfs, req.path)
 
 
 @app.get("/api/static/status")
@@ -1155,7 +1187,8 @@ def debug_state(force: int = 0):
 @app.post("/api/debug/load")
 def debug_load(req: LoadReq):
     cfg = _load_settings()
-    gdb_cmd = req.gdb_cmd.strip() or cfg.get("gdb_cmd") or _detect_gdb()
+    # 启动哪个 GDB 只由设置页决定（且服务端校验必须是 gdb 可执行文件），请求体不能指定
+    gdb_cmd = cfg.get("gdb_cmd") or _detect_gdb()
     path = os.path.abspath(req.path.strip())
     if not path or not os.path.exists(path):
         raise HTTPException(status_code=404, detail=f"文件不存在: {req.path}")
@@ -1169,7 +1202,6 @@ def debug_load(req: LoadReq):
         gdb.load(path, req.remote or cfg.get("remote", ""), arch)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-    cfg["gdb_cmd"] = gdb_cmd
     if req.remote:
         cfg["remote"] = req.remote.strip()
     _save_settings(cfg)
@@ -1445,6 +1477,7 @@ class AgentConfigReq(BaseModel):
     clear_key: bool = False
     max_steps: Optional[int] = None
     confirm_writes: Optional[bool] = None
+    ack_disable_guard: bool = False
 
 
 class AgentTestReq(BaseModel):
@@ -1490,6 +1523,10 @@ def agent_config_set(req: AgentConfigReq):
     if req.max_steps is not None:
         patch["max_steps"] = max(1, min(int(req.max_steps), 40))
     if req.confirm_writes is not None:
+        if not req.confirm_writes and not req.ack_disable_guard:
+            raise HTTPException(
+                status_code=400,
+                detail="关闭写操作确认需要二次确认（请求体带 ack_disable_guard=true，界面里会弹出确认框）")
         patch["confirm_writes"] = bool(req.confirm_writes)
     try:
         agent.save_config(patch)
@@ -1562,5 +1599,13 @@ def agent_stop():
 def agent_reset():
     try:
         return agent.reset()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/agent/export")
+def agent_export():
+    try:
+        return agent.export_markdown()
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
