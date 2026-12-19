@@ -130,13 +130,17 @@ if ($Clean) {
 
 # ---------------- 4. 组装便携包 ----------------
 Say "== 4/6 组装便携包 =="
-$distRoot = Join-Path $Root $OutDir
+if ([System.IO.Path]::IsPathRooted($OutDir)) {
+    $distRoot = $OutDir
+} else {
+    $distRoot = Join-Path $Root $OutDir
+}
 $stage = Join-Path $distRoot $PackageName
 if (Test-Path $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 $xd = @($distRoot, (Join-Path $Root ".git"),
-        (Join-Path $Root "data"), "__pycache__")
+        (Join-Path $Root "data"), (Join-Path $Root "dist"), "__pycache__")
 if (-not $BundleGhidra) {
     $xd += (Join-Path $Root "vendor\ghidra")
     $xd += (Join-Path $Root "vendor\jdk")
@@ -187,7 +191,8 @@ $mcpTemplate = @'
       "args": ["scripts/rea.mjs", "mcp"],
       "cwd": "../rea",
       "requires": ["dist/mcp/main.js", "node_modules"],
-      "note": "REA 源码（可选）：放到 TakeApart 同级目录，先执行 scripts\\fetch-rea.ps1"
+      "timeout": 600,
+      "note": "REA 7.0（MIT，284 个 MCP 工具，可选）；自动复用 vendor/ghidra 与 vendor/jdk。源码检出缺少 Windows native 控件时，Ghidra 后端不可用，离线 inspect_* 工具仍可用。"
     },
     {
       "name": "rea-npx",
@@ -196,7 +201,8 @@ $mcpTemplate = @'
       "args": ["-y", "rea-agents@7.0.0", "mcp"],
       "cwd": "",
       "requires": [],
-      "note": "REA 在线包（可选）：首次启动需联网下载"
+      "timeout": 600,
+      "note": "REA 发布包（含 Windows native 控件；首次启动需联网）。本地源码缺少 native/windows/build 时优先用它。"
     }
   ]
 }
@@ -277,7 +283,7 @@ Say ("  包体积 " + [math]::Round($total.Sum / 1MB, 1) + " MB / " + $total.Cou
 
 if ($Smoke) {
     Say "  运行冒烟测试…"
-    foreach ($t in @("smoke_hw.py", "smoke_static.py", "smoke_firmware.py", "smoke_debug.py")) {
+    foreach ($t in @("smoke_hw.py", "smoke_rootfs.py", "smoke_static.py", "smoke_firmware.py", "smoke_debug.py")) {
         Say ("    " + $t)
         & $python (Join-Path $Root ("tests\" + $t)) | Out-Null
         if ($LASTEXITCODE -ne 0) { Fail ("冒烟测试失败：" + $t) }
@@ -289,7 +295,7 @@ $zipPath = ""
 if ($Zip) {
     Say "  生成 zip…"
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zipPath = Join-Path $Root (Join-Path $OutDir ($PackageName + "-" + $Version + ".zip"))
+    $zipPath = Join-Path $distRoot ($PackageName + "-" + $Version + ".zip")
     if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
     [System.IO.Compression.ZipFile]::CreateFromDirectory(
         $stage, $zipPath, [System.IO.Compression.CompressionLevel]::Fastest, $true)

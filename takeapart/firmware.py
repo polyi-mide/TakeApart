@@ -501,7 +501,7 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = p.stem.replace(" ", "_")[:40] or "firmware"
     note = ""
-    if kind == "squashfs":
+    if rootfs.can_unpack(kind):
         base = _unique_dir(out_dir, stem, offset, kind)
         try:
             stats = rootfs.unpack(blob, kind, base)
@@ -560,7 +560,7 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
             hit_size = _hit_size(blob, kind, 0)
             if hit_size:
                 out = blob[:hit_size]
-            if kind in ("ext", "fat", "cramfs", "ubifs", "jffs2", "ubi"):
+            if kind in ("ubifs", "jffs2", "ubi"):
                 note = _note_add(note, "根文件系统解包暂不支持该格式，已切出镜像文件")
         elif kind == "zstd":
             raise RuntimeError("zstd 解压需要额外依赖，请先提取原始数据再用 zstd 解压")

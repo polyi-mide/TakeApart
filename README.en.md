@@ -10,7 +10,7 @@ A **desktop** reverse-engineering workbench (native window, not a web page) comb
 - **Six top-level workspaces**: Static Analysis / Dynamic Debugging / Firmware Analysis / Hardware Analysis / Model Analysis / Analysis Agent.
 - **Static engine**: Ghidra 12.2 + PyGhidra, using Ghidra's own decompiler across architectures (x86/x64, ARM/ARM64, MIPS, PowerPC, RISC-V, and whatever else Ghidra supports). Ghidra + JDK are fetched from official sources by a script pinned to exact versions and SHA-256 hashes.
 - **Dynamic engine**: bundled GDB/MI (MinGW-w64 gdb for PE; WSL / remote gdbserver for ELF).
-- **Firmware engine**: multi-format signature scan & extraction, **SquashFS 4.0 rootfs unpack** (LE/BE, gzip/lzma/xz/lz4, sparse blocks, fragments, symlinks, path-safety), raw images loaded per architecture, Cortex-M vector-table entry detection, **post-unpack rootfs health check** (ELF hardening summary, hard-coded credentials / private keys, `/etc/shadow` weak or empty passwords, telnetd / passwordless shell in init scripts, BusyBox / OpenSSL / OpenSSH versions with CVE hints).
+- **Firmware engine**: multi-format signature scan & extraction, **rootfs unpack** (SquashFS 4.0 LE/BE with gzip/lzma/xz/lz4, sparse blocks, fragments; cramfs; ext2/3/4 with direct/indirect blocks and extents; FAT12/16/32 with LFN), bounded decompression with XZ/LZMA dictionary guards, path-safety and a `_takeapart_meta.json` mode/uid/link manifest; raw images loaded per architecture, Cortex-M vector-table entry detection, **post-unpack rootfs health check** (ELF hardening summary, hard-coded credentials / private keys, `/etc/shadow` weak or empty passwords, SUID/SGID, BusyBox applet links, telnetd / passwordless shell in init scripts, BusyBox / OpenSSL / OpenSSH versions with CVE hints).
 - **Hardware engine**: offline parser for Altium `.SchDoc` / `.PcbDoc` / `.PcbLib` / `.PrjPcb` (built-in OLE compound file + record stream parser, no Altium Designer required) producing layers / nets / components / primitives and an SVG view.
 - **Model engine**: offline analysis of GGUF/GGML, safetensors, ONNX, PyTorch/pickle, TFLite, RKNN, ncnn, HDF5, NPY/NPZ, Paddle, CoreML — tensor listing, dangerous-pickle audit, strings, hex view, metadata/tensor editing that always saves to a new file.
 - **Runtime**: bundled embeddable Python 3.12 + FastAPI / uvicorn / capstone + pywebview / pythonnet — zero pip installs.
@@ -68,9 +68,10 @@ Hardware screenshots use test fixtures from the open-source [altium2kicad](https
 **Firmware / IoT**
 - Firmware scan identifies gzip / xz / bzip2 / zstd / lz4 / SquashFS / cramfs / JFFS2 / UBI / cpio / tar / ext / FAT / uImage / DTB / Android boot / TRX / ELF / PE with offset, size and entropy. Deep scan uses a bundled binwalk 2.4.3 magic database (470 signatures).
 - Per-hit actions: extract embedded images / decompress streams, inspect uImage headers (load/entry/CRC), render DTB device trees as text, load ELF/PE into static analysis, extract strings (ASCII / UTF-16LE).
-- **SquashFS root filesystem unpack**: clean-room read-only SquashFS 4.0 parser (LE/BE, gzip/lzma/xz/lz4, sparse blocks, fragments, symlinks, path-safety); extracts to `data/fw/` and runs the health check automatically. LZO/ZSTD images fall back to carving the image with a clear note.
+- **Root filesystem unpack**: clean-room read-only parsers for SquashFS 4.0 (LE/BE, gzip/lzma/xz/lz4, sparse blocks, fragments), cramfs, ext2/3/4 (direct/indirect blocks, extents) and FAT12/16/32 (LFN); extracts to `data/fw/` and runs the health check automatically. Decompression is output-bounded, XZ/LZMA dictionary sizes are checked, and each root gets `_takeapart_meta.json` with mode/uid/gid/link data. LZO/ZSTD SquashFS, JFFS2/UBIFS/UBI, ext4 inline data >60 bytes / bigalloc / encrypted files and exFAT are not supported yet and fall back to carving the image with a clear note.
+- **Real firmware validation**: three official OpenWrt 23.05.5 images (mt7621 / ath79 / mt7620) matched 7-Zip's independent decoder exactly on regular-file lists and sizes (1036 / 1042 / 1023 files); the comparison harness is `tests/fw_real_compare.py`.
 - Raw firmware loading with architecture and base address (e.g. `0x08000000`), automatic Cortex-M reset vector detection.
-- **Firmware health check** (`固件体检`): runs automatically after a tar/zip/cpio/SquashFS unpack, or on demand against any extracted rootfs directory:
+- **Firmware health check** (`固件体检`): runs automatically after a tar/zip/cpio/rootfs unpack, or on demand against any extracted rootfs directory:
   - ELF hardening summary and per-binary table (PIE, NX, stack canary, RELRO full/partial/none);
   - hard-coded passwords / API keys / tokens in scripts and configs, embedded private keys;
   - `/etc/shadow` empty passwords, weak hashes (DES-crypt, MD5-crypt), hash-type census; non-root UID 0 accounts in `/etc/passwd`;
@@ -146,6 +147,12 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -BundleLLM            # als
 
 - Builds check `vendor` components, recompile `TakeApart.exe` from `launcher\TakeApart.c` with gcc, assemble the bundle, scan bundled text files for absolute paths, and optionally run smoke tests and create a zip.
 - The bundled `data\` contains config templates only — no databases, extracted files, logs or reports.
+- Pre-release validation:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\verify-portable.ps1 `
+    -Package dist\TakeApart-portable\TakeApart-portable-<version>.zip
+  ```
+  It expands the zip, checks the Python/GDB/Node/GDB-stdlib runtime, reads `data/build.json`, and runs the rootfs smoke test from inside the package. `.github/workflows/portable.yml` builds and verifies the slim package on a self-hosted Windows runner labelled `takeapart-vendor`, then uploads the zip + `SHA256SUMS.txt` as an Actions artifact (tags also trigger it).
 
 ### Releases and antivirus false positives
 
@@ -170,7 +177,8 @@ set TAKEAPART_TEST=1 && vendor\python\python.exe run.py --no-browser
 vendor\python\python.exe tests\smoke_static.py    :: Ghidra open / disasm / decompile / search / rename / save
 vendor\python\python.exe tests\smoke_debug.py     :: bundled GDB: stdin attach, breakpoints, step, memory, pause, exit
 vendor\python\python.exe tests\smoke_firmware.py  :: self-hosted server: multi-arch load+decompile (skipped without Ghidra), scan, extraction, safe unpack, fw health (masked / reveal / walk limit)
-vendor\python\python.exe tests\smoke_rootfs.py    :: synthetic SquashFS 4.0 (LE/BE): dirs/files/symlinks/path-safety + extract pipeline; set TAKEAPART_FW_SAMPLE to add a real firmware
+vendor\python\python.exe tests\smoke_rootfs.py    :: synthetic SquashFS (LE/BE) + cramfs/ext2-4/FAT12-16-32 + decompression-bomb/dictionary guards + SUID/BusyBox health metadata; set TAKEAPART_FW_SAMPLE to add a real firmware
+vendor\python\python.exe tests\fw_real_compare.py :: optional: set TAKEAPART_FW_SAMPLES and TAKEAPART_7Z to compare 1-3 real firmware extractions against 7-Zip file lists/sizes
 vendor\python\python.exe tests\smoke_security.py  :: self-hosted server: token policy/Host checks, DPAPI + decrypt-failure prompt, gdb_cmd trusted dir, confirm_writes ack, argv exec, prompt-injection tags, dbg_eval side-effect approval, path allowlist + approval memory, transcript cleanup
 vendor\python\python.exe tests\smoke_hw.py        :: Altium SchDoc/PcbDoc/PcbLib offline parsing + SVG (skips missing fixtures)
 vendor\python\python.exe tests\smoke_mcp.py       :: MCP client: mock server start / list tools / call / stop
@@ -184,9 +192,9 @@ node tests\webui_hw_test.mjs                      :: hardware workspace UI test 
 node tests\webui_model_test.mjs                   :: model workspace UI test (generates its own fixtures)
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the Ghidra/GDB-free smoke suite on `windows-latest`: install pinned `requirements.txt` + `pip-audit`, Python/JS syntax checks, eval selftest, hardware / MCP / security / firmware (including health check) / SquashFS rootfs smoke; `concurrency` cancels superseded runs, actions are pinned to commit SHAs, and `data/*.log` artifacts are uploaded on failure. Dependabot opens weekly PRs for pip and actions; tag releases are described under Releases and antivirus false positives.
+GitHub Actions (`.github/workflows/ci.yml`) runs the Ghidra/GDB-free smoke suite on `windows-latest`: install pinned `requirements.txt` + `pip-audit`, Python/JS syntax checks, eval selftest, hardware / MCP / security / firmware (including health check) / rootfs (SquashFS/cramfs/ext/FAT) smoke; `concurrency` cancels superseded runs, actions are pinned to commit SHAs, and `data/*.log` artifacts are uploaded on failure. Dependabot opens weekly PRs for pip and actions; tag releases are described under Releases and antivirus false positives.
 
-The static and dynamic core paths need `vendor/` (Ghidra/JDK/GDB), which GitHub-hosted runners do not have. They live in `.github/workflows/core-nightly.yml`: a self-hosted Windows runner labelled `takeapart-vendor` runs `smoke_static` (open / decompile / rename / save), `smoke_debug` (stdin attach / breakpoints / step / memory), `smoke_rootfs` (SquashFS LE/BE) and optional `smoke_rea` daily at 03:00 or on manual dispatch; REA-related steps skip automatically when `../rea` is absent.
+The static and dynamic core paths need `vendor/` (Ghidra/JDK/GDB), which GitHub-hosted runners do not have. They live in `.github/workflows/core-nightly.yml`: a self-hosted Windows runner labelled `takeapart-vendor` runs `smoke_static` (open / decompile / rename / save), `smoke_debug` (stdin attach / breakpoints / step / memory), `smoke_rootfs` (all rootfs formats) and optional `smoke_rea` daily at 03:00 or on manual dispatch; REA-related steps skip automatically when `../rea` is absent; setting the repository variables `TAKEAPART_FW_SAMPLES` / `TAKEAPART_7Z` also runs `fw_real_compare.py` against 7-Zip. The slim portable package is built and verified by `.github/workflows/portable.yml` on the same kind of runner (`build.ps1 -Clean -Smoke -Zip` → `verify-portable.ps1` → Actions artifact; tags also trigger it).
 
 ## License
 

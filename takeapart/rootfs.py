@@ -15,6 +15,7 @@ import hashlib
 import json
 import lzma
 import os
+import stat
 import struct
 import zlib
 
@@ -42,24 +43,120 @@ class UnsupportedRootfs(RootfsError):
     pass
 
 
+def _zlib_bounded(raw, want):
+    """有输出上限的 zlib/gzip 解压，避免解压炸弹。"""
+    try:
+        d = zlib.decompressobj()
+        return d.decompress(raw, want)
+    except zlib.error:
+        d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        return d.decompress(raw, want)
+
+
+def _read_vli(buf, pos, end):
+    value = 0
+    shift = 0
+    for _ in range(9):
+        if pos >= end:
+            raise RootfsError("XZ 长度字段截断")
+        b = buf[pos]
+        pos += 1
+        value |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return value, pos
+        shift += 7
+    raise RootfsError("XZ 长度字段过长")
+
+
+def _xz_guard(raw, want):
+    """检查 XZ 块头的声明输出与 LZMA2 字典大小，挡住解压炸弹。
+
+    SquashFS 每个压缩块是一个独立 XZ 流，块头会声明 uncompressed size
+    和 LZMA2 dict_size；两者都必须落在当前块的上限内。
+    """
+    if raw[:6] != b"\xfd7zXZ\x00":
+        return
+    if len(raw) < 16:
+        raise RootfsError("XZ 流头不完整")
+    pos = 12
+    hdr_size = (raw[pos] + 1) * 4
+    if hdr_size < 8 or pos + hdr_size > len(raw):
+        raise RootfsError("XZ 块头尺寸异常")
+    flags = raw[pos + 1]
+    p = pos + 2
+    end = pos + hdr_size - 4  # 去掉块头 CRC32
+    if flags & 0x40:
+        _comp, p = _read_vli(raw, p, end)
+    if flags & 0x80:
+        usize, p = _read_vli(raw, p, end)
+        if usize > want:
+            raise RootfsError("XZ 声明输出 %d 超过上限 %d" % (usize, want))
+    limit = max(4 * 1024 * 1024, want)
+    for _ in range((flags & 0x03) + 1):
+        fid, p = _read_vli(raw, p, end)
+        psize, p = _read_vli(raw, p, end)
+        if psize > 64 or p + psize > end:
+            raise RootfsError("XZ 过滤器属性越界")
+        props = raw[p:p + psize]
+        p += psize
+        if fid == 0x21 and psize == 1:
+            prop = props[0]
+            dict_size = (0xFFFFFFFF if prop == 40
+                         else (2 | (prop & 1)) << (prop // 2 + 11))
+            if dict_size > limit:
+                raise RootfsError("XZ 字典 %d 超过上限 %d" % (dict_size, limit))
+
+
+def _lzma_guard(raw, want):
+    """检查 .lzma (LZMA alone) 头里的字典与声明输出大小。"""
+    if len(raw) < 13:
+        raise RootfsError("LZMA 头不完整")
+    dict_size = struct.unpack_from("<I", raw, 1)[0]
+    usize = struct.unpack_from("<Q", raw, 5)[0]
+    limit = max(4 * 1024 * 1024, want)
+    if dict_size > limit:
+        raise RootfsError("LZMA 字典 %d 超过上限 %d" % (dict_size, limit))
+    if usize != 0xFFFFFFFFFFFFFFFF and usize > want:
+        raise RootfsError("LZMA 声明输出 %d 超过上限 %d" % (usize, want))
+
+
 def _lz4_block(src, out_len):
-    """解压 SquashFS 使用的原始 LZ4 block（无帧头，输出长度已知）。"""
+    """解压 SquashFS 使用的原始 LZ4 block（无帧头，输出长度已知）。
+
+    所有长度字段在复制前先与 out_len 比较；扩展长度字节也有上限，
+    避免构造块让循环跑几十亿次或把内存撑爆。
+    """
+    if out_len < 0 or out_len > 64 * 1024 * 1024:
+        raise RootfsError("LZ4 输出长度异常")
     dst = bytearray()
     i = 0
     n = len(src)
+    ext_limit = out_len // 255 + 2
+
+    def read_ext(base):
+        nonlocal i
+        value = base
+        count = 0
+        while True:
+            if i >= n:
+                raise RootfsError("LZ4 长度字节截断")
+            b = src[i]
+            i += 1
+            value += b
+            if b != 255:
+                return value
+            count += 1
+            if count > ext_limit:
+                raise RootfsError("LZ4 长度字段异常")
+
     while i < n:
         token = src[i]
         i += 1
         lit = token >> 4
         if lit == 15:
-            while True:
-                b = src[i]
-                i += 1
-                lit += b
-                if b != 255:
-                    break
+            lit = read_ext(15)
         if lit:
-            if i + lit > n:
+            if lit > out_len - len(dst) or i + lit > n:
                 raise RootfsError("LZ4 字面量越界")
             dst += src[i:i + lit]
             i += lit
@@ -73,18 +170,13 @@ def _lz4_block(src, out_len):
             raise RootfsError("LZ4 回溯偏移非法")
         mlen = token & 0x0F
         if mlen == 15:
-            while True:
-                b = src[i]
-                i += 1
-                mlen += b
-                if b != 255:
-                    break
+            mlen = read_ext(15)
         mlen += 4
+        if mlen > out_len - len(dst):
+            raise RootfsError("LZ4 匹配长度越界")
         start = len(dst) - off
         for k in range(mlen):
             dst.append(dst[start + k])
-        if len(dst) > out_len:
-            raise RootfsError("LZ4 输出超过声明长度")
     if len(dst) != out_len:
         raise RootfsError("LZ4 长度不符：%d != %d" % (len(dst), out_len))
     return bytes(dst)
@@ -133,17 +225,26 @@ class SquashFS:
         return struct.unpack_from(self.e + "Q", b, o)[0]
 
     def _decompress(self, raw, want, what="块"):
+        # 所有解压器都必须带上限：压缩块可以很小，但展开后可能是数 GB
+        if want <= 0:
+            return b""
         c = self.compression
         try:
             if c == 1:
-                out = zlib.decompress(raw)
+                out = _zlib_bounded(raw, want)
             elif c == 2:
-                try:
-                    out = lzma.decompress(raw)
-                except Exception:
-                    out = lzma.decompress(raw, format=lzma.FORMAT_ALONE)
+                if raw[:6] == b"\xfd7zXZ\x00":
+                    _xz_guard(raw, want)
+                    out = lzma.LZMADecompressor(
+                        format=lzma.FORMAT_XZ).decompress(raw, max_length=want)
+                else:
+                    _lzma_guard(raw, want)
+                    out = lzma.LZMADecompressor(
+                        format=lzma.FORMAT_ALONE).decompress(raw, max_length=want)
             elif c == 4:
-                out = lzma.decompress(raw, format=lzma.FORMAT_XZ)
+                _xz_guard(raw, want)
+                out = lzma.LZMADecompressor(
+                    format=lzma.FORMAT_XZ).decompress(raw, max_length=want)
             elif c == 5:
                 out = _lz4_block(raw, want)
             elif c == 3:
@@ -154,7 +255,12 @@ class SquashFS:
                 except Exception as exc:
                     raise UnsupportedRootfs(
                         "SquashFS 使用 ZSTD 压缩，当前未内置 zstandard 解码器") from exc
-                out = zstandard.ZstdDecompressor().decompress(raw, max_output_size=want)
+                limit = max(4 * 1024 * 1024, want)
+                try:
+                    dec = zstandard.ZstdDecompressor(max_window_size=limit)
+                except TypeError:
+                    dec = zstandard.ZstdDecompressor()
+                out = dec.decompress(raw, max_output_size=want)
             else:
                 raise UnsupportedRootfs("未知 SquashFS 压缩类型 %d" % c)
         except UnsupportedRootfs:
@@ -381,6 +487,510 @@ class SquashFS:
                 yield from self.walk(ent["ref"], p, depth + 1, seen)
 
 
+CRAMFS_MAGIC = 0x28CD3D45
+CRAMFS_PAGE = 4096
+CRAMFS_UNCOMPRESSED = 1 << 31
+CRAMFS_DIRECT_PTR = 1 << 30
+
+
+class CramFS:
+    """cramfs 只读解析器（小端，4 KiB 压缩页）。"""
+
+    def __init__(self, data):
+        self.d = data
+        if len(data) < 76:
+            raise RootfsError("cramfs 超级块不完整")
+        magic, size, flags, _future = struct.unpack_from("<IIII", data, 0)
+        if magic != CRAMFS_MAGIC:
+            raise RootfsError("不是 cramfs 镜像（magic 不匹配）")
+        self.size = size or len(data)
+        self.flags = flags
+        self.root = self._inode(data[64:76], 64)
+        if self.root["mode"] == 0:
+            raise RootfsError("cramfs 根 inode 为空")
+
+    @staticmethod
+    def _inode(blob, off):
+        a, b, c = struct.unpack_from("<III", blob, 0)
+        return {
+            "mode": a & 0xFFFF,
+            "uid": (a >> 16) & 0xFFFF,
+            "size": b & 0xFFFFFF,
+            "gid": (b >> 24) & 0xFF,
+            "namelen": c & 0x3F,
+            "offset": (c >> 6) & 0x3FFFFFF,
+            "inode_off": off,
+        }
+
+    @staticmethod
+    def kind(ino):
+        m = ino["mode"]
+        if stat.S_ISDIR(m):
+            return "dir"
+        if stat.S_ISREG(m):
+            return "file"
+        if stat.S_ISLNK(m):
+            return "symlink"
+        if stat.S_ISCHR(m) or stat.S_ISBLK(m):
+            return "dev"
+        if stat.S_ISFIFO(m) or stat.S_ISSOCK(m):
+            return "special"
+        return "unknown"
+
+    def entries(self, ino):
+        start = ino["offset"] << 2
+        end = start + ino["size"]
+        if start <= 0 or end > len(self.d):
+            raise RootfsError("cramfs 目录偏移越界")
+        pos = start
+        while pos + 12 <= end:
+            ent = self._inode(self.d[pos:pos + 12], pos)
+            nbytes = ent["namelen"] << 2
+            if nbytes > 252 or pos + 12 + nbytes > end:
+                raise RootfsError("cramfs 目录项越界")
+            raw = self.d[pos + 12:pos + 12 + nbytes]
+            name = raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
+            ent["name"] = name
+            yield ent
+            pos += 12 + nbytes
+
+    def read_data(self, ino):
+        size = ino["size"]
+        if size == 0:
+            return b""
+        if size > MAX_FILE:
+            raise UnsupportedRootfs("单文件超过 %d MB" % (MAX_FILE // (1024 * 1024)))
+        start = ino["offset"] << 2
+        nblocks = (size + CRAMFS_PAGE - 1) // CRAMFS_PAGE
+        if start <= 0 or start + nblocks * 4 > len(self.d):
+            raise RootfsError("cramfs 块指针表越界")
+        ptrs = struct.unpack_from("<%dI" % nblocks, self.d, start)
+        out = bytearray()
+        for ptr in ptrs:
+            addr = (ptr & 0x3FFFFFFF) << 2
+            want = min(CRAMFS_PAGE, size - len(out))
+            if addr <= 0 or addr >= len(self.d):
+                raise RootfsError("cramfs 数据块偏移越界")
+            chunk = memoryview(self.d)[addr:]
+            if ptr & (CRAMFS_UNCOMPRESSED | CRAMFS_DIRECT_PTR):
+                data = bytes(chunk[:want])
+            else:
+                data = _zlib_bounded(chunk, want)
+            if len(data) < want:
+                raise RootfsError("cramfs 数据块不完整")
+            out += data[:want]
+        return bytes(out[:size])
+
+
+EXT4_EXTENTS_FL = 0x00080000
+EXT4_INLINE_DATA_FL = 0x10000000
+EXT4_ENCRYPT_FL = 0x00000800
+EXT4_FEATURE_INCOMPAT_FILETYPE = 0x0002
+EXT4_FEATURE_INCOMPAT_EXTENTS = 0x0040
+EXT4_FEATURE_INCOMPAT_64BIT = 0x0080
+EXT4_FEATURE_RO_COMPAT_BIGALLOC = 0x0200
+EXT4_EXTENT_MAGIC = 0xF30A
+
+
+class ExtFS:
+    """ext2/3/4 只读解析器（extents + 直接/间接块）。"""
+
+    def __init__(self, data):
+        self.d = data
+        if len(data) < 2048:
+            raise RootfsError("ext 超级块不完整")
+        sb = data[1024:2048]
+        self.inodes_count = struct.unpack_from("<I", sb, 0)[0]
+        self.blocks_count = struct.unpack_from("<I", sb, 4)[0]
+        self.first_data_block = struct.unpack_from("<I", sb, 20)[0]
+        self.log_block_size = struct.unpack_from("<I", sb, 24)[0]
+        self.blocks_per_group = struct.unpack_from("<I", sb, 32)[0]
+        self.inodes_per_group = struct.unpack_from("<I", sb, 40)[0]
+        self.magic = struct.unpack_from("<H", sb, 56)[0]
+        self.rev_level = struct.unpack_from("<I", sb, 76)[0]
+        self.inode_size = struct.unpack_from("<H", sb, 88)[0] or 128
+        self.feature_compat = struct.unpack_from("<I", sb, 92)[0]
+        self.feature_incompat = struct.unpack_from("<I", sb, 96)[0]
+        self.feature_ro_compat = struct.unpack_from("<I", sb, 100)[0]
+        desc_size = struct.unpack_from("<H", sb, 254)[0]
+        if self.magic != 0xEF53:
+            raise RootfsError("不是 ext2/3/4 镜像（magic 不匹配）")
+        if self.log_block_size > 6:
+            raise RootfsError("ext block size 异常")
+        self.block_size = 1024 << self.log_block_size
+        if self.block_size < 1024 or self.block_size > 65536:
+            raise RootfsError("ext block size 异常：%d" % self.block_size)
+        if self.inodes_per_group <= 0 or self.blocks_per_group <= 0:
+            raise RootfsError("ext 组参数异常")
+        if self.inode_size < 128 or self.inode_size > self.block_size:
+            raise RootfsError("ext inode size 异常：%d" % self.inode_size)
+        self.is64 = bool(self.feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT)
+        self.desc_size = desc_size if self.is64 and desc_size >= 32 else 32
+        if self.desc_size > self.block_size:
+            raise RootfsError("ext 组描述符过大")
+        self.filetype = bool(self.feature_incompat & EXT4_FEATURE_INCOMPAT_FILETYPE)
+        self.has_extents = bool(self.feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS)
+        if self.feature_ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC:
+            raise UnsupportedRootfs("ext4 bigalloc 暂不支持")
+        self.gdt_offset = (self.first_data_block + 1) * self.block_size
+        self.ptr_per_block = self.block_size // 4
+        self._extent_cache = {}
+
+    def _read(self, off, size):
+        if off < 0 or size < 0 or off + size > len(self.d):
+            raise RootfsError("ext 读取越界 @0x%x + %d" % (off, size))
+        return self.d[off:off + size]
+
+    def _ptr(self, block_no, index):
+        if block_no <= 0:
+            return 0
+        off = block_no * self.block_size + index * 4
+        if off + 4 > len(self.d):
+            return 0
+        return struct.unpack_from("<I", self.d, off)[0]
+
+    def inode(self, ino):
+        if ino < 1 or ino > self.inodes_count:
+            raise RootfsError("ext inode 越界：%d" % ino)
+        group = (ino - 1) // self.inodes_per_group
+        index = (ino - 1) % self.inodes_per_group
+        desc = self.gdt_offset + group * self.desc_size
+        if desc + 32 > len(self.d):
+            raise RootfsError("ext 组描述符越界")
+        table = struct.unpack_from("<I", self.d, desc + 8)[0]
+        if self.is64 and self.desc_size >= 0x2C:
+            table |= struct.unpack_from("<I", self.d, desc + 0x28)[0] << 32
+        off = table * self.block_size + index * self.inode_size
+        raw = self._read(off, self.inode_size)
+        mode = struct.unpack_from("<H", raw, 0)[0]
+        uid = struct.unpack_from("<H", raw, 2)[0]
+        size_lo = struct.unpack_from("<I", raw, 4)[0]
+        gid = struct.unpack_from("<H", raw, 24)[0]
+        links = struct.unpack_from("<H", raw, 26)[0]
+        blocks_lo = struct.unpack_from("<I", raw, 28)[0]
+        flags = struct.unpack_from("<I", raw, 32)[0]
+        block = list(struct.unpack_from("<15I", raw, 40))
+        acl = struct.unpack_from("<I", raw, 104)[0]
+        size_high = struct.unpack_from("<I", raw, 108)[0]
+        blocks_high = struct.unpack_from("<H", raw, 116)[0] if (self.is64 and self.inode_size >= 118) else 0
+        size = size_lo
+        if stat.S_ISREG(mode):
+            size |= size_high << 32
+        blocks = blocks_lo | (blocks_high << 32)
+        if stat.S_ISDIR(mode):
+            kind = "dir"
+        elif stat.S_ISREG(mode):
+            kind = "file"
+        elif stat.S_ISLNK(mode):
+            kind = "symlink"
+        elif stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+            kind = "dev"
+        elif stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+            kind = "special"
+        else:
+            kind = "unknown"
+        return {"ino": ino, "mode": mode, "uid": uid, "gid": gid,
+                "size": size, "links": links, "blocks": blocks,
+                "mtime": struct.unpack_from("<I", raw, 16)[0],
+                "flags": flags, "block": block, "acl": acl,
+                "kind": kind, "raw": raw}
+
+    def _parse_extent_node(self, buf, depth, out, guard=0):
+        if guard > 8 or len(buf) < 12:
+            raise RootfsError("ext extent 树异常")
+        magic, entries, max_entries, node_depth, _gen = struct.unpack_from("<HHHHI", buf, 0)
+        if magic != EXT4_EXTENT_MAGIC:
+            raise RootfsError("ext extent magic 不匹配")
+        if node_depth != depth or entries > max_entries:
+            raise RootfsError("ext extent 头异常")
+        if 12 + entries * 12 > len(buf):
+            raise RootfsError("ext extent 条目越界")
+        if depth == 0:
+            for i in range(entries):
+                lbn, length, start_hi, start_lo = struct.unpack_from("<IHHI", buf, 12 + i * 12)
+                n = length & 0x7FFF
+                if n == 0:
+                    continue
+                out.append((lbn, (start_hi << 32) | start_lo, n, bool(length & 0x8000)))
+        else:
+            for i in range(entries):
+                _lbn, leaf_lo, leaf_hi, _unused = struct.unpack_from("<IIHH", buf, 12 + i * 12)
+                leaf = (leaf_hi << 32) | leaf_lo
+                if leaf <= 0:
+                    continue
+                child = self._read(leaf * self.block_size, self.block_size)
+                self._parse_extent_node(child, depth - 1, out, guard + 1)
+
+    def _extents(self, ino):
+        cached = self._extent_cache.get(ino["ino"])
+        if cached is not None:
+            return cached
+        buf = struct.pack("<15I", *ino["block"])
+        out = []
+        self._parse_extent_node(buf, struct.unpack_from("<H", buf, 6)[0], out)
+        out.sort()
+        self._extent_cache[ino["ino"]] = out
+        return out
+
+    def _block_at(self, ino, lbn):
+        if ino["flags"] & EXT4_EXTENTS_FL:
+            for start, phys, length, unwritten in self._extents(ino):
+                if start <= lbn < start + length:
+                    return 0 if unwritten else phys + (lbn - start)
+            return 0
+        b = ino["block"]
+        per = self.ptr_per_block
+        if lbn < 12:
+            return b[lbn]
+        lbn -= 12
+        if lbn < per:
+            return self._ptr(b[12], lbn)
+        lbn -= per
+        if lbn < per * per:
+            a, r = divmod(lbn, per)
+            q = self._ptr(b[13], a)
+            return self._ptr(q, r)
+        lbn -= per * per
+        if lbn < per * per * per:
+            a, r = divmod(lbn, per * per)
+            q = self._ptr(b[14], a)
+            a, r = divmod(r, per)
+            q = self._ptr(q, a)
+            return self._ptr(q, r)
+        return 0
+
+    def read_data(self, ino):
+        size = ino["size"]
+        if size == 0:
+            return b""
+        if size > MAX_FILE:
+            raise UnsupportedRootfs("单文件超过 %d MB" % (MAX_FILE // (1024 * 1024)))
+        if ino["flags"] & EXT4_ENCRYPT_FL:
+            raise UnsupportedRootfs("ext4 加密文件暂不支持")
+        if ino["flags"] & EXT4_INLINE_DATA_FL:
+            if ino["kind"] == "file" and size <= 60:
+                return bytes(ino["raw"][40:40 + size])
+            raise UnsupportedRootfs("ext4 inline_data 暂不支持（%d 字节）" % size)
+        bs = self.block_size
+        nblocks = (size + bs - 1) // bs
+        out = bytearray()
+        for lbn in range(nblocks):
+            want = min(bs, size - len(out))
+            phys = self._block_at(ino, lbn)
+            if phys <= 0:
+                out += b"\x00" * want
+                continue
+            off = phys * bs
+            data = self._read(off, want)
+            if len(data) < want:
+                raise RootfsError("ext 数据块不完整")
+            out += data
+        return bytes(out[:size])
+
+    def read_dir(self, ino):
+        data = self.read_data(ino)
+        pos = 0
+        n = len(data)
+        while pos + 8 <= n:
+            ino_num = struct.unpack_from("<I", data, pos)[0]
+            rec_len = struct.unpack_from("<H", data, pos + 4)[0]
+            if rec_len < 8 or (rec_len & 3) or pos + rec_len > n:
+                break
+            if self.filetype:
+                name_len = data[pos + 6]
+            else:
+                name_len = struct.unpack_from("<H", data, pos + 6)[0]
+            if ino_num == 0 or name_len == 0:
+                pos += rec_len
+                continue
+            if name_len > rec_len - 8:
+                pos += rec_len
+                continue
+            name = data[pos + 8:pos + 8 + name_len].decode("utf-8", "replace")
+            yield ino_num, name
+            pos += rec_len
+
+    def read_symlink(self, ino):
+        size = ino["size"]
+        if ino["blocks"] == 0 and size <= 60:
+            return bytes(ino["raw"][40:40 + size]).decode("utf-8", "replace")
+        return self.read_data(ino).decode("utf-8", "replace")
+
+
+class FatFS:
+    """FAT12/16/32 只读解析器（含 LFN 长文件名）。"""
+
+    def __init__(self, data):
+        self.d = data
+        if len(data) < 512:
+            raise RootfsError("FAT 引导扇区不完整")
+        bs = data[:512]
+        self.bytes_per_sector = struct.unpack_from("<H", bs, 11)[0]
+        self.sectors_per_cluster = bs[13]
+        self.reserved = struct.unpack_from("<H", bs, 14)[0]
+        self.num_fats = bs[16]
+        self.root_entry_count = struct.unpack_from("<H", bs, 17)[0]
+        total16 = struct.unpack_from("<H", bs, 19)[0]
+        self.total_sectors = total16 or struct.unpack_from("<I", bs, 32)[0]
+        fat16 = struct.unpack_from("<H", bs, 22)[0]
+        self.fat_size = fat16 or struct.unpack_from("<I", bs, 36)[0]
+        self.root_cluster = struct.unpack_from("<I", bs, 44)[0] or 2
+        if (self.bytes_per_sector not in (512, 1024, 2048, 4096)
+                or self.sectors_per_cluster <= 0
+                or self.sectors_per_cluster & (self.sectors_per_cluster - 1)
+                or self.reserved <= 0 or self.num_fats <= 0
+                or self.total_sectors <= 0 or self.fat_size <= 0):
+            raise RootfsError("FAT 引导参数异常")
+        self.cluster_size = self.bytes_per_sector * self.sectors_per_cluster
+        root_dir_sectors = ((self.root_entry_count * 32) + self.bytes_per_sector - 1) // self.bytes_per_sector
+        self.root_dir_sectors = root_dir_sectors
+        self.first_data_sector = self.reserved + self.num_fats * self.fat_size + root_dir_sectors
+        self.data_sectors = self.total_sectors - self.first_data_sector
+        if self.data_sectors <= 0:
+            raise RootfsError("FAT 数据区为空")
+        self.cluster_count = self.data_sectors // self.sectors_per_cluster
+        if self.cluster_count < 4085:
+            self.bits = 12
+        elif self.cluster_count < 65525:
+            self.bits = 16
+        else:
+            self.bits = 32
+        self.fat_offset = self.reserved * self.bytes_per_sector
+        self.root_offset = (self.reserved + self.num_fats * self.fat_size) * self.bytes_per_sector
+        self.max_clusters = self.cluster_count + 2
+
+    def _cluster_off(self, cluster):
+        return (self.first_data_sector + (cluster - 2) * self.sectors_per_cluster) * self.bytes_per_sector
+
+    def _fat_entry(self, cluster):
+        if cluster < 0 or cluster >= self.max_clusters:
+            return 0x0FFFFFFF
+        if self.bits == 12:
+            off = self.fat_offset + cluster + cluster // 2
+            if off + 2 > len(self.d):
+                return 0x0FFF
+            value = struct.unpack_from("<H", self.d, off)[0]
+            return (value >> 4) if (cluster & 1) else (value & 0x0FFF)
+        if self.bits == 16:
+            off = self.fat_offset + cluster * 2
+            if off + 2 > len(self.d):
+                return 0xFFFF
+            return struct.unpack_from("<H", self.d, off)[0]
+        off = self.fat_offset + cluster * 4
+        if off + 4 > len(self.d):
+            return 0x0FFFFFFF
+        return struct.unpack_from("<I", self.d, off)[0] & 0x0FFFFFFF
+
+    def _eoc(self, value):
+        if self.bits == 12:
+            return value >= 0x0FF8
+        if self.bits == 16:
+            return value >= 0xFFF8
+        return value >= 0x0FFFFFF8
+
+    def _bad(self, value):
+        if self.bits == 12:
+            return value == 0x0FF7
+        if self.bits == 16:
+            return value == 0xFFF7
+        return value == 0x0FFFFFF7
+
+    def chain(self, start):
+        out = []
+        seen = set()
+        cluster = start
+        while 2 <= cluster < self.max_clusters and cluster not in seen:
+            seen.add(cluster)
+            out.append(cluster)
+            if len(out) > 1000000:
+                raise RootfsError("FAT 簇链异常")
+            nxt = self._fat_entry(cluster)
+            if self._eoc(nxt) or self._bad(nxt) or nxt < 2:
+                break
+            cluster = nxt
+        return out
+
+    def read_clusters(self, start, size=None):
+        if start < 2:
+            return b""
+        out = bytearray()
+        for cluster in self.chain(start):
+            off = self._cluster_off(cluster)
+            chunk = self.d[off:off + self.cluster_size]
+            if not chunk:
+                break
+            out += chunk
+            if size is None and len(out) > 64 * 1024 * 1024:
+                break
+            if size is not None and len(out) >= size:
+                break
+        return bytes(out[:size]) if size is not None else bytes(out)
+
+    @staticmethod
+    def _short_name(raw):
+        name = raw[:8].decode("ascii", "replace").rstrip()
+        ext = raw[8:11].decode("ascii", "replace").rstrip()
+        if name == "":
+            return ""
+        return name + ("." + ext if ext else "")
+
+    @staticmethod
+    def _lfn_text(ent):
+        raw = ent[1:11] + ent[14:26] + ent[28:32]
+        text = raw.decode("utf-16le", "replace")
+        text = text.split("\x00", 1)[0].replace("\uffff", "")
+        return text
+
+    def entries(self, data):
+        lfn = {}
+        pos = 0
+        n = len(data)
+        while pos + 32 <= n:
+            ent = data[pos:pos + 32]
+            pos += 32
+            first = ent[0]
+            if first == 0:
+                break
+            if first == 0xE5:
+                lfn = {}
+                continue
+            attr = ent[11]
+            if attr == 0x0F:
+                seq = ent[0] & 0x3F
+                lfn[seq] = self._lfn_text(ent)
+                continue
+            if attr & 0x08:
+                lfn = {}
+                continue
+            name = self._short_name(ent[:11])
+            if lfn:
+                name = "".join(lfn[k] for k in sorted(lfn)).split("\x00", 1)[0]
+                lfn = {}
+            if not name:
+                continue
+            cluster = (struct.unpack_from("<H", ent, 20)[0] << 16) | \
+                struct.unpack_from("<H", ent, 26)[0]
+            size = struct.unpack_from("<I", ent, 28)[0]
+            yield name, attr, cluster, size
+
+    def root_entries(self):
+        if self.bits == 32:
+            yield from self.entries(self.read_clusters(self.root_cluster))
+        else:
+            data = self.d[self.root_offset:self.root_offset + self.root_dir_sectors * self.bytes_per_sector]
+            yield from self.entries(data)
+
+    def dir_entries(self, cluster):
+        yield from self.entries(self.read_clusters(cluster))
+
+    def read_file(self, cluster, size):
+        if size == 0:
+            return b""
+        if size > MAX_FILE:
+            raise UnsupportedRootfs("单文件超过 %d MB" % (MAX_FILE // (1024 * 1024)))
+        return self.read_clusters(cluster, size)
+
+
 class _SafeWriter:
     """把镜像里的名字安全地落到 Windows 目录，挡住路径穿越/保留名/大小写冲突。"""
 
@@ -396,6 +1006,20 @@ class _SafeWriter:
         self.size = 0
         self.notes = []
         self._names = {}
+        self._meta_files = {}
+        self._meta_dirs = {}
+        self._meta_links = {}
+
+    @staticmethod
+    def _meta_of(ino):
+        if not isinstance(ino, dict):
+            return {}
+        out = {}
+        for key in ("mode", "uid", "gid", "mtime"):
+            value = ino.get(key)
+            if isinstance(value, int):
+                out[key] = value
+        return out
 
     def note(self, text):
         if len(self.notes) < MAX_NOTES and text not in self.notes:
@@ -443,7 +1067,7 @@ class _SafeWriter:
             return ""
         return rel
 
-    def mkdir(self, parent, name):
+    def mkdir(self, parent, name, meta=None):
         rel = self._rel(parent, name)
         if not rel:
             return ""
@@ -451,13 +1075,14 @@ class _SafeWriter:
         try:
             path.mkdir(parents=True, exist_ok=True)
             self.dirs += 1
+            self._meta_dirs[rel] = self._meta_of(meta)
         except OSError:
             self.skipped += 1
             self.note("目录创建失败")
             return ""
         return rel
 
-    def file(self, parent, name, data):
+    def file(self, parent, name, data, meta=None):
         if self.files >= self.max_files:
             raise UnsupportedRootfs("文件数超过上限 %d" % self.max_files)
         if self.size + len(data) > self.max_bytes:
@@ -473,26 +1098,42 @@ class _SafeWriter:
             path.write_bytes(data)
             self.files += 1
             self.size += len(data)
+            item = self._meta_of(meta)
+            item["size"] = len(data)
+            self._meta_files[rel] = item
         except OSError as exc:
             self.skipped += 1
             self.note("写入失败：%s" % exc)
 
-    def symlink(self, parent, name, target):
+    def symlink(self, parent, name, target, meta=None):
         rel = self._rel(parent, name)
         if not rel:
             return
         self.links += 1
-        self._links = getattr(self, "_links", {})
-        self._links[rel] = str(target)
+        item = self._meta_of(meta)
+        item["target"] = str(target)
+        self._meta_links[rel] = item
 
-    def finish(self):
-        links = getattr(self, "_links", None)
+    def finish(self, kind=""):
+        links = {rel: item.get("target", "") for rel, item in self._meta_links.items()}
         if links:
             try:
                 (self.root / "_symlinks.json").write_text(
                     json.dumps(links, ensure_ascii=False, indent=1), encoding="utf-8")
             except OSError:
                 pass
+        try:
+            meta = {
+                "format": 1,
+                "kind": kind,
+                "files": self._meta_files,
+                "dirs": self._meta_dirs,
+                "symlinks": self._meta_links,
+            }
+            (self.root / "_takeapart_meta.json").write_text(
+                json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+        except OSError:
+            pass
         return {
             "files": self.files,
             "dirs": self.dirs,
@@ -500,6 +1141,8 @@ class _SafeWriter:
             "skipped": self.skipped,
             "size": self.size,
             "note": "；".join(self.notes),
+            "meta": {"files": len(self._meta_files), "dirs": len(self._meta_dirs),
+                     "links": len(self._meta_links)},
         }
 
 
@@ -522,23 +1165,23 @@ def unpack_squashfs(data, out_dir, base=0):
             writer.note("目录解析失败：%s" % exc)
             continue
         for ent in entries:
-            if ent["type"] in (1, 8):
-                child = writer.mkdir(parent, ent["name"])
-                if child:
-                    stack.append((ent["ref"], child, depth + 1))
-                continue
             try:
                 cino = fs.inode(ent["ref"])
             except RootfsError as exc:
                 writer.skipped += 1
                 writer.note("inode 解析失败：%s" % exc)
                 continue
+            if ent["type"] in (1, 8) or cino["kind"] == "dir":
+                child = writer.mkdir(parent, ent["name"], meta=cino)
+                if child:
+                    stack.append((ent["ref"], child, depth + 1))
+                continue
             kind = cino["kind"]
             try:
                 if kind == "file":
-                    writer.file(parent, ent["name"], fs.read_file(cino))
+                    writer.file(parent, ent["name"], fs.read_file(cino), meta=cino)
                 elif kind == "symlink":
-                    writer.symlink(parent, ent["name"], cino.get("target") or "")
+                    writer.symlink(parent, ent["name"], cino.get("target") or "", meta=cino)
                 else:
                     writer.skipped += 1
             except UnsupportedRootfs:
@@ -546,7 +1189,7 @@ def unpack_squashfs(data, out_dir, base=0):
             except RootfsError as exc:
                 writer.skipped += 1
                 writer.note("%s：%s" % (ent["name"], exc))
-    result = writer.finish()
+    result = writer.finish("squashfs")
     result.update({
         "kind": "squashfs",
         "compression": fs.compression_name,
@@ -556,8 +1199,164 @@ def unpack_squashfs(data, out_dir, base=0):
     return result
 
 
+SUPPORTED_KINDS = {"squashfs", "cramfs", "ext", "fat"}
+
+
+def unpack_fat(data, out_dir):
+    fs = FatFS(data)
+    writer = _SafeWriter(out_dir)
+    seen = set()
+    stack = [(None, "", 0)]
+    while stack:
+        cluster, parent, depth = stack.pop()
+        if depth > MAX_DEPTH:
+            continue
+        if cluster is None:
+            try:
+                entries = list(fs.root_entries())
+            except RootfsError as exc:
+                writer.note("根目录解析失败：%s" % exc)
+                entries = []
+        else:
+            if cluster in seen:
+                continue
+            seen.add(cluster)
+            try:
+                entries = list(fs.dir_entries(cluster))
+            except RootfsError as exc:
+                writer.note("目录解析失败：%s" % exc)
+                continue
+        for name, attr, child_cluster, size in entries:
+            if name in ("", ".", ".."):
+                continue
+            if attr & 0x10:
+                sub = writer.mkdir(parent, name)
+                if sub:
+                    stack.append((child_cluster, sub, depth + 1))
+            else:
+                try:
+                    writer.file(parent, name, fs.read_file(child_cluster, size))
+                except (RootfsError, UnsupportedRootfs) as exc:
+                    writer.skipped += 1
+                    writer.note("%s：%s" % (name, exc))
+    result = writer.finish("fat")
+    result.update({"kind": "fat", "fat_bits": fs.bits})
+    return result
+
+
+def can_unpack(kind):
+    return str(kind or "").lower() in SUPPORTED_KINDS
+
+
+def unpack_cramfs(data, out_dir):
+    fs = CramFS(data)
+    writer = _SafeWriter(out_dir)
+    seen = set()
+    stack = [(fs.root, "", 0)]
+    while stack:
+        ino, parent, depth = stack.pop()
+        ident = (ino["offset"], ino["size"])
+        if ident in seen or depth > MAX_DEPTH:
+            continue
+        seen.add(ident)
+        try:
+            entries = list(fs.entries(ino))
+        except RootfsError as exc:
+            writer.note("目录解析失败：%s" % exc)
+            continue
+        for ent in entries:
+            name = ent.get("name") or ""
+            if name in ("", ".", ".."):
+                continue
+            kind = fs.kind(ent)
+            if kind == "dir":
+                child = writer.mkdir(parent, name, meta=ent)
+                if child:
+                    stack.append((ent, child, depth + 1))
+            elif kind == "file":
+                try:
+                    writer.file(parent, name, fs.read_data(ent), meta=ent)
+                except RootfsError as exc:
+                    writer.skipped += 1
+                    writer.note("%s：%s" % (name, exc))
+            elif kind == "symlink":
+                try:
+                    target = fs.read_data(ent).decode("utf-8", "replace")
+                    writer.symlink(parent, name, target, meta=ent)
+                except RootfsError as exc:
+                    writer.skipped += 1
+                    writer.note("%s：%s" % (name, exc))
+            else:
+                writer.skipped += 1
+    result = writer.finish("cramfs")
+    result.update({"kind": "cramfs", "compression": "zlib", "image_size": fs.size})
+    return result
+
+
+def unpack_ext(data, out_dir):
+    fs = ExtFS(data)
+    writer = _SafeWriter(out_dir)
+    seen = set()
+    stack = [(2, "", 0)]
+    while stack:
+        ino_num, parent, depth = stack.pop()
+        if ino_num in seen or depth > MAX_DEPTH:
+            continue
+        seen.add(ino_num)
+        try:
+            ino = fs.inode(ino_num)
+        except RootfsError as exc:
+            writer.note("inode 解析失败：%s" % exc)
+            continue
+        if ino["kind"] != "dir":
+            continue
+        try:
+            entries = list(fs.read_dir(ino))
+        except (RootfsError, UnsupportedRootfs) as exc:
+            writer.note("目录解析失败：%s" % exc)
+            continue
+        for child_ino, name in entries:
+            if name in ("", ".", ".."):
+                continue
+            try:
+                child = fs.inode(child_ino)
+            except RootfsError as exc:
+                writer.skipped += 1
+                writer.note("%s：%s" % (name, exc))
+                continue
+            kind = child["kind"]
+            if kind == "dir":
+                sub = writer.mkdir(parent, name, meta=child)
+                if sub:
+                    stack.append((child_ino, sub, depth + 1))
+            elif kind == "file":
+                try:
+                    writer.file(parent, name, fs.read_data(child), meta=child)
+                except (RootfsError, UnsupportedRootfs) as exc:
+                    writer.skipped += 1
+                    writer.note("%s：%s" % (name, exc))
+            elif kind == "symlink":
+                try:
+                    writer.symlink(parent, name, fs.read_symlink(child), meta=child)
+                except (RootfsError, UnsupportedRootfs) as exc:
+                    writer.skipped += 1
+                    writer.note("%s：%s" % (name, exc))
+            else:
+                writer.skipped += 1
+    result = writer.finish("ext")
+    result.update({"kind": "ext", "block_size": fs.block_size,
+                   "extents": fs.has_extents, "filetype": fs.filetype})
+    return result
+
+
 def unpack(data, kind, out_dir, base=0):
     kind = str(kind or "").lower()
     if kind == "squashfs":
         return unpack_squashfs(data, out_dir, base=base)
+    if kind == "cramfs":
+        return unpack_cramfs(data, out_dir)
+    if kind == "ext":
+        return unpack_ext(data, out_dir)
+    if kind == "fat":
+        return unpack_fat(data, out_dir)
     raise UnsupportedRootfs("暂不支持 %s 根文件系统解包" % (kind or "该格式"))

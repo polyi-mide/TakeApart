@@ -22,6 +22,8 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: utf-8
+      TAKEAPART_FW_SAMPLES: ${{ vars.TAKEAPART_FW_SAMPLES }}
+      TAKEAPART_7Z: ${{ vars.TAKEAPART_7Z }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -44,8 +46,12 @@ jobs:
       - name: Debug smoke - GDB stdin attach / breakpoint / step / memory
         run: vendor\python\python.exe tests\smoke_debug.py
 
-      - name: Root filesystem smoke (SquashFS LE/BE)
+      - name: Root filesystem smoke (SquashFS/cramfs/ext/FAT)
         run: vendor\python\python.exe tests\smoke_rootfs.py
+
+      - name: Real firmware comparison (optional, repository variables)
+        if: env.TAKEAPART_FW_SAMPLES != ''
+        run: vendor\python\python.exe tests\fw_real_compare.py
 
       - name: REA smoke (optional; skips when ../rea is absent)
         run: vendor\python\python.exe tests\smoke_rea.py

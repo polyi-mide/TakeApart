@@ -3,6 +3,7 @@
 纯 Python、只读、离线；启发式规则给出线索，不替代专业漏洞扫描。
 """
 
+import json
 import os
 import re
 import struct
@@ -43,6 +44,8 @@ _RE_SH_SHELL = re.compile(r"-l\s*/bin/sh\b")
 
 _LEVEL_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 _LEVEL_LABEL = {"high": "高危", "medium": "中危", "low": "低危", "info": "提示"}
+_BUSYBOX_APPLETS = {"telnetd", "ftpd", "tftpd", "httpd", "nc",
+                    "sh", "ash", "login", "su", "passwd"}
 
 
 def _elf_info(data):
@@ -228,12 +231,36 @@ def analyze_rootfs(root: str, reveal: bool = False):
     truncated = False
     limit_hit = False
 
+    # 解包器写入的权限/链接元数据；老版本只写 _symlinks.json，做兼容回退
+    meta = {}
+    meta_files = {}
+    meta_links = {}
+    try:
+        meta_path = p / "_takeapart_meta.json"
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta_files = meta.get("files") or {}
+            meta_links = meta.get("symlinks") or {}
+    except Exception:
+        meta = {}
+        meta_files = {}
+        meta_links = {}
+    if not meta_links:
+        try:
+            old_links = json.loads((p / "_symlinks.json").read_text(encoding="utf-8"))
+            if isinstance(old_links, dict):
+                meta_links = {str(k): {"target": str(v)} for k, v in old_links.items()}
+        except Exception:
+            pass
+
     for dirpath, dirnames, filenames in os.walk(p, topdown=True, followlinks=False,
                                                 onerror=lambda e: None):
         if limit_hit:
             break
         dirnames[:] = sorted(d for d in dirnames if d not in ("proc", "sys"))
         for fn in sorted(filenames):
+            if fn in ("_takeapart_meta.json", "_symlinks.json"):
+                continue
             if total_files >= MAX_FILES:
                 truncated = True
                 limit_hit = True
@@ -380,6 +407,53 @@ def analyze_rootfs(root: str, reveal: bool = False):
                                                   "api_key", "apikey", "access_key", "token") else "medium",
                         f"疑似硬编码凭据：{key}（{rel}）", rel, f"{key} = {shown}")
 
+    # 权限位：SUID/SGID 来自解包元数据（Windows 文件系统本身不保留 Unix mode）
+    suid = []
+    sgid = []
+    for rel, info in sorted(meta_files.items()):
+        if not isinstance(info, dict):
+            continue
+        mode = info.get("mode")
+        if not isinstance(mode, int):
+            continue
+        rel = str(rel).lstrip("/").replace("\\", "/")
+        uid = info.get("uid")
+        gid = info.get("gid")
+        if mode & 0o4000:
+            suid.append(rel)
+            add("high" if uid == 0 else "medium", f"发现 SUID 文件: {rel}", rel,
+                "mode=0o%o uid=%s gid=%s；SUID 程序可让普通用户以文件属主权限执行"
+                % (mode, uid, gid))
+        if mode & 0o2000:
+            sgid.append(rel)
+            add("medium", f"发现 SGID 文件: {rel}", rel,
+                "mode=0o%o uid=%s gid=%s；SGID 程序会以文件所属组权限执行"
+                % (mode, uid, gid))
+
+    # 符号链接：BusyBox 常用 applet 链接（telnetd/ftpd 等）是体检线索
+    busybox_links = []
+    for rel, info in sorted(meta_links.items()):
+        target = info.get("target") if isinstance(info, dict) else info
+        target = str(target or "")
+        rel = str(rel).lstrip("/").replace("\\", "/")
+        name = os.path.basename(rel).lower()
+        base = os.path.basename(target.rstrip("/")) if target else ""
+        if not name or base.lower() != "busybox":
+            continue
+        if name not in _BUSYBOX_APPLETS:
+            continue
+        if len(busybox_links) < 200:
+            busybox_links.append(f"{rel} -> {target}")
+        if name in ("telnetd", "ftpd", "tftpd"):
+            add("medium", f"BusyBox 小程序通过符号链接暴露: {rel} -> {target}", rel,
+                "该 applet 可能提供明文登录或文件传输服务；请确认是否由启动脚本启用")
+        elif name in ("sh", "ash"):
+            add("info", f"BusyBox shell 通过符号链接提供: {rel} -> {target}", rel,
+                "确认该 shell 是否允许口令登录或免密控制台")
+    if busybox_links:
+        add("info", f"BusyBox 符号链接: {len(busybox_links)} 个", "",
+            "、".join(busybox_links[:20]) + (" …" if len(busybox_links) > 20 else ""))
+
     for v in sorted(versions["busybox"]):
         for level, title, detail in _busybox_hints(v):
             add(level, title, "", detail)
@@ -417,6 +491,11 @@ def analyze_rootfs(root: str, reveal: bool = False):
         "versions": {k: sorted(v) for k, v in versions.items()},
         "elfs": elfs,
         "elf_summary": elf_summary,
+        "permissions": {
+            "suid": suid[:200],
+            "sgid": sgid[:200],
+            "busybox_links": busybox_links[:200],
+        },
         "accounts": {
             "login_users": login_users,
             "uid0_non_root": uid0,
@@ -484,6 +563,15 @@ def format_report(r):
         "  UID 0 非 root: " + (", ".join(acc["uid0_non_root"]) or "无"),
         "  空口令: " + (", ".join(acc["empty_password"]) or "无"),
         "  哈希类型: " + (", ".join(f"{k}×{n}" for k, n in acc["hash_types"].items()) or "未识别（无 /etc/shadow）"),
+    ]
+    perm = r.get("permissions") or {}
+    lines += [
+        "",
+        "== 权限与链接 ==",
+        "  SUID: " + (", ".join(perm.get("suid") or []) or "无"),
+        "  SGID: " + (", ".join(perm.get("sgid") or []) or "无"),
+        "  BusyBox 链接: " + (", ".join((perm.get("busybox_links") or [])[:20]) or "未发现"
+                              ) + (" …" if len(perm.get("busybox_links") or []) > 20 else ""),
         "",
         "== 启动脚本 ==",
     ]

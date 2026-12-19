@@ -1,0 +1,85 @@
+name: Portable build (self-hosted)
+
+# 精简便携包：包含 vendor/python、gdb、node、lib，不含 Ghidra/JDK/本地模型。
+# 需要有 vendor 与 gcc 的自托管 Windows runner（标签 takeapart-vendor）。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（留空则用 tag，分支运行时追加 run number）"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    runs-on: [self-hosted, windows, x64, takeapart-vendor]
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Check self-hosted runtime and gcc
+        shell: pwsh
+        run: |
+          $need = @(
+            "vendor\python\python.exe",
+            "vendor\python\pythonw.exe",
+            "vendor\gdb\gdb.exe",
+            "vendor\node\node.exe",
+            "vendor\lib\python3.9",
+            "vendor\ghidra\support\analyzeHeadless.bat",
+            "vendor\jdk\bin\java.exe"
+          )
+          foreach ($rel in $need) {
+            if (-not (Test-Path $rel)) { throw "缺少 $rel；请先在 runner 上准备完整 vendor/" }
+          }
+          $gcc = Get-Command gcc -ErrorAction SilentlyContinue
+          if (-not $gcc -and -not ($env:TAKEAPART_GCC -and (Test-Path $env:TAKEAPART_GCC))) {
+            throw "找不到 gcc；请安装 MinGW-w64 或设置 TAKEAPART_GCC"
+          }
+
+      - name: Build slim portable zip
+        shell: pwsh
+        run: |
+          $version = "${{ github.event.inputs.version }}"
+          if (-not $version) { $version = "${{ github.ref_name }}" }
+          if (-not $version) { $version = "dev" }
+          if ("${{ github.ref_type }}" -ne "tag") {
+            $version = $version + "-" + "${{ github.run_number }}"
+          }
+          .\build.ps1 -Clean -Smoke -Zip -OutDir dist\portable -Version $version
+          if ($LASTEXITCODE -ne 0) { throw "build.ps1 失败" }
+
+      - name: Verify portable package
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem dist\portable\*.zip -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $zip) { throw "没有生成便携 zip" }
+          .\scripts\verify-portable.ps1 -Package $zip.FullName
+          if ($LASTEXITCODE -ne 0) { throw "便携包校验失败" }
+          $hash = Get-FileHash -Algorithm SHA256 $zip.FullName
+          "{0}  {1}" -f $hash.Hash.ToLower(), $zip.Name |
+            Set-Content -Path dist\portable\SHA256SUMS.txt -Encoding ascii
+          Get-Content dist\portable\SHA256SUMS.txt
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: TakeApart-portable
+          path: |
+            dist/portable/*.zip
+            dist/portable/SHA256SUMS.txt
+          retention-days: 14

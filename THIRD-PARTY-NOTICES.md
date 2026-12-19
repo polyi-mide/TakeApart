@@ -109,7 +109,8 @@ TakeApart 自身代码以 **MIT** 许可证发布（见根目录 `LICENSE`）。
 ## 其他说明
 
 - **示例程序**：`samples\keygenme.exe`、`samples\sleepy.exe` 均由项目内附带的 `keygenme.c`、`sleepy.c` 在本机构建，无第三方版权。
-- **SquashFS 解析器**：`takeapart\rootfs.py` 是按公开磁盘格式独立实现的只读解析器，不包含 squashfs-tools（GPL-2.0）或其他实现的代码；只读取用户提供的固件镜像，不修改原始文件。
+- **根文件系统解析器**：`takeapart\rootfs.py` 中的 SquashFS / cramfs / ext2-4 / FAT 解析均为按公开磁盘格式独立实现的只读代码，不包含 squashfs-tools（GPL-2.0）、mke2fs/e2fsprogs、mkfs.fat/dosfstools 或其他实现的代码；只读取用户提供的固件镜像，不修改原始文件。
+- **测试用参考解码器（可选，不随包分发）**：`tests\fw_real_compare.py` 可以调用本机已安装的 7-Zip（LGPL）作为独立解码器，对比文件列表与大小；7-Zip 不在本项目内，也不随便携包分发，仅用于本地或自托管 runner 的验证。
 - **界面资源**：图标为内联 SVG，字体使用系统字体，未嵌入第三方字体或图标库。
 - **可选组件 REA**：不在本包内，默认从同级目录 `..\rea` 探测；需要时执行 `scripts\fetch-rea.ps1` 从上游获取。REA 自身以 **MIT** 许可证发布（<https://github.com/morluto/rea>，npm 包 `rea-agents`）；它驱动的逆向后端（Ghidra / IDA / Cutter / Hopper 等）由使用者自行遵守各自的许可证。
 - **分析产物**：写入 `data\` 下（数据库、解包文件、报告、导出），可直接删除，不影响程序运行。

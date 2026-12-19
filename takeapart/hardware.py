@@ -297,8 +297,13 @@ def _extract_preview(ole):
         hexdata = vals.get("largeimage", "")
         if w <= 0 or h <= 0 or not hexdata:
             return None
-        data = zlib.decompress(bytes.fromhex(hexdata))
+        # 预览图来自不可信文件：限制尺寸与解压输出，避免解压炸弹
+        if w > 8192 or h > 8192:
+            return None
         need = w * h * 4
+        if need > 64 * 1024 * 1024 or len(hexdata) > 128 * 1024 * 1024:
+            return None
+        data = zlib.decompressobj().decompress(bytes.fromhex(hexdata), need)
         if len(data) < need:
             return None
         rows = []

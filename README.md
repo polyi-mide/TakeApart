@@ -73,7 +73,9 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
 - 顶栏「固件扫描」：对 `.bin/.img/升级包` 一键扫描，识别 gzip / xz / bzip2 / zstd / lz4 / SquashFS / cramfs / JFFS2 / UBI / cpio / tar / ext / FAT / uImage / DTB / Android boot / TRX / ELF / PE，并给出偏移、大小、熵
 - 扫描结果逐条可操作：**提取**内嵌镜像、查看 **uImage 头部**（加载/入口/CRC 校验）、**解析设备树（DTB）** 为文本、把识别出的 ELF / PE **载入**静态分析
 - **提取字符串**（ASCII / UTF-16LE，可调最小长度），详情区可导出为文本到 `data/exports/`
-- **根文件系统解包（SquashFS 4.0）**：LE/BE、gzip/lzma/xz/lz4 压缩、稀疏块、fragment、目录与符号链接；提取到 `data/fw/<样本>_<偏移>_squashfs/` 后自动进入固件体检。自研解析器不包含 squashfs-tools 代码；LZO/ZSTD 压缩未内置时会回退为只切出镜像并在结果里说明
+- **根文件系统解包（SquashFS / cramfs / ext2-4 / FAT）**：SquashFS 4.0（LE/BE、gzip/lzma/xz/lz4、稀疏块、fragment）、cramfs、ext2/3/4（直接/间接块、extents）、FAT12/16/32（LFN 长文件名）；提取到 `data/fw/<样本>_<偏移>_<格式>/` 后自动进入固件体检。解包器全部为独立实现，不含 squashfs-tools / mke2fs / mkfs.fat 代码；解压有输出上限和 XZ/LZMA 字典上限，防止解压炸弹。每个解包目录会写 `_takeapart_meta.json`（mode/uid/gid/链接），供体检识别 SUID/SGID 与 BusyBox applet 链接
+- **已知限制**：SquashFS 的 LZO/ZSTD 压缩、JFFS2/UBIFS/UBI 根文件系统、ext4 `inline_data`（>60 字节）/`bigalloc`/加密文件、exFAT 暂不支持；遇到时会回退为“只切出镜像”并在结果里说明，不会假装解包成功
+- **真实固件验证**：OpenWrt 23.05.5 的 mt7621 / ath79 / mt7620 三个官方镜像，与 7-Zip 独立解码结果对比，普通文件列表与大小完全一致（1036 / 1042 / 1023 个文件）；对比脚本为 `tests/fw_real_compare.py`
 - **固件体检**：解包（tar/zip/cpio/SquashFS 等）完成后自动对根目录跑体检，也可点顶栏「固件体检」复查：批量解析 ELF 加固（PIE / NX / Canary / RELRO 汇总与清单）、硬编码口令/密钥与内嵌私钥、`/etc/shadow` 空口令与弱哈希（DES / MD5）、UID 0 非 root 账户、启动脚本里的 `telnetd` / `ftpd` / `-l /bin/sh`、识别 BusyBox / OpenSSL / OpenSSH 版本并给出已知 CVE 提示；报告写入右侧详情区并可导出文本，助手侧对应 `fw_health` 工具
 - 欢迎页「固件载入」：raw 镜像按架构载入（`ARM:ARMv7-M`、`ARM:ARMv7`、`ARM:ARMv8-A`、`mipsl/mipsb`、`ppc/ppc64`、`riscv`（RV64）、`XTENSA`、`8051`、`AVR`、`msp430`、`TRICORE`…），指定载入基址（如 `0x08000000`）
 - **MIPS / PPC / RISC-V 裸镜像**：直接用对应 Ghidra 语言描述符（如 `MIPS:LE:32:default`、`PowerPC:BE:32:default`、`RISCV:LE:64:RV64GC`）载入，位宽与端序由语言确定，不会再出现“裸镜像被当成 64 位分析”的问题；原始 `.bin` 不会被改动
@@ -199,18 +201,22 @@ TakeApart/
 │  ├─ modelfmt.py         # AI 模型结构解析与安全审计（GGUF/safetensors/ONNX/pickle…）
 │  ├─ mcp_client.py       # MCP 客户端（REA 等外部逆向桥，路径全部相对化）
 │  ├─ firmware.py         # 固件特征扫描 / 提取（纯标准库）
-│  ├─ fwhealth.py         # 固件解包目录体检（ELF 加固/凭据/账户/启动脚本/版本 CVE 提示）
+│  ├─ rootfs.py           # SquashFS 4.0 / cramfs / ext2-4 / FAT12-16-32 只读解包（含上限与元数据）
+│  ├─ fwhealth.py         # 固件解包目录体检（ELF 加固/凭据/账户/启动脚本/SUID/BusyBox 链接/版本 CVE 提示）
 │  ├─ session_auth.py     # 每次启动随机生成的本地会话 token（/api/* 鉴权）
 │  └─ secretstore.py      # Windows DPAPI 加解密（API Key 不落明文）
 ├─ web/                   # 原生 JS 单页 UI
 ├─ samples/               # keygenme.exe（XOR 校验，正确输入 takeapart）、sleepy.exe（测试夹具）
-├─ tests/                 # 冒烟测试（静态 / 调试 / API / 固件+体检 / 硬件 / MCP / 助手 / 安全 / 评测集 / 浏览器 UI）
-├─ .github/workflows/ci.yml  # GitHub Actions：windows-latest 上跑不依赖 Ghidra/GDB 的冒烟测试
+├─ tests/                 # 冒烟测试（静态 / 调试 / API / 固件+体检 / 根文件系统 / 硬件 / MCP / 助手 / 安全 / 评测集 / 浏览器 UI）
+├─ .github/workflows/ci.yml          # windows-latest：不依赖 Ghidra/GDB 的冒烟
+├─ .github/workflows/core-nightly.yml # 自托管 runner：静态/调试/根文件系统/REA 核心冒烟
+├─ .github/workflows/portable.yml    # 自托管 runner：构建并校验精简便携包
 ├─ requirements.txt       # 开发/CI 用依赖（版本与 vendor 内一致，已锁版本）
 ├─ build.ps1              # 便携构建：自检 → 编译启动器 → 清理 → 打包 → 校验
 ├─ scripts/fetch-ghidra.ps1  # 首次使用前：下载 Ghidra + JDK + PyGhidra（版本与 SHA-256 写死）
 ├─ scripts/fetch-llm.ps1     # 可选：下载 llama.cpp + Qwen2.5-0.5B 本地小模型
 ├─ scripts/fetch-rea.ps1  # 可选：拉取并编译 REA（MCP 逆向桥）
+├─ scripts/verify-portable.ps1 # 发布前校验：解压/运行时完整性/包内根文件系统冒烟
 ├─ THIRD-PARTY-NOTICES.md # 第三方组件与许可证说明
 └─ docs/                  # 截图
 ```
@@ -235,6 +241,12 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -BundleLLM
 - 分发包的 `data\` 只保留配置模板，不含数据库、解包文件、日志、报告；
 - 配置只写相对路径（`vendor\gdb\gdb.exe`、`../rea`），整个目录可随意复制/改名/移动；
 - 构建后自动扫描包内文本文件，发现本机盘符绝对路径会给出警告；
+- 发布前校验：解压 zip、检查 `TakeApart.exe` / Python / GDB / Node / GDB 标准库是否齐全、核对 `data/build.json` 的 Ghidra 打包状态，并在包内跑一遍根文件系统冒烟：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\verify-portable.ps1 `
+    -Package dist\TakeApart-portable\TakeApart-portable-<version>.zip
+  ```
+- CI 便携包：`.github/workflows/portable.yml` 在带 `takeapart-vendor` 标签的自托管 Windows runner 上执行 `build.ps1 -Clean -Smoke -Zip`，再用 `verify-portable.ps1` 校验，产物（zip + SHA256SUMS）上传到 Actions artifact；tag 推送也会触发。
 - 分发前请阅读 `THIRD-PARTY-NOTICES.md`（Ghidra/JDK/GDB 等组件的许可证说明）。
 
 ### 发布与杀毒误报
@@ -260,7 +272,8 @@ set TAKEAPART_TEST=1 && vendor\python\python.exe run.py --no-browser
 vendor\python\python.exe tests\smoke_static.py   :: Ghidra 打开、反汇编、反编译、搜索、改名、存库
 vendor\python\python.exe tests\smoke_debug.py    :: 内置 GDB：stdin 附加、断点、单步、内存、暂停、退出
 vendor\python\python.exe tests\smoke_firmware.py :: 自起服务：ARM/Cortex-M/MIPS(LE/BE)/ARM64/PPC 载入+反编译（无 Ghidra 自动跳过）、扫描、gzip 提取、容器安全解包、固件体检（默认打码 / 展开明文 / 遍历上限）
-vendor\python\python.exe tests\smoke_rootfs.py   :: 自建 SquashFS 4.0（LE/BE）镜像：目录/文件/符号链接/路径安全 + 提取链路；设 TAKEAPART_FW_SAMPLE 可加测真实固件
+vendor\python\python.exe tests\smoke_rootfs.py   :: 自建 SquashFS（LE/BE）+ cramfs/ext2-4/FAT12-16-32：目录/文件/符号链接/路径安全 + 提取链路 + 解压炸弹/字典上限 + SUID/BusyBox 体检；设 TAKEAPART_FW_SAMPLE 可加测真实固件
+vendor\python\python.exe tests\fw_real_compare.py :: 可选：设 TAKEAPART_FW_SAMPLES 与 TAKEAPART_7Z，对 1-3 个真实固件解包并与 7-Zip 对比普通文件列表/大小
 vendor\python\python.exe tests\smoke_security.py :: 自起服务：token 策略/Host 校验、DPAPI 与解密失败提示、gdb_cmd 受信目录、confirm_writes 二次确认、argv 执行、防注入标签、dbg_eval 副作用审批、路径白名单与审批记忆、历史记录清理
 vendor\python\python.exe tests\smoke_hw.py       :: Altium SchDoc/PcbDoc/PcbLib 离线解析与 SVG 渲染（需 Altium 样本，缺失时自动跳过）
 vendor\python\python.exe tests\smoke_mcp.py      :: MCP 客户端：mock 服务启动/工具列举/调用/停止
@@ -276,9 +289,9 @@ node tests\webui_hw_test.mjs                     :: 先启动服务；硬件工�
 node tests\webui_model_test.mjs                  :: 先启动服务；模型工作区 UI：自检 / 编辑另存 / 字节补丁 / 试跑开关（样例由脚本临时生成）
 ```
 
-GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上跑**不依赖 Ghidra / GDB** 的冒烟测试：安装锁定版本的 `requirements.txt` 并跑 `pip-audit` → Python/JS 语法检查 → 评测集自检 → 硬件 / MCP / 安全 / 固件（含体检）/ SquashFS 根文件系统冒烟；带 `concurrency` 取消重复运行、actions 固定 commit SHA、失败时上传 `data/*.log`。依赖更新由 Dependabot 每周提 PR，tag 发布见「发布与杀毒误报」。
+GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上跑**不依赖 Ghidra / GDB** 的冒烟测试：安装锁定版本的 `requirements.txt` 并跑 `pip-audit` → Python/JS 语法检查 → 评测集自检 → 硬件 / MCP / 安全 / 固件（含体检）/ 根文件系统（SquashFS/cramfs/ext/FAT）冒烟；带 `concurrency` 取消重复运行、actions 固定 commit SHA、失败时上传 `data/*.log`。依赖更新由 Dependabot 每周提 PR，tag 发布见「发布与杀毒误报」。
 
-静态与调试主链路需要 `vendor/`（Ghidra/JDK/GDB），GitHub 托管 runner 没有这些二进制，因此放在 `.github/workflows/core-nightly.yml`：在带 `takeapart-vendor` 标签的自托管 Windows runner 上每日 03:00 或手动触发，依次跑 `smoke_static`（打开 / 反编译 / 改名 / 存库）、`smoke_debug`（stdin attach / 断点 / 单步 / 内存）、`smoke_rootfs`（SquashFS LE/BE）和可选的 `smoke_rea`（同级 `../rea` 不存在时自动跳过）。
+静态与调试主链路需要 `vendor/`（Ghidra/JDK/GDB），GitHub 托管 runner 没有这些二进制，因此放在 `.github/workflows/core-nightly.yml`：在带 `takeapart-vendor` 标签的自托管 Windows runner 上每日 03:00 或手动触发，依次跑 `smoke_static`（打开 / 反编译 / 改名 / 存库）、`smoke_debug`（stdin attach / 断点 / 单步 / 内存）、`smoke_rootfs`（全部根文件系统格式）和可选的 `smoke_rea`（同级 `../rea` 不存在时自动跳过）；如设置仓库变量 `TAKEAPART_FW_SAMPLES` / `TAKEAPART_7Z`，还会跑 `fw_real_compare.py` 做真实固件与 7-Zip 的文件列表/大小对比。精简便携包由 `.github/workflows/portable.yml` 在同类 runner 上构建：`build.ps1 -Clean -Smoke -Zip` → `verify-portable.ps1` 校验 → 上传 Actions artifact；tag 推送也会触发。
 
 界面测试会把截图写到 `docs\`（即 README 里的截图）；截图前会自动把页面中的本机绝对路径换成相对写法，不会把用户名或个人目录名拍进去。
 
