@@ -21,6 +21,7 @@ _vendor_py = ROOT / "vendor" / "python" / "python.exe"
 PY = _vendor_py if _vendor_py.exists() else Path(sys.executable)
 SAMPLE = ROOT / "samples" / "keygenme.exe"
 TOKEN_FILE = ROOT / "data" / "session.token"
+TMP = Path(tempfile.mkdtemp(prefix="takeapart_fw_"))
 PORT = 8798
 BASE = f"http://127.0.0.1:{PORT}"
 
@@ -75,7 +76,7 @@ def static_checks():
         print("skip Ghidra-dependent decompile checks (vendor/ghidra missing)")
         return
     # ARMv7（A 系列）：A32 代码 + 显式入口，直接反编译
-    raw = Path(tempfile.gettempdir()) / "takeapart_fw_arm.bin"
+    raw = TMP / "takeapart_fw_arm.bin"
     blob = bytearray(0x200)
     # int verify(char *p) { return *p != 'A'; }
     blob[0x100:0x100 + 28] = bytes.fromhex(
@@ -92,7 +93,7 @@ def static_checks():
     print("arm decompile:", dec["text"].strip().splitlines()[0])
 
     # Cortex-M：向量表自动取复位向量（Thumb）
-    mcu = Path(tempfile.gettempdir()) / "takeapart_fw_mcu.bin"
+    mcu = TMP / "takeapart_fw_mcu.bin"
     mblob = bytearray(0x400)
     mblob[0:4] = (0x20001000).to_bytes(4, "little")
     mblob[4:8] = (0x08000101).to_bytes(4, "little")  # Thumb 地址（bit0=1）
@@ -111,7 +112,7 @@ def static_checks():
     for label, proc, base, endian in [
             ("mipsle", "mipsl", 0x80000000, "<"),
             ("mipsbe", "mipsb", 0x80000000, ">")]:
-        p = Path(tempfile.gettempdir()) / f"takeapart_fw_{label}.bin"
+        p = TMP / f"takeapart_fw_{label}.bin"
         p.write_bytes(b"".join(struct.pack(endian + "I", w) for w in mips_words))
         m = wait_job_after({"path": str(p), "proc": proc,
                             "base": hex(base), "entry": hex(base)})
@@ -123,7 +124,7 @@ def static_checks():
         print(f"{label} decompile:", d["text"].strip().splitlines()[0])
 
     # 裸 ARM64：原生 binary loader + ARMv8-A
-    p64 = Path(tempfile.gettempdir()) / "takeapart_fw_arm64.bin"
+    p64 = TMP / "takeapart_fw_arm64.bin"
     p64.write_bytes(b"\x00" * 0x100 + struct.pack("<II", 0x52800820, 0xD65F03C0))
     m64 = wait_job_after({"path": str(p64), "proc": "ARM:ARMv8-A", "entry": "0x100"})
     print("arm64 meta:", m64["proc"], m64["bits"])
@@ -132,7 +133,7 @@ def static_checks():
     assert has_char_A(d64["text"]), d64["text"][:300]
 
     # 裸 PPC32 大端：ELF 垫片 + hexppc
-    ppc = Path(tempfile.gettempdir()) / "takeapart_fw_ppc.bin"
+    ppc = TMP / "takeapart_fw_ppc.bin"
     ppc.write_bytes(b"".join(struct.pack(">I", w) for w in [0x38600041, 0x4E800020]))
     mp = wait_job_after({"path": str(ppc), "proc": "ppc",
                          "base": "0x400000", "entry": "0x400000"})
@@ -169,7 +170,7 @@ def main():
 
         static_checks()
 
-        pkg = Path(tempfile.gettempdir()) / "takeapart_fw_pkg.bin"
+        pkg = TMP / "takeapart_fw_pkg.bin"
         payload = SAMPLE.read_bytes()
         pkg.write_bytes(b"\x00" * 0x100 + gzip.compress(payload) + b"\x00" * 0x80 + b"hsqs" + b"\x00" * 0x100)
 
@@ -208,7 +209,7 @@ def main():
         cbuf = (cpio_entry("bin/sh", b"#!/bin/sh\n", 0o100755)
                 + cpio_entry("../evil.txt", b"evil") + cpio_entry("/abs.txt", b"abs")
                 + cpio_entry("TRAILER!!!", b""))
-        mixed = Path(tempfile.gettempdir()) / "takeapart_fw_containers.bin"
+        mixed = TMP / "takeapart_fw_containers.bin"
         mixed.write_bytes(b"\0" * 0x100 + tbuf.getvalue() + b"\0" * 0x40
                           + zbuf.getvalue() + b"\0" * 0x40 + cbuf)
 
@@ -250,7 +251,7 @@ def main():
         print("fast container dedupe:", {k: counts[k] for k in ("tar", "zip", "cpio")})
 
         # 弱特征不应挤掉后面的强特征：1 MB 的假 JFFS2 魔数 + 真 ZIP
-        noise = Path(tempfile.gettempdir()) / "takeapart_fw_noise.bin"
+        noise = TMP / "takeapart_fw_noise.bin"
         cell = b"\x85\x19\x00\x00\x00\x00\x00\x00" + b"\x00" * 8
         noise.write_bytes(cell * 65536 + zbuf.getvalue())
         fast = req("POST", "/api/fw/scan", {"path": str(noise)})
@@ -328,6 +329,7 @@ def main():
             srv.wait(timeout=10)
         except Exception:
             srv.kill()
+        shutil.rmtree(TMP, ignore_errors=True)
         _restore_token(old_token)
 
 

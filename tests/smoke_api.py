@@ -142,7 +142,7 @@ def run_all():
     print("    saved:", save_path, os.path.getsize(save_path), "bytes")
 
     print("[6] debug load / run with stdin")
-    stdin_path = os.path.join(tempfile.gettempdir(), "takeapart_api_in.txt")
+    stdin_path = str(WORK / "api_in.txt")
     with open(stdin_path, "w", newline="\n") as f:
         f.write("takeapart\n")
     req("POST", "/api/debug/load", {"path": str(SAMPLE)})

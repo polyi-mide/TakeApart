@@ -22,6 +22,8 @@ from pathlib import Path
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
+from . import lifecycle
+
 MODEL_NAME = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
 MODEL_LABEL = "Qwen2.5-0.5B-Instruct Q4_K_M"
 MODEL_SIZE_HINT = "约 0.5GB"
@@ -455,11 +457,13 @@ class LocalLLM:
             self._proc = None
             self._port = 0
         if proc is not None and proc.poll() is None:
-            proc.terminate()
             try:
-                proc.wait(timeout=6)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+            if proc.poll() is None:
+                lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
         return self.status()
 
     def shutdown(self):

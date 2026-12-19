@@ -1,5 +1,7 @@
 """TakeApart web server: local-only FastAPI app."""
 
+import asyncio
+import atexit
 import json
 import os
 import re
@@ -29,6 +31,7 @@ from .agent import AgentManager
 from .hardware import HardwareEngine
 from .mcp_client import McpManager
 from .fwhealth import analyze_rootfs
+from . import lifecycle
 from . import modelfmt
 from . import session_auth
 
@@ -47,6 +50,55 @@ mcp = McpManager(DATA, BASE)
 
 DELTA = {"value": None, "key": None}
 agent = AgentManager(BASE, SETTINGS_PATH, static, gdb, DELTA, hw, mcp)
+
+# 主进程挂进 kill-on-close 的 Job：崩溃/被强杀时系统自动结束全部子进程
+lifecycle.install_job_object()
+
+_shutdown_lock = threading.Lock()
+
+
+def shutdown_all(deadline=9.0):
+    """退出时统一释放所有外部进程与临时文件。
+
+    各组件并行收尾、每步都有超时；任一步卡住（例如 Ghidra 正在分析、gdb 命令
+    未返回）也不会拖住其余步骤，最后 Job Object 兜底。可重复调用。
+    """
+    started = time.time()
+    if not _shutdown_lock.acquire(timeout=deadline):
+        return False
+    try:
+        lifecycle.kill_tracked()
+        steps = [
+            ("agent", agent.stop),
+            ("local-llm", agent.local.shutdown),
+            ("gdb", gdb.shutdown),
+            ("mcp", mcp.stop_all),
+            ("debug-decomp", dbg_decomp.shutdown),
+            ("static", static.shutdown),
+        ]
+        threads = []
+        for name, fn in steps:
+            def runner(f=fn):
+                try:
+                    f()
+                except Exception:
+                    pass
+            t = threading.Thread(target=runner, name=f"shutdown-{name}", daemon=True)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join(timeout=max(0.0, started + deadline - time.time()))
+        lifecycle.kill_tracked()
+        lifecycle.cleanup_stale_temp()
+        return True
+    finally:
+        try:
+            _shutdown_lock.release()
+        except Exception:
+            pass
+
+
+atexit.register(lambda: lifecycle.run_bounded(shutdown_all, 10.0, "atexit-shutdown"))
 
 
 def _reset_delta():
@@ -454,6 +506,8 @@ def _guard(fn, *args):
 
 @asynccontextmanager
 async def lifespan(app):
+    lifecycle.cleanup_stale_temp()
+
     def _autostart_mcp():
         # 后台按配置启动 enabled 的 MCP 服务，失败不影响主程序
         for name, srv in list(mcp.servers.items()):
@@ -469,24 +523,8 @@ async def lifespan(app):
 
     threading.Thread(target=_autostart_mcp, name="mcp-autostart", daemon=True).start()
     yield
-    try:
-        agent.stop()
-    except Exception:
-        pass
-    try:
-        agent.local.shutdown()
-    except Exception:
-        pass
-    try:
-        gdb.stop_session()
-    except Exception:
-        pass
-    try:
-        mcp.stop_all()
-    except Exception:
-        pass
-    dbg_decomp.shutdown()
-    static.shutdown()
+    # 不阻塞事件循环，且整体有 9 秒上限；即使这里没跑完，退出时 Job Object 也会兜底
+    await asyncio.to_thread(shutdown_all)
 
 
 app = FastAPI(title="TakeApart", lifespan=lifespan)
@@ -968,17 +1006,17 @@ def model_run(req: ModelRunReq):
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 creationflags=creation)
+        lifecycle.track(proc)
         try:
-            out, _ = proc.communicate(timeout=cfg.get("timeout", 120))
-        except subprocess.TimeoutExpired:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                               capture_output=True, creationflags=creation)
-            else:
-                proc.kill()
-            proc.communicate()
-            raise HTTPException(status_code=504,
-                                detail=f"运行超时（{cfg.get('timeout', 120)}s），已终止运行器")
+            try:
+                out, _ = proc.communicate(timeout=cfg.get("timeout", 120))
+            except subprocess.TimeoutExpired:
+                lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+                proc.communicate()
+                raise HTTPException(status_code=504,
+                                    detail=f"运行超时（{cfg.get('timeout', 120)}s），已终止运行器")
+        finally:
+            lifecycle.untrack(proc)
     except HTTPException:
         raise
     except Exception as e:

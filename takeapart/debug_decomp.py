@@ -234,8 +234,26 @@ class DebugDecompiler:
             return self._dynamic_pseudo(session, target, snap, f"静态伪 C 失败（{why}）")
 
     def shutdown(self):
-        with self._lock:
-            if self._engine is not None:
-                self._engine.shutdown()
+        # 正有反编译在跑时锁会被占住：不等待，直接强杀私有引擎
+        eng = None
+        if self._lock.acquire(timeout=0.2):
+            try:
+                eng = self._engine
                 self._engine = None
                 self._engine_path = ""
+            finally:
+                self._lock.release()
+            if eng is not None:
+                try:
+                    eng.shutdown()
+                except Exception:
+                    pass
+        else:
+            eng = self._engine
+            self._engine = None
+            self._engine_path = ""
+            if eng is not None:
+                try:
+                    eng.force_kill()
+                except Exception:
+                    pass

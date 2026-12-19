@@ -130,6 +130,9 @@ vendor/
 - All paths resolve relative to the project root; move the `TakeApart` folder freely.
 - GDB detection: `vendor/gdb/gdb.exe` first, then the `gdb_cmd` setting (which only accepts `gdb.exe` / `gdb`).
 - **Licenses**: TakeApart is MIT (`LICENSE`); Ghidra is Apache-2.0, JDK is GPLv2+CE, GDB is GPLv3+ — see `THIRD-PARTY-NOTICES.md` and `LICENSES/`. No IDA Pro / Hex-Rays component is included; the whole bundle can be redistributed.
+- **Resource use and cleanup on exit**: the main process joins a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) at startup. Closing the window / Ctrl+C runs a bounded shutdown (agent, local LLM, GDB + debuggee, MCP, debug decompiler, Ghidra worker in parallel, ~9 s cap); even on crash or a forced kill from Task Manager the kernel terminates every child (Ghidra worker + JVM, gdb and the debuggee, llama-server, MCP node trees, Edge window, conhost) when the job handle closes.
+- **JVM heap cap**: the static-analysis worker's JVM defaults to `-Xmx2g` (matching Ghidra's `analyzeHeadless` default); without it JPype caps the heap at 25% of physical RAM (~8 GB per worker on a 32 GB machine). Override with the `TAKEAPART_JVM_XMX` environment variable (e.g. `4g`) for large samples.
+- **Temp files and project dirs**: stdin-debug output temp files and GDB temp copies are deleted at session end/exit; `data/db/projects/p<pid>_*` is removed on project close, worker exit or server shutdown; leftovers from a previous crash (`takeapart_out_*`, dead-pid project dirs) are cleaned on the next start / next sample open.
 
 ## Portable distribution
 
@@ -169,6 +172,7 @@ vendor\python\python.exe tests\smoke_firmware.py  :: self-hosted server: multi-a
 vendor\python\python.exe tests\smoke_security.py  :: self-hosted server: token policy/Host checks, DPAPI + decrypt-failure prompt, gdb_cmd trusted dir, confirm_writes ack, argv exec, prompt-injection tags, dbg_eval side-effect approval, path allowlist + approval memory, transcript cleanup
 vendor\python\python.exe tests\smoke_hw.py        :: Altium SchDoc/PcbDoc/PcbLib offline parsing + SVG (skips missing fixtures)
 vendor\python\python.exe tests\smoke_mcp.py       :: MCP client: mock server start / list tools / call / stop
+vendor\python\python.exe tests\smoke_release.py   :: auto-release on exit: after a forced kill / graceful stop all children (Ghidra worker+JVM, gdb, debuggee) are gone and temp files + project dirs are removed (needs Ghidra + GDB)
 vendor\python\python.exe tests\smoke_api.py       :: requires running server; static/debug/firmware HTTP API
 vendor\python\python.exe tests\smoke_agent.py     :: requires running server; mock brain tool loop, write approval (with reason), quick overview, clear sessions
 vendor\python\python.exe tests\agent_eval.py --selftest :: scoring harness + cases file self-test (no server)

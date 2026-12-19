@@ -150,6 +150,12 @@ vendor/
 - **许可证**：TakeApart 自身代码为 MIT（见根目录 `LICENSE`）；Ghidra 为 Apache-2.0、JDK 为 GPLv2+CE、GDB 为 GPLv3+，完整清单与源码获取说明见 `THIRD-PARTY-NOTICES.md`，许可证全文在 `LICENSES/`。包内不含 IDA Pro / Hex-Rays 任何组件，整包可公开分发。
 - 中文路径：JVM 的 classpath 不允许非 ASCII 字符（Ghidra 会设置 `-Djava.system.class.loader`），所以程序启动时会在 `%LOCALAPPDATA%\TakeApart\ascii-root` 建立指向项目根的目录联接，并以 ASCII 路径启动静态分析 worker；JPype 的 `org.jpype.jar` 也会复制到 `%LOCALAPPDATA%\TakeApart\jpype-support`。这些目录仅本机存在，删除项目后可用 `rmdir` 清理。
 
+## 资源占用与退出释放
+
+- **退出即清理**：主进程启动时把自己挂进 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）。正常关闭窗口 / Ctrl+C 会先走限时收尾（并行停掉分析助手、本地模型、GDB 与被调目标、MCP、调试反编译、Ghidra worker，总上限约 9 秒）；即使进程崩溃或被任务管理器强杀，Job 句柄关闭时内核也会把全部子进程（Ghidra worker + JVM、gdb 与调试目标、llama-server、MCP 的 node 进程树、Edge 窗口、conhost）一并结束，不需要手动清进程。
+- **JVM 堆上限**：静态分析 worker 的 JVM 默认 `-Xmx2g`（与 Ghidra `analyzeHeadless` 默认一致）；未设置时 JPype 会按物理内存 25% 作为上限，32GB 机器上单个 worker 可达约 8GB。需要分析大样本时可用环境变量 `TAKEAPART_JVM_XMX`（如 `4g`）覆盖。
+- **临时文件与工程目录**：stdin 调试的临时输出文件、GDB 的临时副本在会话结束/退出时删除；`data/db/projects/p<pid>_*` 在关闭工程、worker 退出或服务退出时删除；上次异常退出遗留的 `takeapart_out_*` 和死进程工程目录会在下次启动/下次打开样本时自动清理。
+
 ## stdin 重定向是怎么做的（重要）
 
 Windows 版 GDB 没有 `startup-with-shell`，`run < file` 的输入重定向不可用（实测 GDB 17.2 MinGW 构建中该参数不存在）。TakeApart 采用**挂起启动 + 附加**方案：
@@ -256,6 +262,7 @@ vendor\python\python.exe tests\smoke_firmware.py :: 自起服务：ARM/Cortex-M/
 vendor\python\python.exe tests\smoke_security.py :: 自起服务：token 策略/Host 校验、DPAPI 与解密失败提示、gdb_cmd 受信目录、confirm_writes 二次确认、argv 执行、防注入标签、dbg_eval 副作用审批、路径白名单与审批记忆、历史记录清理
 vendor\python\python.exe tests\smoke_hw.py       :: Altium SchDoc/PcbDoc/PcbLib 离线解析与 SVG 渲染（需 Altium 样本，缺失时自动跳过）
 vendor\python\python.exe tests\smoke_mcp.py      :: MCP 客户端：mock 服务启动/工具列举/调用/停止
+vendor\python\python.exe tests\smoke_release.py  :: 退出自动释放：强杀/正常退出后子进程（Ghidra worker+JVM、gdb、调试目标）全部结束，临时文件与工程目录被清掉（需 Ghidra + GDB）
 vendor\python\python.exe tests\smoke_api.py      :: 先启动服务；覆盖静态/调试/固件 HTTP 接口
 vendor\python\python.exe tests\smoke_agent.py    :: 先启动服务；mock 大脑跑工具循环、写审批（含原因）、快速剖析、清除历史记录（不联网）
 vendor\python\python.exe tests\agent_eval.py --selftest :: 评测评分器与用例文件自检（不连服务）

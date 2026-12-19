@@ -22,6 +22,8 @@ try:
 except Exception:  # pragma: no cover
     capstone = None
 
+from . import lifecycle
+
 
 # ----------------------------- MI parsing -----------------------------
 
@@ -242,6 +244,16 @@ def gdb_safe_path(path):
         return path
 
 
+def _is_temp_copy(path):
+    """gdb_safe_path 退路生成的临时副本（位于 <temp>/takeapart_files 下）可随时删除。"""
+    try:
+        tmp = os.path.abspath(tempfile.gettempdir())
+        return os.path.normcase(os.path.dirname(os.path.abspath(path))) == \
+            os.path.normcase(os.path.join(tmp, "takeapart_files"))
+    except Exception:
+        return False
+
+
 # ----------------------------- gdb session -----------------------------
 
 class GdbSession:
@@ -434,7 +446,7 @@ class GdbSession:
                 remaining = deadline - time.time()
                 if remaining <= 0:
                     raise RuntimeError(f"GDB 命令超时: {cmd}")
-                if self.proc.poll() is not None:
+                if not self.proc or self.proc.poll() is not None:
                     raise RuntimeError("GDB 进程已退出")
                 self._cv.wait(min(remaining, 0.5))
             klass, payload = self._results.pop(token)
@@ -517,6 +529,7 @@ class GdbSession:
                 raise RuntimeError(f"文件不存在: {self.file_path}")
             target = gdb_safe_path(self.file_path)
             self._ascii_path = target
+            self._ascii_temp = target if _is_temp_copy(target) else ""
             self.send(f"-file-exec-and-symbols {_mi_cstr(target)}", timeout=60)
             try:
                 self.send("-break-delete", timeout=10)
@@ -805,12 +818,7 @@ class GdbSession:
         self._attach = None
         at["tail_stop"] = True
         try:
-            p = at["popen"]
-            if p.poll() is None:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
+            lifecycle.kill_tree(at.get("popen"), timeout=3.0, wait=1.0)
         except Exception:
             pass
         for key in ("f_in", "f_out"):
@@ -818,6 +826,17 @@ class GdbSession:
                 at[key].close()
             except Exception:
                 pass
+        out = at.get("out")
+        if out:
+            # 输出转发用的临时文件随会话一起清掉（tail 线程可能还开着，短暂重试）
+            for _ in range(6):
+                try:
+                    os.remove(out)
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    time.sleep(0.08)
 
     def interrupt(self):
         with self._lock:
@@ -873,12 +892,41 @@ class GdbSession:
             return {"ok": True}
 
     def stop_session(self):
-        with self._lock:
-            self._shutdown_locked()
-            return {"stopped": True}
+        if self._lock.acquire(timeout=2.0):
+            try:
+                self._shutdown_locked()
+            finally:
+                self._lock.release()
+        else:
+            self.force_shutdown()
+        return {"stopped": True}
+
+    def shutdown(self):
+        """退出收尾用：短暂尝试正常结束，锁被占住时直接强杀，不无限等待。"""
+        if self._lock.acquire(timeout=0.2):
+            try:
+                self._shutdown_locked()
+            finally:
+                self._lock.release()
+        else:
+            self.force_shutdown()
+
+    @staticmethod
+    def _remove_temp(path):
+        if not path:
+            return
+        for _ in range(4):
+            try:
+                os.remove(path)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                time.sleep(0.05)
 
     def _shutdown_locked(self):
         self._cleanup_attach()
+        inferior = self.pid if (self.pid and not self.exited) else None
         proc = self.proc
         if proc and proc.poll() is None:
             try:
@@ -887,12 +935,15 @@ class GdbSession:
             except Exception:
                 pass
             try:
-                proc.wait(timeout=2)
+                proc.wait(timeout=1.2)
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+        # gdb 退出时 attach 上的目标会被 detach 继续存活，补一刀确保不残留
+        if inferior and lifecycle.is_pid_alive(inferior):
+            lifecycle.kill_pid_tree(inferior, timeout=2.0)
+        tmp = getattr(self, "_ascii_temp", "")
+        self._ascii_temp = ""
+        self._remove_temp(tmp)
         self.proc = None
         self.active = False
         self.running = False
@@ -908,6 +959,47 @@ class GdbSession:
         self.entry_stopped = False
         self._snap = None
         self._snap_seq = -1
+
+    def force_shutdown(self):
+        """不拿锁的强杀路径：用于退出时命令线程还卡在锁里的情况。"""
+        at = self._attach
+        self._attach = None
+        if at:
+            at["tail_stop"] = True
+            try:
+                lifecycle.kill_tree(at.get("popen"), timeout=2.0, wait=0.5)
+            except Exception:
+                pass
+            for key in ("f_in", "f_out"):
+                try:
+                    at[key].close()
+                except Exception:
+                    pass
+            out = at.get("out")
+            if out:
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
+        proc = self.proc
+        pid = self.pid
+        if proc is not None:
+            lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+        if pid and not self.exited:
+            lifecycle.kill_pid_tree(pid, timeout=2.0)
+        tmp = getattr(self, "_ascii_temp", "")
+        self._ascii_temp = ""
+        self._remove_temp(tmp)
+        self.proc = None
+        self.active = False
+        self.running = False
+        self.stopped = False
+        self.exited = False
+        self.pid = None
+        self.breakpoints = {}
+        self.modules = []
+        self.thread_id = ""
+        self.frame_level = 0
 
     # ---------- breakpoints ----------
     def _store_bkpt(self, b):

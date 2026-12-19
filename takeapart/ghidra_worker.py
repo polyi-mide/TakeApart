@@ -124,9 +124,15 @@ class Worker:
             os.environ["JAVA_HOME"] = str(jdk)
         os.environ["GHIDRA_INSTALL_DIR"] = str(ghidra_dir)
         try:
-            import pyghidra
+            from pyghidra.launcher import HeadlessPyGhidraLauncher
             self._ascii_support_jar()
-            pyghidra.start(install_dir=ghidra_dir)
+            launcher = HeadlessPyGhidraLauncher(install_dir=ghidra_dir)
+            # JPype 不设 -Xmx 时默认上限是物理内存的 25%（32G 机器上可达 8G），
+            # 这里按 Ghidra analyzeHeadless 的默认 2G 封顶，可用环境变量覆盖
+            xmx = str(os.environ.get("TAKEAPART_JVM_XMX") or "2g").strip()
+            if xmx and not any(str(a).lower().startswith("-xmx") for a in launcher.vm_args):
+                launcher.add_vmargs(f"-Xmx{xmx}")
+            launcher.start()
         except Exception as e:
             self._jvm_error = f"Ghidra 内核启动失败: {e}"
             raise RuntimeError(self._jvm_error)
@@ -233,10 +239,10 @@ class Worker:
         from ghidra.program.util import DefaultLanguageService
         return DefaultLanguageService.getLanguageService().getLanguage(LanguageID(lang_id))
 
-    def _close_program(self):
+    def _close_program(self, save=True):
         self._decomp = None
         self.entry_hint = 0
-        if self.project is not None and self.program is not None:
+        if save and self.project is not None and self.program is not None:
             try:
                 self.project.save(self.program)
             except Exception:
@@ -1428,9 +1434,19 @@ class Worker:
         return result
 
     def cmd_ping(self, args):
-        return {"pong": True}
+        out = {"pong": True}
+        if self._jvm_ready:
+            try:
+                from java.lang import Runtime
+                rt = Runtime.getRuntime()
+                out["jvm_max_mb"] = int(rt.maxMemory() // (1024 * 1024))
+                out["jvm_used_mb"] = int((rt.totalMemory() - rt.freeMemory()) // (1024 * 1024))
+            except Exception:
+                pass
+        return out
 
     def cmd_quit(self, args):
+        self._close_program(save=False)
         return {"bye": True}
 
 
@@ -1486,29 +1502,36 @@ def main():
         "quit": worker.cmd_quit,
     })
 
-    while True:
-        line = f.readline()
-        if not line:
-            break
-        try:
-            req = json.loads(line.decode("utf-8"))
-        except Exception:
-            continue
-        rid = req.get("id")
-        cmd = req.get("cmd", "")
-        args = req.get("args") or {}
-        try:
-            fn = HANDLERS.get(cmd)
-            if fn is None:
-                raise RuntimeError(f"未知命令: {cmd}")
-            data = fn(args)
-            send({"id": rid, "ok": True, "data": data})
-            if cmd == "quit":
+    try:
+        while True:
+            line = f.readline()
+            if not line:
                 break
-        except Exception as e:
-            log.write(f"[{cmd}] {e}\n{traceback.format_exc()}\n")
-            log.flush()
-            send({"id": rid, "ok": False, "error": str(e)})
+            try:
+                req = json.loads(line.decode("utf-8"))
+            except Exception:
+                continue
+            rid = req.get("id")
+            cmd = req.get("cmd", "")
+            args = req.get("args") or {}
+            try:
+                fn = HANDLERS.get(cmd)
+                if fn is None:
+                    raise RuntimeError(f"未知命令: {cmd}")
+                data = fn(args)
+                send({"id": rid, "ok": True, "data": data})
+                if cmd == "quit":
+                    break
+            except Exception as e:
+                log.write(f"[{cmd}] {e}\n{traceback.format_exc()}\n")
+                log.flush()
+                send({"id": rid, "ok": False, "error": str(e)})
+    finally:
+        # 父进程断开连接或 quit 时都要把 Ghidra 工程目录删干净，不留 data/db/projects 垃圾
+        try:
+            worker._close_program(save=False)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

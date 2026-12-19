@@ -1,0 +1,287 @@
+"""进程与临时资源生命周期：退出时自动释放占用，不靠手动清理。
+
+- Windows 上给主进程挂一个 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 的 Job Object，
+  之后派生的所有子进程（Ghidra worker/JVM、gdb 与被调试程序、llama-server、
+  MCP 服务树、WebView2/Edge 窗口等）默认都归这个 Job 管。主进程正常退出、
+  崩溃或被任务管理器强杀时，系统都会把整棵进程树结束掉。
+- 提供统一的进程树终止、临时文件清理与有超时上限的收尾执行器。
+"""
+
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_STILL_ACTIVE = 259
+
+_job_handle = None
+_job_lock = threading.Lock()
+_tracked = set()
+_tracked_lock = threading.Lock()
+
+_OUT_RE = re.compile(r"^takeapart_out_(\d+)_\d+\.txt$")
+
+
+def install_job_object():
+    """把当前进程放进 kill-on-close 的 Job；幂等，任何失败都静默忽略。"""
+    global _job_handle
+    if os.name != "nt" or _job_handle:
+        return bool(_job_handle)
+    with _job_lock:
+        if _job_handle:
+            return True
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_ulonglong),
+                    ("WriteOperationCount", ctypes.c_ulonglong),
+                    ("OtherOperationCount", ctypes.c_ulonglong),
+                    ("ReadTransferCount", ctypes.c_ulonglong),
+                    ("WriteTransferCount", ctypes.c_ulonglong),
+                    ("OtherTransferCount", ctypes.c_ulonglong),
+                ]
+
+            class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                    ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k32.SetInformationJobObject.restype = wintypes.BOOL
+            k32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.GetCurrentProcess.argtypes = []
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return False
+            info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok = k32.SetInformationJobObject(
+                job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(info), ctypes.sizeof(info))
+            if not ok or not k32.AssignProcessToJobObject(job, k32.GetCurrentProcess()):
+                k32.CloseHandle(job)
+                return False
+            _job_handle = job
+            return True
+        except Exception:
+            return False
+
+
+def is_pid_alive(pid):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.GetExitCodeProcess.argtypes = [
+                wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            try:
+                code = wintypes.DWORD()
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return False
+                return code.value == _STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def kill_pid_tree(pid, timeout=4.0):
+    """按 pid 结束整棵进程树（gdb 这类非 Popen 管理的已知 pid 也用这个）。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0 or pid == os.getpid() or not is_pid_alive(pid):
+        return False
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True, timeout=timeout, creationflags=CREATE_NO_WINDOW)
+        except Exception:
+            pass
+        if is_pid_alive(pid):
+            try:
+                import ctypes
+                k32 = ctypes.windll.kernel32
+                h = k32.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+                if h:
+                    k32.TerminateProcess(h, 1)
+                    k32.CloseHandle(h)
+            except Exception:
+                pass
+        deadline = time.time() + min(2.0, timeout)
+        while time.time() < deadline:
+            if not is_pid_alive(pid):
+                return True
+            time.sleep(0.05)
+        return not is_pid_alive(pid)
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
+    return True
+
+
+def kill_tree(proc, timeout=4.0, wait=1.5):
+    """结束一个 Popen 及其派生的整棵进程树，并等待退出。"""
+    if proc is None:
+        return
+    pid = getattr(proc, "pid", None)
+    try:
+        alive = proc.poll() is None
+    except Exception:
+        alive = False
+    if alive:
+        if os.name == "nt" and pid:
+            # npx/.cmd 包装器、node 子进程、gdb 拉起的被调试进程都要连带结束
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/T", "/F"],
+                    capture_output=True, timeout=timeout,
+                    creationflags=CREATE_NO_WINDOW)
+            except Exception:
+                pass
+        elif pid:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=wait)
+        except Exception:
+            pass
+    try:
+        still = proc.poll() is None
+    except Exception:
+        still = False
+    if still:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+
+def track(proc):
+    with _tracked_lock:
+        _tracked.add(proc)
+
+
+def untrack(proc):
+    with _tracked_lock:
+        _tracked.discard(proc)
+
+
+def kill_tracked():
+    """结束登记在案的临时子进程（例如模型试跑运行器）。"""
+    with _tracked_lock:
+        procs = list(_tracked)
+        _tracked.clear()
+    for p in procs:
+        try:
+            kill_tree(p, timeout=3.0, wait=1.0)
+        except Exception:
+            pass
+
+
+def run_bounded(fn, timeout, name="cleanup"):
+    """在后台线程里执行 fn 并最多等 timeout 秒；不向外抛异常。"""
+    done = threading.Event()
+
+    def run():
+        try:
+            fn()
+        except Exception:
+            pass
+        finally:
+            done.set()
+
+    t = threading.Thread(target=run, name=name, daemon=True)
+    t.start()
+    return done.wait(max(0.0, timeout))
+
+
+def cleanup_stale_temp():
+    """删除已退出进程遗留的 stdin 重定向输出文件（按 pid 判断是否仍存活）。"""
+    removed = 0
+    try:
+        tmp = tempfile.gettempdir()
+        with os.scandir(tmp) as it:
+            for entry in it:
+                m = _OUT_RE.match(entry.name)
+                if not m:
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                pid = int(m.group(1))
+                if pid == os.getpid() or is_pid_alive(pid):
+                    continue
+                try:
+                    os.remove(entry.path)
+                    removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed

@@ -13,6 +13,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import lifecycle
+
 PROTOCOL_VERSION = "2024-11-05"
 MAX_TEXT = 60000
 
@@ -162,26 +164,8 @@ class McpServer:
         self.proc = None
         if not p:
             return
-        if os.name == "nt":
-            # npx 会派生 node 子进程，必须整棵进程树结束，避免残留 MCP 服务
-            try:
-                subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"],
-                               capture_output=True, timeout=8,
-                               creationflags=0x08000000)
-            except Exception:
-                pass
-        else:
-            try:
-                p.terminate()
-            except Exception:
-                pass
-        try:
-            p.wait(timeout=3)
-        except Exception:
-            try:
-                p.kill()
-            except Exception:
-                pass
+        # npx 会派生 node 子进程，必须整棵进程树结束，避免残留 MCP 服务
+        lifecycle.kill_tree(p, timeout=4.0, wait=2.0)
 
     def _fail_pending(self, msg):
         for ev, box in list(self._pending.values()):
@@ -470,8 +454,16 @@ class McpManager:
         return self.get(name).tool_info(tool)
 
     def stop_all(self):
-        for srv in list(self.servers.values()):
+        # 各服务并行结束，避免某个卡死的服务拖住整轮退出
+        def one(srv):
             try:
                 srv.stop()
             except Exception:
                 pass
+        threads = []
+        for srv in list(self.servers.values()):
+            t = threading.Thread(target=one, args=(srv,), name="mcp-stop", daemon=True)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join(timeout=6.0)

@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -59,11 +60,11 @@ def wait_exit(sess, timeout=20):
 
 def main():
     s = GdbSession()
-    tmp = tempfile.gettempdir()
-    stdin_path = os.path.join(tmp, "takeapart_keygenme_in.txt")
+    tmpdir = tempfile.mkdtemp(prefix="takeapart_dbg_")
+    stdin_path = os.path.join(tmpdir, "keygenme_in.txt")
     with open(stdin_path, "w", newline="\n") as f:
         f.write("takeapart\n")
-    dummy_in = os.path.join(tmp, "takeapart_empty_in.txt")
+    dummy_in = os.path.join(tmpdir, "empty_in.txt")
     with open(dummy_in, "w") as f:
         f.write("")
     try:
@@ -180,6 +181,12 @@ def main():
             s.stop_session()
         except Exception:
             pass
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    # stdin 重定向的输出临时文件应在会话结束时被删掉
+    left = [n for n in os.listdir(tempfile.gettempdir())
+            if n.startswith(f"takeapart_out_{os.getpid()}_")]
+    assert not left, f"stdin output temp files leaked: {left}"
+    print("temp cleanup: no takeapart_out_* left for this pid")
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import uvicorn
 
-from takeapart import session_auth
+from takeapart import lifecycle, session_auth
 
 
 def pick_port(preferred: int) -> int:
@@ -35,6 +35,8 @@ def main():
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args()
 
+    lifecycle.install_job_object()
+    lifecycle.cleanup_stale_temp()
     port = pick_port(args.port)
     token = session_auth.get_token()
     url = f"http://127.0.0.1:{port}/?token={token}"
@@ -48,7 +50,8 @@ def main():
     if not args.no_browser:
         threading.Timer(1.6, lambda: webbrowser.open(url)).start()
 
-    uvicorn.run("takeapart.server:app", host="127.0.0.1", port=port, log_level="warning")
+    uvicorn.run("takeapart.server:app", host="127.0.0.1", port=port,
+                log_level="warning", timeout_graceful_shutdown=8)
 
 
 if __name__ == "__main__":

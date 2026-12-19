@@ -2,6 +2,8 @@
 
 import json
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -11,6 +13,8 @@ import time
 import uuid
 
 from pathlib import Path
+
+from . import lifecycle
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 WORKER = Path(__file__).resolve().parent / "ghidra_worker.py"
@@ -103,9 +107,26 @@ class StaticEngine:
         env["TAKEAPART_ROOT"] = str(root)
         return env
 
+    def _cleanup_stale_projects(self):
+        # 上次被强杀/崩溃的 worker 来不及删自己的工程目录，按 pid 清理遗留
+        root = self.data_dir / "db" / "projects"
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            return
+        for p in entries:
+            m = re.match(r"^p(\d+)_\d+$", p.name)
+            if not m or not p.is_dir():
+                continue
+            pid = int(m.group(1))
+            if pid == os.getpid() or lifecycle.is_pid_alive(pid):
+                continue
+            shutil.rmtree(p, ignore_errors=True)
+
     def _spawn(self):
         if not engine_ready():
             raise RuntimeError(engine_hint())
+        self._cleanup_stale_projects()
         root = ascii_root()
         python = root / "vendor" / "python" / "python.exe"
         if not python.exists():
@@ -170,10 +191,7 @@ class StaticEngine:
             except Exception:
                 pass
         if proc is not None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            lifecycle.kill_tree(proc, timeout=4.0, wait=1.5)
         self.meta = None
         self.file_path = None
 
@@ -286,11 +304,46 @@ class StaticEngine:
             out_path = str(self.data_dir / "db" / f"{stem}.gzf")
         return self.call("save", {"path": out_path})
 
-    def shutdown(self):
+    def force_kill(self):
+        """不拿锁、不等 worker 回应，直接整棵结束（退出收尾/卡死兜底用）。"""
+        f, proc = self._file, self._proc
+        self._file = None
+        self._proc = None
+        self.meta = None
+        self.file_path = None
+        if proc is not None:
+            lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                pass
+
+    def shutdown(self, timeout=2.0):
+        """退出时释放 Ghidra worker。先短暂尝试优雅退出，拿不到锁或超时就强杀。"""
+        acquired = False
         try:
-            if self.alive():
-                self.request("close", {"save": False})
-                self.request("quit", {})
+            acquired = self._lock.acquire(timeout=0.2)
+            if acquired and self.alive() and not self.busy():
+                f, proc = self._file, self._proc
+                try:
+                    # quit 会触发 worker 关闭工程并删除临时工程目录（不保存到磁盘）
+                    line = json.dumps({"id": 0, "cmd": "quit", "args": {}}) + "\n"
+                    f.write(line.encode("utf-8"))
+                    f.flush()
+                except Exception:
+                    pass
+                if proc is not None:
+                    try:
+                        proc.wait(timeout=timeout)
+                    except Exception:
+                        pass
         except Exception:
             pass
-        self._kill()
+        finally:
+            if acquired:
+                try:
+                    self._lock.release()
+                except Exception:
+                    pass
+        self.force_kill()

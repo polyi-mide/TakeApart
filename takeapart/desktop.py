@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 
 import uvicorn
 
-from takeapart import session_auth
+from takeapart import lifecycle, session_auth
 
 
 def _log_path():
@@ -131,6 +131,8 @@ def run_window(url):
 def main():
     _ensure_streams()
     os.chdir(ROOT)
+    lifecycle.install_job_object()
+    lifecycle.cleanup_stale_temp()
     try:
         port = pick_port(8721)
     except RuntimeError as e:
@@ -155,6 +157,12 @@ def main():
     finally:
         server.should_exit = True
         th.join(timeout=10)
+        # 正常路径由 lifespan 里的 shutdown_all 收尾；这里兜底服务线程卡住/提前返回的情况
+        try:
+            from takeapart import server as server_module
+            lifecycle.run_bounded(server_module.shutdown_all, 9.0, "desktop-shutdown")
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
