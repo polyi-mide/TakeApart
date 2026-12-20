@@ -1,9 +1,12 @@
 """Firmware signature scanning and carving, standard library only."""
 
 import bz2
+import hashlib
 import io
+import json
 import lzma
 import math
+import os
 import shutil
 import struct
 import tarfile
@@ -799,3 +802,273 @@ def firmware_strings(path: str, offset: int = 0, size: int = 0,
     out.sort(key=lambda x: x["offset"])
     return {"path": str(p), "offset": offset, "scanned": len(data),
             "strings": out, "truncated": truncated}
+
+
+# ---------------- 根文件系统版本对比 ----------------
+
+MAX_DIFF_FILES = 120000
+MAX_DIFF_ITEMS = 400
+MAX_HASH_FILE = 64 * 1024 * 1024
+MAX_HASH_TOTAL = 512 * 1024 * 1024
+_DIFF_META_SKIP = {"_takeapart_meta.json", "_symlinks.json"}
+
+
+def _sha1_file(path, budget):
+    """流式哈希；总预算用尽后返回空串（该文件只按大小比较）。"""
+    if budget[0] <= 0:
+        return ""
+    h = hashlib.sha1()
+    read = 0
+    try:
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+                read += len(chunk)
+                if read > MAX_HASH_FILE:
+                    return ""
+    except OSError:
+        return ""
+    budget[0] -= read
+    return h.hexdigest()
+
+
+def _load_rootfs_meta(root):
+    try:
+        doc = json.loads((root / "_takeapart_meta.json").read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except Exception:
+        return {}
+
+
+def _collect_tree(root, budget, state):
+    """收集相对路径 → 类型/大小/哈希/权限；不跟随符号链接。"""
+    entries = {}
+    meta = _load_rootfs_meta(root)
+    files_meta = meta.get("files") if isinstance(meta.get("files"), dict) else {}
+    links_meta = meta.get("symlinks") if isinstance(meta.get("symlinks"), dict) else {}
+
+    def walk(base, relbase, depth):
+        if state["truncated"] or depth > 48:
+            return
+        try:
+            names = sorted(os.scandir(base), key=lambda e: e.name)
+        except OSError:
+            return
+        for ent in names:
+            rel = (relbase + "/" + ent.name).lstrip("/")
+            if len(entries) >= MAX_DIFF_FILES:
+                state["truncated"] = True
+                return
+            try:
+                if ent.is_symlink():
+                    try:
+                        target = os.readlink(ent.path)
+                    except OSError:
+                        target = ""
+                    entries[rel] = {"type": "link", "target": target}
+                    continue
+                if ent.is_dir(follow_symlinks=False):
+                    entries[rel] = {"type": "dir"}
+                    walk(ent.path, rel, depth + 1)
+                    continue
+            except OSError:
+                continue
+            if rel in _DIFF_META_SKIP:
+                continue
+            try:
+                st = ent.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            item = {"type": "file", "size": st.st_size}
+            if st.st_size <= MAX_HASH_FILE:
+                digest = _sha1_file(ent.path, budget)
+                if digest:
+                    item["sha1"] = digest
+            m = files_meta.get(rel) if isinstance(files_meta.get(rel), dict) else {}
+            if isinstance(m.get("mode"), int):
+                item["mode"] = m["mode"] & 0o7777
+            if isinstance(m.get("uid"), int):
+                item["uid"] = m["uid"]
+            entries[rel] = item
+
+    walk(root, "", 0)
+    for rel, m in links_meta.items():
+        if not isinstance(m, dict) or rel in entries:
+            continue
+        item = {"type": "link", "target": str(m.get("target") or "")}
+        if isinstance(m.get("mode"), int):
+            item["mode"] = m["mode"] & 0o7777
+        entries[str(rel)] = item
+    return entries
+
+
+def _diff_note(changes):
+    if "suid" in changes:
+        return "SUID/SGID 变化"
+    return "内容/权限变化"
+
+
+def _meta_changes(a, b):
+    out = []
+    if a.get("size") != b.get("size"):
+        out.append("size")
+    if a.get("sha1") and b.get("sha1") and a["sha1"] != b["sha1"]:
+        out.append("content")
+    if a.get("target") != b.get("target"):
+        out.append("target")
+    # 只有两边都记录了权限/uid 时才比较，避免与手工解包的目录对比时全量误报
+    if "mode" in a and "mode" in b and a["mode"] != b["mode"]:
+        out.append("mode")
+        if (a["mode"] ^ b["mode"]) & 0o6000:
+            out.append("suid")
+    if "uid" in a and "uid" in b and a["uid"] != b["uid"]:
+        out.append("uid")
+    return out
+
+
+def diff_rootfs(path_a: str, path_b: str, max_items: int = MAX_DIFF_ITEMS):
+    """对比两个已解包的根文件系统目录（旧 → 新），返回结构化差异与文本报告。"""
+    a_root = Path(str(path_a or "")).expanduser()
+    b_root = Path(str(path_b or "")).expanduser()
+    for label, p in (("旧版本", a_root), ("新版本", b_root)):
+        if not p.is_dir():
+            raise RuntimeError(f"{label}目录不存在：{p}")
+    max_items = max(10, min(int(max_items or MAX_DIFF_ITEMS), 2000))
+    budget_a, budget_b = [MAX_HASH_TOTAL], [MAX_HASH_TOTAL]
+    state = {"truncated": False}
+    a = _collect_tree(a_root, budget_a, state)
+    b = _collect_tree(b_root, budget_b, state)
+
+    added, removed, changed = [], [], []
+    same = 0
+    for rel, ia in a.items():
+        ib = b.get(rel)
+        if ib is None:
+            removed.append(rel)
+            continue
+        if ia.get("type") != ib.get("type"):
+            changed.append({"path": rel, "type": "type",
+                            "a": ia.get("type"), "b": ib.get("type"),
+                            "changes": ["type"]})
+            continue
+        if ia.get("type") == "dir":
+            same += 1
+            continue
+        diffs = _meta_changes(ia, ib)
+        if diffs:
+            changed.append({"path": rel, "type": ia.get("type"),
+                            "size_a": ia.get("size"), "size_b": ib.get("size"),
+                            "changes": diffs, "note": _diff_note(diffs),
+                            "mode_a": ia.get("mode"), "mode_b": ib.get("mode"),
+                            "uid_a": ia.get("uid"), "uid_b": ib.get("uid")})
+        else:
+            same += 1
+    for rel in b:
+        if rel not in a:
+            added.append(rel)
+
+    # 重命名候选：内容哈希相同的“删除 + 新增”
+    def hashed(items, tree):
+        out = {}
+        for rel in items:
+            it = tree.get(rel) or {}
+            if it.get("type") == "file" and it.get("sha1") and it.get("size"):
+                out.setdefault(it["sha1"], []).append(rel)
+        return out
+    rem_hash = hashed(removed, a)
+    add_hash = hashed(added, b)
+    renamed = []
+    for digest, olds in rem_hash.items():
+        news = add_hash.get(digest) or []
+        if len(olds) == 1 and len(news) == 1:
+            renamed.append({"from": olds[0], "to": news[0],
+                            "size": a[olds[0]].get("size")})
+    renamed_from = {r["from"] for r in renamed}
+    renamed_to = {r["to"] for r in renamed}
+    removed = [r for r in removed if r not in renamed_from]
+    added = [r for r in added if r not in renamed_to]
+
+    def count_types(tree):
+        files = sum(1 for v in tree.values() if v.get("type") == "file")
+        dirs = sum(1 for v in tree.values() if v.get("type") == "dir")
+        links = sum(1 for v in tree.values() if v.get("type") == "link")
+        return files, dirs, links
+
+    af, ad, al = count_types(a)
+    bf, bd, bl = count_types(b)
+    suid = [c["path"] for c in changed if "suid" in c.get("changes", [])]
+
+    summary = {
+        "files_a": af, "files_b": bf, "dirs_a": ad, "dirs_b": bd,
+        "links_a": al, "links_b": bl, "same": same,
+        "added": len(added), "removed": len(removed),
+        "changed": len(changed), "renamed": len(renamed),
+        "suid_changed": len(suid),
+    }
+
+    def trim(items):
+        total = len(items)
+        return items[:max_items], total > max_items
+
+    added_cut, added_more = trim(added)
+    removed_cut, removed_more = trim(removed)
+    changed_cut, changed_more = trim(changed)
+
+    lines = [
+        "根文件系统版本对比（旧 → 新）",
+        f"旧版本: {a_root}",
+        f"新版本: {b_root}",
+        "",
+        f"文件 {summary['files_a']} → {summary['files_b']}（{summary['files_b'] - summary['files_a']:+d}）"
+        f" · 目录 {summary['dirs_a']} → {summary['dirs_b']}"
+        f" · 符号链接 {summary['links_a']} → {summary['links_b']}",
+        f"新增 {summary['added']} · 删除 {summary['removed']} · 修改 {summary['changed']}"
+        f" · 重命名 {summary['renamed']} · 相同 {summary['same']}"
+        + (f" · SUID/SGID 变化 {summary['suid_changed']}" if summary["suid_changed"] else ""),
+    ]
+    if state["truncated"]:
+        lines.append("注意：文件数超过上限，结果已截断")
+    for title, items, more in (("新增", added_cut, added_more),
+                               ("删除", removed_cut, removed_more)):
+        if not items:
+            continue
+        lines += ["", f"== {title}（{summary['added'] if title == '新增' else summary['removed']}）=="]
+        for rel in items[:max_items]:
+            rel = rel.replace("\\", "/")
+            lines.append(("+ " if title == "新增" else "- ") + rel)
+        if more:
+            lines.append(f"…（还有更多，仅显示前 {max_items} 条）")
+    if changed_cut:
+        lines += ["", f"== 修改（{summary['changed']}）=="]
+        for c in changed_cut:
+            extra = []
+            if c.get("size_a") != c.get("size_b"):
+                extra.append(f"{c.get('size_a')}→{c.get('size_b')} 字节")
+            if "suid" in c.get("changes", []):
+                extra.append("SUID/SGID 变化")
+            elif "mode" in c.get("changes", []):
+                extra.append("权限变化")
+            if "uid" in c.get("changes", []):
+                extra.append(f"uid {c.get('uid_a')}→{c.get('uid_b')}")
+            if c.get("type") != "file":
+                extra.append(str(c.get("type")))
+            lines.append("* " + c["path"] + ("（" + "；".join(extra) + "）" if extra else ""))
+        if changed_more:
+            lines.append(f"…（还有更多，仅显示前 {max_items} 条）")
+    if renamed:
+        lines += ["", f"== 重命名（{len(renamed)}）=="]
+        for r in renamed[:max_items]:
+            lines.append(f"~ {r['from']} → {r['to']}")
+    if not (added or removed or changed or renamed):
+        lines += ["", "两个目录内容一致（按大小、SHA-1、权限与链接目标比较）"]
+
+    return {
+        "a": str(a_root), "b": str(b_root), "summary": summary,
+        "added": added_cut, "removed": removed_cut, "changed": changed_cut,
+        "renamed": renamed[:max_items],
+        "truncated": bool(state["truncated"] or added_more or removed_more or changed_more),
+        "text": "\n".join(lines),
+    }

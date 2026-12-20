@@ -214,12 +214,31 @@ def guard_checks():
         assert len(asked) == 4
         call("fw_scan", {"path": str(outside)})
         assert len(asked) == 4, "approved path is remembered for the session"
+        last_scan = [e for e in mgr.events if e.get("kind") == "tool"
+                     and e.get("name") == "fw_scan"][-1]
+        assert last_scan.get("cached") is True, last_scan
+        print("    repeated read-only call reuses cache without re-running")
         other_file = other / "other.bin"
         other_file.write_bytes(b"\x00" * 8)
         call("fw_scan", {"path": str(other_file)})
         assert len(asked) == 5, "approving one file must not whitelist its siblings"
         call("fw_scan", {"path": str(base / "data" / "config.json")})
         assert len(asked) == 6, "config.json always needs approval"
+
+        # 同一轮多个本地只读工具：并行执行，但工具记录保持调用顺序
+        inside2 = base / "sample2.bin"
+        inside2.write_bytes(b"\x01" * 32)
+        mgr._execute_batch([
+            {"id": "p1", "function": {"name": "fw_scan",
+                                      "arguments": json.dumps({"path": str(inside)})}},
+            {"id": "p2", "function": {"name": "fw_scan",
+                                      "arguments": json.dumps({"path": str(inside2)})}},
+        ], {"confirm_writes": True})
+        tail = [e for e in mgr.events if e.get("kind") == "tool"][-2:]
+        assert [e.get("args", {}).get("path") for e in tail] == [str(inside), str(inside2)], tail
+        assert all(e.get("ok") for e in tail), tail
+        print("    batched read-only tools run in parallel, records keep order")
+
         mgr.reset()
         fake_wait.answer = False
         call("fw_scan", {"path": str(outside)})
@@ -246,6 +265,10 @@ def guard_checks():
         alias = mgr.tool_fw_health({"path": str(health_dir), "reveal": "true"})
         assert alias["credentials_masked"] is False and "TopSecret123" in json.dumps(alias, ensure_ascii=False)
         print("    fw_health masks credentials by default; reveal exposes plaintext")
+
+        call("fw_diff", {"path_a": str(inside), "path_b": str(other_file)})
+        assert len(asked) == 12 and "路径" in asked[-1][2], asked
+        print("    fw_diff gates both path_a and path_b")
 
         before = len(asked)
         mgr._execute({"id": "t2", "function": {"name": "fw_scan",

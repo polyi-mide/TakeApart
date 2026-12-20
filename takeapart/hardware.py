@@ -4,6 +4,7 @@
 Altium 公开格式与社区逆向资料自行实现；不依赖 Altium、KiCad 或任何外部程序。
 """
 
+import csv
 import io
 import math
 import os
@@ -484,6 +485,247 @@ def _sxy(props, key, frac_key=None):
     return v * SCH_UNIT_MM
 
 
+# ---------------- 调试接口 / 器件识别（PCB → 固件联动的入口） ----------------
+# 按网络名与丝印文字找 UART / JTAG / SWD / SPI / BOOT 等调试总线，
+# 再把同一组信号的焊盘、位号和坐标列出来，方便在板子上找测试点。
+
+_BUS_SIGNALS = (
+    ("SWD", ("SWDIO", "SWCLK", "SWO", "SWD")),
+    ("JTAG", ("JTAG", "TCK", "TMS", "TDI", "TDO", "TRST", "NTRST", "SRST", "VTREF")),
+    ("UART", ("UART", "USART", "TXD", "RXD", "TX", "RX", "RTS", "CTS", "DTR", "DSR")),
+    ("SPI", ("MISO", "MOSI", "SCLK", "SCK", "SPI", "CS", "SS", "SI", "SO", "WP", "HOLD")),
+    ("I2C", ("SDA", "SCL", "I2C")),
+    ("BOOT", ("BOOTSEL", "BOOT0", "BOOT1", "BOOT", "STRAP", "NRST", "RESET", "RST")),
+)
+_STRONG_SIGNALS = {
+    "SWDIO", "SWCLK", "SWO", "SWD", "JTAG", "TCK", "TMS", "TDI", "TDO", "TRST",
+    "NTRST", "SRST", "VTREF", "UART", "USART", "MISO", "MOSI", "SCLK",
+    "BOOTSEL", "BOOT0", "BOOT1", "SDA", "SCL", "RTS", "CTS",
+}
+# 这些前缀的网络名虽然带 TX/RX，但属于别的总线，不应算成调试串口
+_BUS_EXCLUDE = {
+    "UART": ("CAN", "LIN", "RS485", "RS232", "USB", "SDIO"),
+    "SPI": ("QSPI", "OSPI"),
+}
+_BUS_SIGNAL_RE = re.compile(
+    r"(?<![A-Z0-9])(UART|USART|SWDIO|SWCLK|SWO|JTAG|TCK|TMS|TDI|TDO|TRST|"
+    r"MISO|MOSI|SCLK|BOOTSEL|BOOT0|BOOT1|TX|RX|TXD|RXD|SDA|SCL|NRST)(?![A-Z0-9])",
+    re.I)
+
+_MCU_HINTS = (
+    "STM32", "STM8", "GD32", "AT32", "APM32", "ESP32", "ESP8266", "ESP8285",
+    "NRF51", "NRF52", "NRF53", "RP2040", "RP2350", "ATMEGA", "ATTINY", "PIC16",
+    "PIC18", "PIC32", "MSP430", "LPC", "SAMD", "STM32MP", "IMX", "I.MX", "AM335",
+    "MT762", "MT76", "MTK", "BCM", "RTL8", "RTL9", "HI351", "HI352", "RK33",
+    "RK35", "RV1126", "T113", "F1C", "X1000", "CH32", "CH57", "HC32", "MM32",
+    "N76", "W60", "CY8", "XMC", "MCF", "COLDFIRE", "RISC-V", "RISCV",
+)
+_FLASH_HINTS = (
+    "W25Q", "W25X", "MX25", "S25FL", "N25Q", "GD25", "EN25", "XT25", "SST25",
+    "IS25", "AT25", "FM25", "25Q", "25X", "MT29", "THGBM", "SDIN", "EMMC",
+    "NAND", "SPI FLASH", "SPIFLASH",
+)
+# 芯片族 → 固件载入时优先尝试的架构（只做提示，最终以固件实际识别结果为准）
+_MCU_ARCH_HINTS = (
+    ("ESP32", "Xtensa / RISC-V"), ("ESP8266", "Xtensa"), ("ESP8285", "Xtensa"),
+    ("STM32", "ARM Cortex-M"), ("GD32", "ARM Cortex-M"), ("AT32", "ARM Cortex-M"),
+    ("APM32", "ARM Cortex-M"), ("NRF", "ARM Cortex-M"), ("RP2040", "ARM Cortex-M"),
+    ("RP2350", "ARM Cortex-M"), ("LPC", "ARM Cortex-M"), ("SAMD", "ARM Cortex-M"),
+    ("ATMEGA", "AVR"), ("ATTINY", "AVR"), ("MSP430", "MSP430"), ("PIC", "PIC"),
+    ("MT762", "MIPS"), ("MT76", "MIPS / ARM"), ("BCM", "ARM / MIPS"),
+    ("RTL8", "MIPS / ARM"), ("RTL9", "MIPS / ARM"), ("HI35", "ARM"),
+    ("RK33", "ARM64"), ("RK35", "ARM64"), ("RV1126", "ARM"), ("T113", "ARM / RISC-V"),
+    ("F1C", "ARM"), ("X1000", "MIPS"), ("IMX", "ARM"), ("I.MX", "ARM"),
+    ("AM335", "ARM"), ("CH32", "RISC-V / ARM Cortex-M"), ("CH57", "RISC-V"),
+    ("HC32", "ARM Cortex-M"), ("MM32", "ARM Cortex-M"), ("CY8", "ARM Cortex-M"),
+    ("XMC", "ARM Cortex-M"), ("MCF", "ColdFire"), ("COLDFIRE", "ColdFire"),
+    ("RISC-V", "RISC-V"), ("RISCV", "RISC-V"),
+)
+
+
+def _arch_hint(matched):
+    for key, arch in _MCU_ARCH_HINTS:
+        if key in (matched or ""):
+            return arch
+    return ""
+
+
+def _net_tokens(name):
+    return [t for t in re.split(r"[^A-Za-z0-9]+", str(name or "").upper()) if t]
+
+
+def _signal_match(token, sig):
+    """网络名里的记号与总线信号匹配：TX / TXD / UART1 / UART_TX 都算。"""
+    if token == sig:
+        return True
+    return token.startswith(sig) and token[len(sig):].isdigit()
+
+
+def _match_bus(name):
+    """返回 (总线类型, 命中的信号列表, 分组名)；不匹配返回 None。"""
+    tokens = _net_tokens(name)
+    if not tokens:
+        return None
+    for bus, signals in _BUS_SIGNALS:
+        exclude = _BUS_EXCLUDE.get(bus, ())
+        if any(any(_signal_match(tok, ex) for tok in tokens) for ex in exclude):
+            continue
+        found = []
+        keep = []
+        for tok in tokens:
+            hit = next((sig for sig in signals if _signal_match(tok, sig)), "")
+            if hit:
+                found.append(hit)
+                if tok != hit:
+                    keep.append(tok)  # UART1 -> 保留编号，用作分组名
+            else:
+                keep.append(tok)
+        if found:
+            return bus, found, "_".join(keep)
+    return None
+
+
+def _hint_of(blob, hints):
+    for h in hints:
+        if h in blob:
+            return h
+    return ""
+
+
+def analyze_debug(model):
+    """从已解析的 PCB/原理图模型里找调试接口与 MCU/Flash 候选。"""
+    model = model or {}
+    pads = model.get("pads") or []
+    texts = model.get("texts") or []
+    comps = model.get("components") or []
+    layer_names = {l.get("id"): l.get("name") for l in model.get("layers") or []}
+
+    comp_by_index = {}
+    for c in comps:
+        if c.get("index") is not None:
+            comp_by_index[c["index"]] = c
+
+    pads_by_net = {}
+    for p in pads:
+        net = p.get("net_name") or ""
+        if net:
+            pads_by_net.setdefault(net, []).append(p)
+
+    groups = {}
+    for net in model.get("nets") or []:
+        name = str(net.get("name") or "")
+        hit = _match_bus(name)
+        if not hit:
+            continue
+        bus, signals, prefix = hit
+        key = (bus, prefix or bus)
+        g = groups.setdefault(key, {"bus": bus, "group": key[1], "signals": {},
+                                    "nets": {}})
+        for sig in signals:
+            g["signals"][sig] = True
+        pads_out = []
+        for p in pads_by_net.get(name, [])[:60]:
+            comp = comp_by_index.get(p.get("component"), {})
+            pads_out.append({
+                "designator": comp.get("designator") or "",
+                "pad": p.get("name") or "",
+                "x": round(float(p.get("x") or 0), 3),
+                "y": round(float(p.get("y") or 0), 3),
+                "layer": layer_names.get(p.get("layer")) or ("Layer %s" % p.get("layer")),
+                "hole": round(float(p.get("hole") or 0), 3),
+            })
+        g["nets"][name] = pads_out
+
+    buses = []
+    for g in groups.values():
+        signals = sorted(g["signals"])
+        nets = [{"name": n, "pads": p} for n, p in sorted(g["nets"].items())]
+        strong = any(s in _STRONG_SIGNALS for s in signals)
+        paired = (g["bus"] == "UART" and {"TX", "RX"} <= set(signals)) or \
+                 (g["bus"] == "SWD" and {"SWDIO", "SWCLK"} <= set(signals)) or \
+                 (g["bus"] == "JTAG" and {"TCK", "TMS"} <= set(signals))
+        if strong or paired:
+            confidence = "high"
+        elif len(nets) >= 2:
+            confidence = "medium"
+        else:
+            confidence = "low"
+        buses.append({
+            "bus": g["bus"], "group": g["group"], "signals": signals,
+            "confidence": confidence, "nets": nets,
+            "pad_total": sum(len(n["pads"]) for n in nets),
+        })
+    order = {b: i for i, (b, _s) in enumerate(_BUS_SIGNALS)}
+    buses.sort(key=lambda x: (order.get(x["bus"], 99), -x["pad_total"], x["group"]))
+
+    def find_components(hints):
+        out = []
+        for c in comps:
+            comment = str(c.get("comment") or "")
+            pattern = str(c.get("pattern") or "")
+            des = str(c.get("designator") or "")
+            blob = (comment + " " + pattern + " " + des).upper()
+            hit = _hint_of(blob, hints)
+            if not hit:
+                continue
+            if hit in comment.upper():
+                score = 3
+            elif hit in pattern.upper():
+                score = 2
+            else:
+                score = 1
+            out.append({
+                "designator": des, "comment": comment, "pattern": pattern,
+                "x": round(float(c.get("x") or 0), 3),
+                "y": round(float(c.get("y") or 0), 3),
+                "matched": hit, "score": score,
+            })
+        out.sort(key=lambda x: (-x["score"], x["designator"]))
+        return out[:60]
+
+    labels = []
+    seen = set()
+    for t in texts:
+        text = str(t.get("text") or "").strip()
+        if not text or len(text) > 40:
+            continue
+        m = _BUS_SIGNAL_RE.search(text)
+        if not m or text.upper() in seen:
+            continue
+        seen.add(text.upper())
+        labels.append({
+            "text": text, "signal": m.group(1).upper(),
+            "x": round(float(t.get("x") or 0), 3),
+            "y": round(float(t.get("y") or 0), 3),
+            "layer": layer_names.get(t.get("layer")) or ("Layer %s" % t.get("layer")),
+        })
+        if len(labels) >= 200:
+            break
+
+    mcu = find_components(_MCU_HINTS)
+    for item in mcu:
+        item["arch"] = _arch_hint(item.get("matched"))
+    flash = find_components(_FLASH_HINTS)
+
+    notes = []
+    if not pads:
+        notes.append("该文件没有 PCB 焊盘数据（可能是原理图/封装库），接口识别只基于网络名与丝印")
+    if not buses:
+        notes.append("网络名里没有发现 UART/JTAG/SWD/SPI/BOOT 等调试信号；可在“网络”页手动查看")
+    archs = sorted({c["arch"] for c in mcu if c.get("arch")})
+    if archs:
+        notes.append("固件载入参考架构：" + " / ".join(archs) + "（以固件扫描/载入的实际识别结果为准）")
+
+    return {
+        "kind": model.get("kind") or "",
+        "buses": buses[:40],
+        "mcu": mcu,
+        "flash": flash,
+        "labels": labels,
+        "notes": notes,
+    }
+
+
 class HardwareEngine:
     def __init__(self, data_dir):
         self.data_dir = Path(data_dir)
@@ -494,6 +736,7 @@ class HardwareEngine:
         self.svg_text = ""
         self.error = ""
         self._lock = None
+        self._debug_cache = None
 
     def reset(self):
         self.path = None
@@ -502,6 +745,7 @@ class HardwareEngine:
         self.preview_png = None
         self.svg_text = ""
         self.error = ""
+        self._debug_cache = None
 
     def open(self, path):
         p = Path(str(path or "")).expanduser()
@@ -594,6 +838,52 @@ class HardwareEngine:
         if not self.path or not data:
             raise RuntimeError("该文件没有内嵌原理图预览")
         return data
+
+    def debug(self):
+        """调试接口与 MCU/Flash 候选；结果按当前文件缓存，打开新文件时清空。"""
+        path = self.path
+        if not path:
+            raise RuntimeError("尚未打开硬件文件")
+        if self._debug_cache is None:
+            self._debug_cache = analyze_debug(self.model)
+        out = dict(self._debug_cache)
+        out["path"] = path
+        out["name"] = os.path.basename(path)
+        return out
+
+    def bom_csv(self):
+        """把已解析的元件导出为 CSV（UTF-8 BOM，Excel 可直接打开）。"""
+        path = self.path
+        if not path:
+            raise RuntimeError("尚未打开硬件文件")
+        comps = list((self.model or {}).get("components") or [])
+
+        def cell(value):
+            text = str(value if value is not None else "")
+            # 防 CSV 公式注入：元件型号/封装来自外部板图文件，以 = + - @ 开头会被 Excel 当公式
+            if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+                return "'" + text
+            return text
+
+        def sort_key(c):
+            des = str(c.get("designator") or "")
+            m = re.match(r"^([A-Za-z_]+)(\d+)", des)
+            if m:
+                return (m.group(1).upper(), int(m.group(2)), des)
+            return ("~", 0, des)
+
+        comps.sort(key=sort_key)
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow(["位号", "型号/值", "封装", "层", "X(mm)", "Y(mm)", "旋转(度)"])
+        for c in comps[:20000]:
+            writer.writerow([
+                cell(c.get("designator")), cell(c.get("comment")),
+                cell(c.get("pattern")), cell(c.get("layer")),
+                round(float(c.get("x") or 0), 3), round(float(c.get("y") or 0), 3),
+                round(float(c.get("rotation") or 0), 2),
+            ])
+        return "\ufeff" + buf.getvalue()
 
     # ------------------------------------------------------------------ PCB
     def _load_pcb(self, path, ole):

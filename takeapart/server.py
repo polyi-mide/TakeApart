@@ -25,7 +25,7 @@ from .gdb_engine import GdbSession
 from .debug_decomp import DebugDecompiler
 from .firmware import (
     scan_firmware, deep_scan_firmware, extract_firmware,
-    uimage_info, dtb_text, firmware_strings, DEFAULT_DEEP,
+    uimage_info, dtb_text, firmware_strings, diff_rootfs, DEFAULT_DEEP,
 )
 from .agent import AgentManager
 from .hardware import HardwareEngine
@@ -251,6 +251,12 @@ class FwDeepReq(BaseModel):
     offset: int = 0
     size: int = 0
     max_hits: int = 400
+
+
+class FwDiffReq(BaseModel):
+    path_a: str
+    path_b: str
+    max_items: int = 400
 
 
 class ModelOpenReq(BaseModel):
@@ -556,6 +562,15 @@ async def _no_store(request: Request, call_next):
     resp = await call_next(request)
     if path == "/" or path.startswith("/static/") or path.startswith("/api/"):
         resp.headers["Cache-Control"] = "no-store"
+    if path == "/" or path.startswith("/static/"):
+        # 界面里会渲染样本字符串/符号名等不可信内容，CSP 作为 esc() 之外的第二道防线：
+        # 禁止内联脚本与外部脚本源，只允许同源资源与 data:/blob: 图片。
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
+            "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "no-referrer"
     return resp
 
 
@@ -643,6 +658,11 @@ def fw_strings(req: FwStringsReq):
 @app.post("/api/fw/health")
 def fw_health(req: FwScanReq):
     return _guard(analyze_rootfs, req.path, req.reveal)
+
+
+@app.post("/api/fw/diff")
+def fw_diff(req: FwDiffReq):
+    return _guard(diff_rootfs, req.path_a, req.path_b, req.max_items)
 
 
 @app.get("/api/static/status")
@@ -1487,6 +1507,22 @@ def hw_preview():
 def hw_close():
     hw.reset()
     return {"closed": True}
+
+
+@app.get("/api/hw/debug")
+def hw_debug():
+    return _guard(hw.debug)
+
+
+@app.get("/api/hw/bom.csv")
+def hw_bom():
+    try:
+        text = hw.bom_csv()
+    except RuntimeError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return Response(
+        content=text, media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="takeapart-bom.csv"'})
 
 
 # ----------------------------- mcp -----------------------------

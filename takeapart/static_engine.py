@@ -94,6 +94,7 @@ class StaticEngine:
         self.file_path = None
         self.job = {"state": "idle"}
         self._job_thread = None
+        self.rev = 0  # 改名/注释/补丁/存库后自增，供上层缓存判断数据是否已变化
 
     # ---------------- worker lifecycle ----------------
     def _env(self, root: Path):
@@ -229,6 +230,8 @@ class StaticEngine:
                 raise RuntimeError("静态分析 worker 响应错乱")
             if not resp.get("ok"):
                 raise RuntimeError(resp.get("error") or "未知错误")
+            if cmd in ("rename", "comment", "patch", "save"):
+                self.rev += 1
             return resp.get("data")
 
     # ---------------- open job ----------------

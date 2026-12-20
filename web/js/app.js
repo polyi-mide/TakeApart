@@ -56,7 +56,7 @@ const S = {
   fwLastDir: "",
   fwDirSrc: "",
   hw: {
-    state: null, busy: false, zoom: 1, mode: "vector",
+    state: null, busy: false, zoom: 1, mode: "vector", debug: null,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
     tool: "", pending: null, markers: [], measures: [], activeMark: null, annPath: null,
   },
@@ -1552,6 +1552,9 @@ function wireEvents() {
   $("#btnFwBrowse").addEventListener("click", () => openBrowse("fw"));
   $("#btnFwStrings").addEventListener("click", fwShowStrings);
   $("#btnFwHealth").addEventListener("click", () => fwRunHealth());
+  $("#btnFwDiff").addEventListener("click", fwToggleDiff);
+  $("#btnFwDiffRun").addEventListener("click", fwRunDiff);
+  $("#btnFwDiffClose").addEventListener("click", () => $("#fwDiffBar").classList.add("hidden"));
   $("#btnFwReveal").addEventListener("click", fwRevealCreds);
   $("#btnFwSaveText").addEventListener("click", fwSaveText);
   $("#fwResults").addEventListener("click", async (e) => {
@@ -2007,6 +2010,7 @@ async function openHardware(path) {
     S.hw.activeLayer = null;
     S.hw.activeComp = null;
     S.hw.activeNet = null;
+    S.hw.debug = null;
     S.hw.mode = st.has_preview ? "preview" : "vector";
     $("#hwPath").value = st.path || path;
     await hwRenderAll(st);
@@ -2043,6 +2047,7 @@ async function hwRenderAll(st) {
   hwRenderLayers();
   hwRenderComps();
   hwRenderNets();
+  hwRenderDebug();
   hwRenderMarks();
   hwRenderStats("#hwStats");
   hwRenderStats("#hwQuickStats");
@@ -2131,7 +2136,8 @@ function hwApplyLayerVisibility() {
 
 function hwSetTab(name) {
   $$("#hwTabs button").forEach((b) => b.classList.toggle("active", b.dataset.hwtab === name));
-  const map = { layers: "hwPaneLayers", comps: "hwPaneComps", nets: "hwPaneNets", marks: "hwPaneMarks", stats: "hwPaneStats" };
+  const map = { layers: "hwPaneLayers", comps: "hwPaneComps", nets: "hwPaneNets",
+    debug: "hwPaneDebug", marks: "hwPaneMarks", stats: "hwPaneStats" };
   $$("#wsHardware .pane").forEach((p) => p.classList.remove("active"));
   const el = $("#" + (map[name] || "hwPaneLayers"));
   if (el) el.classList.add("active");
@@ -2206,6 +2212,92 @@ function hwRenderNets() {
     </div>`;
   }).join("") || `<div class="panehint">${all.length ? "没有匹配的网络" : "没有网络数据"}</div>`;
   $("#hwNetCount").textContent = `${rows.length} / ${all.length} 个网络`;
+}
+
+async function hwRenderDebug() {
+  const box = $("#hwDebug");
+  const sum = $("#hwDebugSummary");
+  if (!box || !sum) return;
+  if (!S.hw.state) {
+    box.innerHTML = "";
+    sum.textContent = "";
+    return;
+  }
+  box.innerHTML = `<div class="panehint">识别调试接口…</div>`;
+  sum.textContent = "";
+  try {
+    const r = await api("/api/hw/debug");
+    S.hw.debug = r;
+    const buses = r.buses || [];
+    const mcu = r.mcu || [];
+    const flash = r.flash || [];
+    sum.textContent = `总线 ${buses.length} · MCU ${mcu.length} · Flash ${flash.length}`;
+    const parts = [];
+    if (!buses.length) {
+      parts.push(`<div class="panehint">${esc((r.notes || []).join("；") || "未发现调试接口")}</div>`);
+    }
+    for (const b of buses) {
+      const nets = (b.nets || []).map((n) => {
+        const pads = (n.pads || []).map((p) =>
+          `${esc(p.designator || "?")}.${esc(p.pad || "")}`).join(" ");
+        return `<div class="hwnetline">${esc(n.name)}${pads ? ` · ${pads}` : ""}</div>`;
+      }).join("");
+      parts.push(`<div class="hwitem hwdebugitem">
+        <div class="hwname">${esc(b.bus)} / ${esc(b.group)}
+          <span class="chip gray">${esc(b.confidence || "")}</span></div>
+        <div class="hwmeta">${esc((b.signals || []).join(" / "))} · ${b.pad_total || 0} 焊盘</div>
+        ${nets}
+      </div>`);
+    }
+    const compRow = (c, role) => `<div class="hwitem hwdebugitem" data-hw-comp="${esc(c.designator || "")}">
+      <div class="hwname">${esc(c.designator || "?")} <span class="dim small">${esc(role)}</span></div>
+      <div class="hwmeta">${esc(c.comment || "")}${c.pattern ? " · " + esc(c.pattern) : ""}${c.arch ? " · 固件架构 " + esc(c.arch) : ""}</div>
+    </div>`;
+    if (mcu.length) {
+      parts.push(`<div class="panehint">MCU / SoC 候选</div>` + mcu.map((c) => compRow(c, "MCU")).join(""));
+    }
+    if (flash.length) {
+      parts.push(`<div class="panehint">Flash / 存储候选</div>` + flash.map((c) => compRow(c, "Flash")).join(""));
+    }
+    if ((r.labels || []).length) {
+      parts.push(`<div class="panehint">丝印线索</div>` + r.labels.slice(0, 60).map((l) =>
+        `<div class="hwnetline">${esc(l.text)} · ${esc(l.layer || "")} @ ${l.x.toFixed(1)}, ${l.y.toFixed(1)}</div>`).join(""));
+    }
+    box.innerHTML = parts.join("") || `<div class="panehint">没有可显示的接口信息</div>`;
+  } catch (e) {
+    S.hw.debug = null;
+    box.innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
+  }
+}
+
+async function hwDownloadBom() {
+  if (!S.hw.state) {
+    toast("请先打开硬件文件", "error");
+    return;
+  }
+  try {
+    const r = await fetch("/api/hw/bom.csv", {
+      cache: "no-store",
+      headers: API_TOKEN ? { "X-TakeApart-Token": API_TOKEN } : {},
+    });
+    if (!r.ok) {
+      let detail = `HTTP ${r.status}`;
+      try { const d = await r.json(); detail = d.detail || detail; } catch (e) { /* ignore */ }
+      throw new Error(detail);
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = String(S.hw.state.name || "bom").replace(/\.[^.]+$/, "") + "_bom.csv";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    toast("已导出 BOM CSV", "ok");
+  } catch (e) {
+    toast(e.message, "error", 6000);
+  }
 }
 
 function hwRenderStats(sel) {
@@ -2708,6 +2800,11 @@ function wireHardware() {
   });
   $("#btnHwBrowse").addEventListener("click", () => openBrowse("hw"));
   $("#btnHwClose").addEventListener("click", hwClose);
+  $("#btnHwBom").addEventListener("click", hwDownloadBom);
+  $("#hwDebug").addEventListener("click", (e) => {
+    const row = e.target.closest("[data-hw-comp]");
+    if (row && row.dataset.hwComp) hwSelectComp(row.dataset.hwComp);
+  });
   $("#hwTabs").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-hwtab]");
     if (b) hwSetTab(b.dataset.hwtab);
@@ -2815,6 +2912,10 @@ function fwSetBusy(task) {
   $("#btnFwStrings").disabled = !!task;
   const hb = $("#btnFwHealth");
   if (hb) { hb.disabled = !!task; hb.textContent = task === "health" ? "体检中…" : "固件体检"; }
+  const db = $("#btnFwDiff");
+  if (db) db.disabled = !!task;
+  const rb = $("#btnFwDiffRun");
+  if (rb) { rb.disabled = !!task; rb.textContent = task === "diff" ? "对比中…" : "对比"; }
   const depth = $("#fwDepth");
   if (depth) depth.disabled = !!task;
   $("#btnFwGo").textContent = task === "scan" ? "扫描中…" : "扫描";
@@ -3043,6 +3144,39 @@ async function fwSaveText() {
     const r = await api("/api/export", { method: "POST", body: { name: base + "_detail.txt", text: S.fwText } });
     toast(`已导出 → ${r.path}`, "ok", 7000);
   } catch (e) { toast(e.message, "error"); }
+}
+function fwToggleDiff() {
+  const bar = $("#fwDiffBar");
+  bar.classList.toggle("hidden");
+  if (!bar.classList.contains("hidden")) {
+    if (!$("#fwDiffA").value) $("#fwDiffA").value = S.fwLastDir || "";
+    $("#fwDiffB").focus();
+  }
+}
+async function fwRunDiff() {
+  if (S.fwBusy) return;
+  const a = ($("#fwDiffA").value || "").trim().replace(/^"|"$/g, "");
+  const b = ($("#fwDiffB").value || "").trim().replace(/^"|"$/g, "");
+  if (!a || !b) { toast("请填写旧版本与新版本两个解包目录", "error"); return; }
+  fwSetBusy("diff");
+  $("#fwTextInfo").textContent = "版本对比中…";
+  try {
+    const r = await api("/api/fw/diff", { method: "POST", body: { path_a: a, path_b: b } });
+    const s = r.summary || {};
+    const extra = [];
+    if (s.suid_changed) extra.push(`SUID/SGID 变化 ${s.suid_changed}`);
+    if (r.truncated) extra.push("结果已截断");
+    fwSetText(r.text || "",
+      `版本对比 · 新增 ${s.added || 0} · 删除 ${s.removed || 0} · 修改 ${s.changed || 0} · ` +
+      `重命名 ${s.renamed || 0}` + (extra.length ? " · " + extra.join(" · ") : ""));
+    toast(`对比完成：新增 ${s.added || 0} · 删除 ${s.removed || 0} · 修改 ${s.changed || 0}`,
+      s.changed || s.removed ? "ok" : "", 7000);
+  } catch (e) {
+    $("#fwTextInfo").textContent = "";
+    toast(e.message, "error", 7000);
+  } finally {
+    fwSetBusy("");
+  }
 }
 
 /* ============================ attach process ============================ */

@@ -280,6 +280,19 @@ async function main() {
   await sleep(800);
   await shot("ui_hw_agent_mcp.png");
 
+  console.log("[6b] debug interface tab + BOM button");
+  await evaluate(`document.querySelector('#wsbar button[data-ws="hardware"]').click()`);
+  await evaluate(`document.querySelector('#hwTabs button[data-hwtab="debug"]').click()`);
+  await waitFor(`document.querySelector('#hwPaneDebug').classList.contains('active') && document.querySelector('#hwDebug').textContent.trim().length > 0`, 8000, "debug pane");
+  const dbg = await evaluate(`({
+    summary: document.querySelector('#hwDebugSummary').textContent.trim(),
+    text: document.querySelector('#hwDebug').textContent.replace(/\\s+/g, ' ').trim().slice(0, 200),
+    hasBom: !!document.querySelector('#btnHwBom')
+  })`);
+  console.log("    debug:", JSON.stringify(dbg));
+  if (!dbg.hasBom) throw new Error("BOM button missing");
+  if (!dbg.text) throw new Error("debug pane empty");
+
   console.log("[7] errors:", errors.length ? errors : "none");
   if (errors.length) throw new Error("page errors detected");
   await fetch("http://127.0.0.1:8721/api/hw/close", { method: "POST", headers: { "X-TakeApart-Token": TOKEN } }).catch(() => {});

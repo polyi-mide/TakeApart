@@ -13,7 +13,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
 
-from takeapart.hardware import HardwareEngine
+from takeapart.hardware import HardwareEngine, analyze_debug
 
 HW = HardwareEngine(str(BASE / "data"))
 SAMPLES = Path(os.environ.get("TEMP", tempfile.gettempdir())) / "altium2kicad" / "Tests"
@@ -74,6 +74,11 @@ else:
     st2 = HW.open(str(SAMPLES / "via2.SchDoc"))
     print("    via2 labels:", [n["name"] for n in st2["nets"]])
     assert {"gnd", "signal"} <= {n["name"] for n in st2["nets"]}
+    csv_text = HW.bom_csv()
+    assert csv_text.startswith("\ufeff") and "位号" in csv_text and "Q1" in csv_text, csv_text[:200]
+    dbg = HW.debug()
+    assert dbg["path"] and isinstance(dbg["buses"], list) and isinstance(dbg["mcu"], list)
+    print("    BOM rows:", len(csv_text.splitlines()) - 1, "| debug notes:", len(dbg["notes"]))
 
 print("[4] project file + reset")
 with tempfile.TemporaryDirectory() as td:
@@ -90,5 +95,37 @@ try:
     HW.svg()
 except RuntimeError as e:
     print("    reset rejects svg:", e)
+
+print("[5] debug interface detection (synthetic PCB model)")
+model = {
+    "kind": "pcb",
+    "nets": [{"name": "UART1_TX"}, {"name": "UART1_RX"}, {"name": "SWDIO"},
+             {"name": "SWCLK"}, {"name": "JTAG_TCK"}, {"name": "CAN_TX"},
+             {"name": "SPI1_CS"}],
+    "pads": [{"name": "9", "net_name": "UART1_TX", "component": 0,
+              "x": 1.5, "y": 2.5, "layer": 1, "hole": 0.0}],
+    "texts": [{"text": "TX", "x": 0.0, "y": 0.0, "layer": 33}],
+    "components": [
+        {"index": 0, "designator": "U1", "comment": "STM32F103C8T6",
+         "pattern": "LQFP48", "x": 0, "y": 0, "layer": "TOP", "rotation": 0},
+        {"index": 1, "designator": "U2", "comment": "W25Q64JVSSIQ",
+         "pattern": "SOIC-8", "x": 0, "y": 0, "layer": "TOP", "rotation": 0},
+    ],
+    "layers": [{"id": 1, "name": "Top Layer"}, {"id": 33, "name": "Top Overlay"}],
+}
+dbg = analyze_debug(model)
+buses = {b["bus"]: b for b in dbg["buses"]}
+assert set(buses) == {"UART", "SWD", "JTAG", "SPI"}, sorted(buses)
+assert buses["UART"]["confidence"] == "high" and len(buses["UART"]["nets"]) == 2
+assert "CAN_TX" not in json.dumps(dbg, ensure_ascii=False), "CAN 总线不应算成调试串口"
+pad = next(p for n in buses["UART"]["nets"] for p in n["pads"])
+assert pad["designator"] == "U1" and pad["pad"] == "9", pad
+assert [c["designator"] for c in dbg["mcu"]] == ["U1"]
+assert dbg["mcu"][0]["arch"] == "ARM Cortex-M"
+assert any("固件载入参考架构" in n for n in dbg["notes"]), dbg["notes"]
+assert [c["designator"] for c in dbg["flash"]] == ["U2"]
+assert dbg["labels"] and dbg["labels"][0]["signal"] == "TX"
+print("    buses:", sorted(buses), "| mcu:", dbg["mcu"][0]["matched"],
+      "| flash:", dbg["flash"][0]["matched"])
 
 print("HW SMOKE: PASS")

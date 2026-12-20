@@ -322,6 +322,30 @@ def main():
         finally:
             shutil.rmtree(lroot, ignore_errors=True)
 
+        # 固件版本对比：/api/fw/diff（新增/修改/SUID 变化）
+        droot = Path(tempfile.mkdtemp(prefix="takeapart_fw_diff_"))
+        try:
+            da, db = droot / "a", droot / "b"
+            (da / "etc").mkdir(parents=True)
+            (db / "etc").mkdir(parents=True)
+            (db / "usr" / "bin").mkdir(parents=True)
+            (da / "etc" / "passwd").write_text("root:x:0:0\n", encoding="utf-8")
+            (db / "etc" / "passwd").write_text("root:x:0:0\n", encoding="utf-8")
+            (da / "etc" / "shadow").write_text("root::0:0\n", encoding="utf-8")
+            (db / "etc" / "shadow").write_text("root:$1$abcd$efgh:0:0\n", encoding="utf-8")
+            (db / "usr" / "bin" / "dropbear").write_bytes(b"\x7fELF")
+            (da / "_takeapart_meta.json").write_text(
+                json.dumps({"format": 1, "files": {"etc/shadow": {"mode": 0o644}}}), encoding="utf-8")
+            (db / "_takeapart_meta.json").write_text(
+                json.dumps({"format": 1, "files": {"etc/shadow": {"mode": 0o4755}}}), encoding="utf-8")
+            dr = req("POST", "/api/fw/diff", {"path_a": str(da), "path_b": str(db)})
+            assert dr["summary"]["changed"] == 1 and dr["summary"]["suid_changed"] == 1, dr["summary"]
+            assert dr["summary"]["added"] >= 1 and "dropbear" in dr["text"], dr["text"][:400]
+            assert "SUID/SGID" in dr["text"], dr["text"][:400]
+            print("fw diff:", dr["summary"])
+        finally:
+            shutil.rmtree(droot, ignore_errors=True)
+
         print("FIRMWARE SMOKE: PASS")
     finally:
         srv.terminate()

@@ -307,6 +307,13 @@
         </select>
         <button id="btnFwStrings" class="ghost" title="提取可打印字符串（ASCII / UTF-16LE）">提取字符串</button>
         <button id="btnFwHealth" class="ghost" title="体检解包后的根文件系统目录：ELF 加固、硬编码凭据、/etc/shadow、启动脚本、组件版本与 CVE 提示">固件体检</button>
+        <button id="btnFwDiff" class="ghost" title="对比两个已解包的根文件系统目录：新增/删除/修改/重命名与权限变化">版本对比</button>
+      </div>
+      <div id="fwDiffBar" class="row fwdiffbar hidden">
+        <input id="fwDiffA" spellcheck="false" class="grow" placeholder="旧版本根文件系统目录（解包后的根目录）">
+        <input id="fwDiffB" spellcheck="false" class="grow" placeholder="新版本根文件系统目录">
+        <button id="btnFwDiffRun">对比</button>
+        <button id="btnFwDiffClose" class="ghost">收起</button>
       </div>
       <div id="fwSummary" class="dim small"></div>
     </div>
@@ -349,6 +356,7 @@
           <button data-hwtab="layers" class="active">图层</button>
           <button data-hwtab="comps">元件</button>
           <button data-hwtab="nets">网络</button>
+          <button data-hwtab="debug">接口</button>
           <button data-hwtab="marks">标记</button>
           <button data-hwtab="stats">概况</button>
         </div>
@@ -370,6 +378,13 @@
             <input id="hwNetFilter" class="filter" spellcheck="false" placeholder="过滤网络名…">
             <div id="hwNets" class="list"></div>
             <div id="hwNetCount" class="listfoot"></div>
+          </div>
+          <div id="hwPaneDebug" class="pane">
+            <div class="row hwtools">
+              <span id="hwDebugSummary" class="dim small grow"></span>
+              <button id="btnHwBom" class="ghost small" title="把当前元件导出为 CSV（位号/型号/封装/坐标）">导出 BOM</button>
+            </div>
+            <div id="hwDebug" class="list"></div>
           </div>
           <div id="hwPaneMarks" class="pane">
             <div class="row hwtools">
