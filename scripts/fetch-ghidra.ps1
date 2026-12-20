@@ -34,22 +34,51 @@ New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
 function Say([string]$msg) { Write-Host ("[ghidra] " + $msg) }
 function Fail([string]$msg) { Write-Host ("[ghidra] 失败：" + $msg); exit 1 }
 
+function Invoke-Download([string]$url, [string]$dest) {
+    # 优先用 Windows 10 1803+ / 11 自带的 curl.exe（大文件不占内存、自带重试）；没有或失败时回退到 Invoke-WebRequest
+    $winDir = $env:WINDIR
+    if (-not $winDir) { $winDir = $env:SystemRoot }
+    $curl = Join-Path $winDir "System32\curl.exe"
+    if (Test-Path -LiteralPath $curl) {
+        $old = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        try {
+            & $curl -L --fail --silent --show-error --retry 3 --retry-delay 2 --connect-timeout 30 -o $dest $url
+            $rc = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $old
+        }
+        if ($rc -eq 0 -and (Test-Path -LiteralPath $dest) -and ((Get-Item -LiteralPath $dest).Length -gt 0)) { return $true }
+        if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue }
+    }
+    try {
+        $ProgressPreference = "SilentlyContinue"
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $dest -TimeoutSec 3600
+        return ((Test-Path -LiteralPath $dest) -and ((Get-Item -LiteralPath $dest).Length -gt 0))
+    } catch {
+        return $false
+    }
+}
+
 function Get-File([string]$url, [string]$dest) {
     if ((Test-Path $dest) -and -not $Force) {
         Say ("复用已下载文件 " + (Split-Path -Leaf $dest))
         return $dest
     }
     $part = $dest + ".part"
-    if (Test-Path $part) { Remove-Item $part -Force }
-    Say ("下载 " + $url)
-    try {
-        $ProgressPreference = "SilentlyContinue"
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $part -TimeoutSec 3600
-    } catch {
+    $ok = $false
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
         if (Test-Path $part) { Remove-Item $part -Force -ErrorAction SilentlyContinue }
-        Fail ("下载中断（" + $_.Exception.Message + "）。可手动下载后放到 " + $CacheDir + " 再重试")
+        Say ("下载（" + $attempt + "/3）" + $url)
+        if (Invoke-Download $url $part) { $ok = $true; break }
+        Start-Sleep -Seconds 2
+    }
+    if (-not $ok) {
+        if (Test-Path $part) { Remove-Item $part -Force -ErrorAction SilentlyContinue }
+        Fail ("下载中断（" + $url + "）。请检查网络或代理，或手动下载后放到 " + $CacheDir + " 再重试")
     }
     Move-Item -LiteralPath $part -Destination $dest -Force
+    try { Unblock-File -LiteralPath $dest -ErrorAction SilentlyContinue } catch { }
     return $dest
 }
 

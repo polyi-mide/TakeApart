@@ -4,7 +4,7 @@
 
 A **desktop** reverse-engineering workbench (native window, not a web page) combining Ghidra-style **static disassembly**, GDB-style **dynamic debugging**, and **firmware / IoT analysis**, aimed at reverse engineering, software security testing, and CTF reversing / pwn — running fully locally.
 
-**Self-contained and open source**: Ghidra, the JDK, GDB, Python and every dependency live under `vendor/` inside the project. Double-click **`TakeApart.exe`** (or `start.bat`) and the native window appears. No system-wide Ghidra / JDK / GDB / Python is required, and the whole folder can be moved anywhere (including non-ASCII paths).
+**Self-contained and open source**: Ghidra, the JDK, GDB, Python and every dependency live under `vendor/` inside the project. Double-click **`TakeApart.exe`** (or `start.bat`) and the native window appears (on first run the missing runtime is initialized automatically). No system-wide Ghidra / JDK / GDB / Python is required, and the whole folder can be moved anywhere (including non-ASCII paths).
 
 - **Native Windows window** (pywebview + WebView2 shell; the title bar is the app itself, no address bar or tabs). Classic three-pane reverse-engineering layout. UI text is Chinese.
 - **Six top-level workspaces**: Static Analysis / Dynamic Debugging / Firmware Analysis / Hardware Analysis / Model Analysis / Analysis Agent.
@@ -13,7 +13,7 @@ A **desktop** reverse-engineering workbench (native window, not a web page) comb
 - **Firmware engine**: multi-format signature scan & extraction, **rootfs unpack** (SquashFS 4.0 LE/BE with gzip/lzma/xz/lz4, sparse blocks, fragments; cramfs; ext2/3/4 with direct/indirect blocks and extents; FAT12/16/32 with LFN), bounded decompression with XZ/LZMA dictionary guards, path-safety and a `_takeapart_meta.json` mode/uid/link manifest; raw images loaded per architecture, Cortex-M vector-table entry detection, **post-unpack rootfs health check** (ELF hardening summary, hard-coded credentials / private keys, `/etc/shadow` weak or empty passwords, SUID/SGID, BusyBox applet links, telnetd / passwordless shell in init scripts, BusyBox / OpenSSL / OpenSSH versions with CVE hints).
 - **Hardware engine**: offline parser for Altium `.SchDoc` / `.PcbDoc` / `.PcbLib` / `.PrjPcb` (built-in OLE compound file + record stream parser, no Altium Designer required) producing layers / nets / components / primitives and an SVG view; the **Interfaces** tab detects UART / JTAG / SWD / SPI / BOOT nets from net names and silkscreen, lists pad designators/coordinates/layer, suggests MCU / Flash candidates plus a reference firmware architecture, and exports a BOM as CSV; schematics yield a real netlist (including multi-sheet PrjPcb hierarchy), and the **Audit** tab runs rule-based hardware security checks (debug port exposure, BOOT/reset straps, external Flash, ESD protection, USB-C CC, power decoupling/conflicts, I2C pull-ups, floating pins, plaintext credentials) with a Markdown report export.
 - **Model engine**: offline analysis of GGUF/GGML, safetensors, ONNX, PyTorch/pickle, TFLite, RKNN, ncnn, HDF5, NPY/NPZ, Paddle, CoreML — tensor listing, dangerous-pickle audit, strings, hex view, metadata/tensor editing that always saves to a new file.
-- **Runtime**: bundled embeddable Python 3.12 + FastAPI / uvicorn / capstone + pywebview / pythonnet — zero pip installs.
+- **Runtime**: bundled embeddable Python 3.12 + FastAPI / uvicorn / capstone + pywebview / pythonnet — dependencies are installed into `vendor\` by the setup script, so no manual pip installs are needed.
 - **Local-only & hardened**: binds `127.0.0.1`, requires a per-launch random session token on every `/api/*` call, validates the `Host` header, encrypts the API key with Windows DPAPI, and treats all tool output as untrusted data in the agent.
 
 ## Screenshots
@@ -119,20 +119,25 @@ Hardware screenshots use test fixtures from the open-source [altium2kicad](https
 
 ## Quick start
 
-Requires Windows x64. Nothing else — no system Ghidra / JDK / GDB / Python.
+Requires Windows 10/11 x64 + internet access (first-time setup only). Nothing else — no system Python / Node / GDB / Ghidra / JDK / gcc, and no conda installation.
 
-0. First-time setup: download the Ghidra engine (~600 MB, one time; the script verifies pinned SHA-256 hashes):
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\fetch-ghidra.ps1
-   ```
-   Installs Ghidra 12.2 and Eclipse Temurin JDK 25 into `vendor\ghidra` and `vendor\jdk`, and unpacks PyGhidra / JPype1 into `vendor\python`. Optional local LLM:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\fetch-llm.ps1
-   ```
-1. Launch **`TakeApart.exe`** (compile it from `launcher\TakeApart.c` with gcc — see `build.ps1` — or use the zip from Releases, or `start.bat`). Close the window to exit. Browser mode for UI debugging: `vendor\python\python.exe run.py` prints and opens a URL containing the per-launch session token; open that URL from the console. After page load, `history.replaceState` strips `?token=` from the address bar; `/api/*` accepts the `X-TakeApart-Token` header only, and only the page entry `/` accepts `?token=`. `data/session.token` is written only when `TAKEAPART_TEST=1` (automation/tests). The default port is 8721 and auto-probes up to 30 ports.
-2. Type `samples\keygenme.exe` → Open → click `verify` in the function list; switch to Dynamic Debugging → Load → pick a stdin file containing `takeapart` → Run.
-3. Try firmware: switch to Firmware Analysis → choose a firmware/update package → Scan. Extract a tar/zip/cpio/SquashFS → the health check runs automatically.
-4. Try the agent: analysis agent workspace → "Quick Overview" needs no model; open Brain Settings to configure DeepSeek, local Ollama / LM Studio, the bundled 0.5B model, or a CLI brain.
+1. **First use: double-click `start.bat` (or `TakeApart.exe`) in the project root.** If the runtime is missing it runs `init.ps1` automatically and then opens the native TakeApart window; later double-clicks start immediately.
+   - What it installs: embeddable Python 3.12 + all requirements, Node.js 24, GDB 17.2 (with the GDB Python stdlib) and Ghidra 12.2 + Eclipse Temurin JDK 25 + PyGhidra into `vendor\` (all from official sources, every archive verified by SHA-256), builds the `TakeApart.exe` launcher with the built-in .NET Framework compiler, and finishes with a self-check. Already-prepared components are skipped, so it is safe to re-run.
+   - **Your machine's environment stays untouched**: system Python / pip, PATH, registry and environment variables are never called or modified; no conda and no C compiler are needed; all components go into this project's `vendor\` (the embedded Python runs isolated and ignores system/user site-packages; only small state files such as `data\ghidra.json` go to `data\`) and the download cache lives only in `%TEMP%\takeapart-downloads` (deletable at any time). A failed Ghidra download does not block launching — double-click `init.bat` or `start.bat` again when online to finish it.
+   - To only initialize/repair without launching, double-click **`init.bat`** (same as `powershell -ExecutionPolicy Bypass -File .\init.ps1`):
+
+     ```powershell
+     .\init.bat                        # setup/repair only; ~1–2 GB download in total (mostly Ghidra/JDK)
+     .\init.bat -SkipGhidra            # skip Ghidra/JDK for now (~600 MB); run scripts\fetch-ghidra.ps1 later
+     .\init.bat -WithLlm -WithRea      # also prepare the local small model (~0.5 GB) and REA (needs git + npm)
+     ```
+
+     After initialization you can also run `scripts\fetch-ghidra.ps1` alone to fetch/repair just the Ghidra engine (~600 MB, versions and SHA-256 pinned in the script). The local small model is optional and can be downloaded from the UI (Analysis agent → Brain settings → local model, ~0.5 GB) or via `scripts\fetch-llm.ps1`. Downloads prefer the built-in Windows `curl.exe` (falling back to PowerShell), retry 3 times on failure, and are cached in `%TEMP%\takeapart-downloads` (deletable at any time).
+     If a zip downloaded from the internet carries the Mark-of-the-Web, SmartScreen may show “Windows protected your PC” on the first bat/exe run — click “More info → Run anyway”.
+2. **Launching**: double-click **`TakeApart.exe`** in the project root (native launcher; auto-initializes when the runtime is missing — source is `launcher\TakeApart.cs`, rebuildable with the built-in compiler: `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /codepage:65001 /r:System.dll /out:TakeApart.exe launcher\TakeApart.cs`, or use `build.ps1`, the zip from Releases, or `start.bat`). Close the window to exit. Browser mode for UI debugging: `vendor\python\python.exe run.py` prints and opens a URL containing the per-launch session token; open that URL from the console. After page load, `history.replaceState` strips `?token=` from the address bar; `/api/*` accepts the `X-TakeApart-Token` header only, and only the page entry `/` accepts `?token=`. `data/session.token` is written only when `TAKEAPART_TEST=1` (automation/tests). The default port is 8721 and auto-probes up to 30 ports.
+3. Type `samples\keygenme.exe` → Open → click `verify` in the function list; switch to Dynamic Debugging → Load → pick a stdin file containing `takeapart` → Run.
+4. Try firmware: switch to Firmware Analysis → choose a firmware/update package → Scan. Extract a tar/zip/cpio/SquashFS → the health check runs automatically.
+5. Try the agent: analysis agent workspace → "Quick Overview" needs no model; open Brain Settings to configure DeepSeek, local Ollama / LM Studio, the bundled 0.5B model, or a CLI brain.
 
 On first launch a junction `%LOCALAPPDATA%\TakeApart\ascii-root` points to the project (JVM classpaths dislike non-ASCII paths on Windows); it is recreated automatically if the project is moved.
 
@@ -162,8 +167,10 @@ vendor/
 
 ```
 TakeApart/
-├─ TakeApart.exe            # native launcher built from launcher/TakeApart.c (Releases; not in git)
-├─ start.bat / run.py       # fallback launcher / browser-mode launcher
+├─ TakeApart.exe            # native launcher built from launcher/TakeApart.cs (auto-init; Releases; not in git)
+├─ launcher/TakeApart.cs    # launcher source (rebuild with the built-in Windows csc; no gcc)
+├─ start.bat / run.py       # one-click entry (auto-runs init.ps1 when vendor is missing) / browser-mode launcher
+├─ init.bat / init.ps1      # setup/repair only: writes vendor\ + small data\ state files (never touches system Python/PATH/registry)
 ├─ vendor/                  # bundled runtimes (ghidra, jdk, python, gdb, node, lib)
 ├─ takeapart/               # desktop.py, server.py, ghidra_worker.py, static_engine.py, gdb_engine.py,
 │                           # emulator.py, agent.py, local_llm.py, hardware.py, modelfmt.py, firmware.py,
@@ -186,7 +193,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -BundleGhidra         # off
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -BundleLLM            # also bundle the local 0.5B model (+~0.5 GB)
 ```
 
-- Builds check `vendor` components, recompile `TakeApart.exe` from `launcher\TakeApart.c` with gcc, assemble the bundle, scan bundled text files for absolute paths, and optionally run smoke tests and create a zip.
+- Builds check `vendor` components, recompile `TakeApart.exe` from `launcher\TakeApart.cs` with the built-in .NET Framework compiler (no gcc), assemble the bundle, scan bundled text files for absolute paths, and optionally run smoke tests and create a zip.
 - The bundled `data\` contains config templates only — no databases, extracted files, logs or reports.
 - Pre-release validation:
   ```powershell
@@ -197,12 +204,12 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -BundleLLM            # als
 
 ### Releases and antivirus false positives
 
-- The repository does **not** track `TakeApart.exe` or portable bundles. GitHub Releases provides a **source + launcher** package only; an out-of-the-box portable build is produced locally with `build.ps1 -Zip -BundleGhidra` (or `-BundleLLM`). The only executables in the repo are tiny test fixtures under `samples/` (`keygenme.exe` 61 KB, `sleepy.exe` 60 KB, `injection_notice.bin` 1 KB; sources alongside) used by smoke tests, the prompt-injection eval and screenshots.
-- Tag-triggered release workflow (`.github/workflows/release.yml`, pushing a `v*` tag): on `windows-latest`, gcc from MSYS2 compiles `TakeApart.exe` from `launcher/TakeApart.c` → packages `TakeApart-<tag>-source-windows-x64.zip` (repository source + that exe + `RELEASE-README.txt`; **no `vendor/`, not a portable build**) → generates `SHA256SUMS.txt` → uses `actions/attest-build-provenance` to attach build provenance (Sigstore, no paid code signing) to the exe and zip → creates a GitHub Release. Anyone can verify the artifacts:
+- The repository does **not** track `TakeApart.exe` or portable bundles. GitHub Releases provides a **source + launcher** package only; double-click `TakeApart.exe` or `start.bat` and the first run initializes `vendor/` automatically (internet required). An out-of-the-box portable build is produced locally with `build.ps1 -Zip -BundleGhidra` (or `-BundleLLM`). The only executables in the repo are tiny test fixtures under `samples/` (`keygenme.exe` 61 KB, `sleepy.exe` 60 KB, `injection_notice.bin` 1 KB; sources alongside) used by smoke tests, the prompt-injection eval and screenshots.
+- Tag-triggered release workflow (`.github/workflows/release.yml`, pushing a `v*` tag): on `windows-latest`, the built-in .NET Framework C# compiler builds `TakeApart.exe` from `launcher/TakeApart.cs` (no gcc) → packages `TakeApart-<tag>-source-windows-x64.zip` (repository source + that exe + `RELEASE-README.txt`; **no `vendor/`, not a portable build**) → generates `SHA256SUMS.txt` → uses `actions/attest-build-provenance` to attach build provenance (Sigstore, no paid code signing) to the exe and zip → creates a GitHub Release. Anyone can verify the artifacts:
   ```bash
   gh attestation verify TakeApart-<tag>-source-windows-x64.zip --repo polyi-mide/TakeApart
   ```
-- An unsigned launcher that spawns `pythonw.exe` is a classic heuristic trigger for Defender / AV engines. Each Release should list SHA-256 hashes for the zip and `TakeApart.exe` (`Get-FileHash .\TakeApart.exe -Algorithm SHA256`) and, where available, a VirusTotal link. Users can skip the exe entirely: run `start.bat`, or compile `launcher\TakeApart.c` themselves with gcc (the exact command is in step 2 of `build.ps1`; it only links `user32`) and compare hashes / provenance.
+- An unsigned launcher that spawns `pythonw.exe` is a classic heuristic trigger for Defender / AV engines. Each Release should list SHA-256 hashes for the zip and `TakeApart.exe` (`Get-FileHash .\TakeApart.exe -Algorithm SHA256`) and, where available, a VirusTotal link. Users can skip the exe entirely: run `start.bat`, or compile `launcher\TakeApart.cs` themselves with the built-in Windows csc (the exact command is in the file header and step 2 of `build.ps1`; it only references `System.dll`) and compare hashes / provenance.
 - CI (`.github/workflows/ci.yml`) uses `concurrency` to cancel superseded runs, runs `pip-audit`, has Dependabot (pip + github-actions, weekly), pins every action to a commit SHA, and uploads `data/*.log` artifacts on failure. The release attestation uses the `attestations: write` and `id-token: write` permissions.
 - `scripts\fetch-ghidra.ps1` pins Ghidra, Temurin JDK and all three wheels with SHA-256; any mismatch deletes the file and aborts.
 

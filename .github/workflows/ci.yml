@@ -41,6 +41,25 @@ jobs:
           python -m py_compile takeapart/server.py takeapart/agent.py takeapart/emulator.py takeapart/projects.py takeapart/hwaudit.py takeapart/fwhealth.py takeapart/session_auth.py takeapart/secretstore.py takeapart/desktop.py run.py
           node --check web/js/app.js
 
+      - name: PowerShell syntax check (init.ps1 / build.ps1 / scripts)
+        shell: pwsh
+        run: |
+          foreach ($f in @("init.ps1", "build.ps1", "scripts/fetch-ghidra.ps1", "scripts/fetch-llm.ps1", "scripts/fetch-rea.ps1")) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile("$PWD/$f", [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error ($f + ": " + $_.Message) }; exit 1 }
+          }
+          Write-Host "PowerShell parse OK"
+
+      - name: Launcher build check (built-in C# compiler, no gcc)
+        shell: pwsh
+        run: |
+          $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /target:winexe /optimize+ /codepage:65001 /r:System.dll /out:TakeApart.exe launcher/TakeApart.cs
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path TakeApart.exe)) { Write-Error "launcher build failed"; exit 1 }
+          Write-Host "launcher build OK"
+
       - name: Agent eval selftest (scoring harness, no LLM)
         run: python tests/agent_eval.py --selftest
 

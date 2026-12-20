@@ -17,19 +17,15 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install MSYS2 (gcc for the launcher)
-        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
-        with:
-          msystem: MINGW64
-          update: false
-          install: mingw-w64-x86_64-gcc
-
-      - name: Build TakeApart.exe launcher with gcc
-        shell: msys2 {0}
+      - name: Build TakeApart.exe launcher with built-in C# compiler
+        shell: pwsh
         run: |
-          mkdir -p dist
-          gcc -O2 -s -mwindows launcher/TakeApart.c -o dist/TakeApart.exe -luser32
-          ls -l dist/TakeApart.exe
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /target:winexe /optimize+ /codepage:65001 /r:System.dll /out:dist\TakeApart.exe launcher\TakeApart.cs
+          if ($LASTEXITCODE -ne 0) { throw "csc failed" }
+          Get-Item dist\TakeApart.exe | Select-Object Name, Length
 
       - name: Package zip + SHA256SUMS
         shell: pwsh
@@ -46,16 +42,15 @@ jobs:
             "TakeApart $ver - source + launcher package (NOT a portable build)"
             ""
             "This zip contains the source tree and TakeApart.exe only. It does NOT contain"
-            "vendor/ (Python, GDB, Node, Ghidra, JDK), so TakeApart.exe will report an"
-            "incomplete directory until the runtime is prepared."
+            "vendor/ (Python, GDB, Node, Ghidra, JDK)."
             ""
-            "To run it:"
-            "  1. Prepare vendor/ as described in README 快速开始 (scripts\fetch-ghidra.ps1"
-            "     downloads Ghidra/JDK/PyGhidra; Python/GDB/Node must come from a portable"
-            "     build or a prepared checkout)."
-            "  2. Double-click TakeApart.exe, or run start.bat."
+            "To run it (one click, internet required on first run):"
+            "  1. Double-click TakeApart.exe (or start.bat). It detects the missing runtime,"
+            "     runs init.ps1 automatically (downloads into vendor/ only; does not touch"
+            "     system Python/PATH/registry), then opens the app."
+            "  2. Already-initialized folders launch immediately on double-click."
             ""
-            "For an out-of-the-box portable build, on a prepared checkout run:"
+            "For an out-of-the-box offline portable build, on a prepared checkout run:"
             "  powershell -ExecutionPolicy Bypass -File .\build.ps1 -Zip -BundleGhidra"
           ) -join "`n"
           Set-Content -Path "$stage/RELEASE-README.txt" -Value $note -Encoding utf8

@@ -82,17 +82,13 @@ if ($llmReady) {
     Say "  提示  本地小模型未下载：打包仍会继续，首次使用由界面或 scripts\fetch-llm.ps1 下载（约 0.5GB）"
 }
 
-function Find-Gcc {
-    if ($env:TAKEAPART_GCC -and (Test-Path $env:TAKEAPART_GCC)) { return $env:TAKEAPART_GCC }
-    $cmd = Get-Command gcc -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    foreach ($rel in @("vendor\toolchain\bin\gcc.exe", "..\mingw64\bin\gcc.exe", "..\msys64\mingw64\bin\gcc.exe")) {
-        $full = Join-Path $Root $rel
-        if (Test-Path $full) { return (Resolve-Path $full).Path }
-    }
-    if ($env:MINGW_HOME) {
-        $g = Join-Path $env:MINGW_HOME "bin\gcc.exe"
-        if (Test-Path $g) { return $g }
+function Find-Csc {
+    # Windows 10/11 自带 .NET Framework 4.x 的 C# 编译器，不依赖 gcc / Visual Studio
+    $winDir = $env:WINDIR
+    if (-not $winDir) { $winDir = $env:SystemRoot }
+    foreach ($rel in @("Microsoft.NET\Framework64\v4.0.30319\csc.exe", "Microsoft.NET\Framework\v4.0.30319\csc.exe")) {
+        $full = Join-Path $winDir $rel
+        if (Test-Path -LiteralPath $full) { return $full }
     }
     return $null
 }
@@ -104,10 +100,10 @@ Say "== 2/6 编译启动器 =="
 if ($SkipLauncher) {
     Say "  已跳过（-SkipLauncher）"
 } else {
-    $gcc = Find-Gcc
-    if (-not $gcc) { Fail "找不到 gcc；请安装 MinGW-w64 或设置 TAKEAPART_GCC 指向 gcc.exe" }
-    Say ("  使用 " + $gcc)
-    & $gcc -O2 -s -mwindows "launcher\TakeApart.c" -o "TakeApart.exe" -luser32
+    $csc = Find-Csc
+    if (-not $csc) { Fail "未找到 Windows 自带的 .NET Framework C# 编译器（csc.exe）" }
+    Say ("  使用 " + $csc)
+    & $csc /nologo /target:winexe /optimize+ /codepage:65001 /r:System.dll /out:TakeApart.exe "launcher\TakeApart.cs"
     if ($LASTEXITCODE -ne 0) { Fail "启动器编译失败" }
     Say ("  TakeApart.exe 已生成（" + (Get-Item "TakeApart.exe").Length + " 字节）")
 }
@@ -225,8 +221,8 @@ Write-TextNoBom (Join-Path $dataDir "model_test.json") $modelTestTemplate
 # ---------------- 5. 构建元信息 ----------------
 Say "== 5/6 生成构建元信息 =="
 $pyVersion = (& $python -c "import sys; print(sys.version.split()[0])") 2>$null
-$gccLine = ""
-if (-not $SkipLauncher) { $gccLine = (& $gcc --version | Select-Object -First 1) }
+$compilerLine = ""
+if (-not $SkipLauncher) { $compilerLine = (& $csc /help 2>&1 | Select-Object -First 1) + "" }
 $engineState = "downloaded-on-first-run"
 if ($BundleGhidra) { $engineState = "bundled" }
 $llmState = "downloaded-on-first-run"
@@ -237,7 +233,7 @@ $buildInfo = [ordered]@{
     built_at      = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
     portable      = $true
     python        = "$pyVersion"
-    gcc           = "$gccLine"
+    compiler      = "$compilerLine"
     static_engine = "ghidra"
     ghidra        = $engineState
     local_llm     = $llmState

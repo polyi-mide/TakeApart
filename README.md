@@ -4,7 +4,7 @@
 
 Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**，**桌面程序**（原生窗口，不是浏览器网页），面向逆向工程、软件安全测试与 CTF 逆向 / pwn 的本地工具。
 
-**完全自包含 + 全开源**：Ghidra、JDK、GDB、Python、全部依赖都在项目内 `vendor/`，双击根目录的 **`TakeApart.exe`**（或 `start.bat`）直接弹出程序窗口。不依赖本机安装的 Ghidra / JDK / GDB / Python，项目目录整体挪到任何位置（含中文路径）都能直接跑。
+**完全自包含 + 全开源**：Ghidra、JDK、GDB、Python、全部依赖都在项目内 `vendor/`，双击根目录的 **`TakeApart.exe`**（或 `start.bat`）直接弹出程序窗口（首次缺少运行环境会自动初始化）。不依赖本机安装的 Ghidra / JDK / GDB / Python，项目目录整体挪到任何位置（含中文路径）都能直接跑。
 
 - 界面形态：**原生 Windows 窗口**（pywebview + WebView2 外壳，窗口标题栏 = 程序本身，无地址栏/标签页），经典逆向工具的三栏布局，**所有菜单与选项均为中文**
 - **六个顶层工作区**（窗口顶部切换）：`静态分析` / `动态调试` / `固件分析` / `硬件分析` / `模型分析` / `分析助手`，各自独立布局，互不挤占
@@ -14,7 +14,7 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
 - 固件引擎：多格式特征扫描与提取、raw 镜像按架构载入、Cortex-M 向量表自动取入口；裸 MIPS/PPC/RISC-V 直接按 Ghidra 语言描述符载入（位宽/端序由语言确定）后即可反编译
 - 硬件引擎：离线解析 Altium `.SchDoc` / `.PcbDoc` / `.PcbLib` / `.PrjPcb`（自带 OLE 复合文档与记录流解析，不需要安装 Altium Designer），输出图层 / 网络 / 元件 / 图元统计与 SVG 视图；「接口」页按网络名与丝印识别 UART / JTAG / SWD / SPI / BOOT 调试总线（列出焊盘位号、坐标、层）、给出 MCU / Flash 候选与固件载入参考架构，并可导出 BOM CSV；原理图可提取真实网表（含 PrjPcb 多页层次连接），「审查」页按规则做硬件安全审查（调试口暴露、BOOT/复位配置、外部 Flash、ESD 防护、USB-C CC、电源去耦、电源冲突、I2C 上拉、悬空引脚、明文凭据）并导出 Markdown 报告
 - 模型引擎：离线解析 GGUF/GGML、safetensors、ONNX、PyTorch/pickle、TFLite、RKNN、ncnn、HDF5、NPY/NPZ、Paddle、CoreML，含张量清单、危险 pickle 审计、字符串与十六进制查看
-- 运行时：内置嵌入式 Python 3.12 + FastAPI / uvicorn / capstone + pywebview / pythonnet，零 pip 安装
+- 运行时：内置嵌入式 Python 3.12 + FastAPI / uvicorn / capstone + pywebview / pythonnet（依赖由初始化脚本自动装入 `vendor\`，无需手动 pip 安装）
 - 只监听 `127.0.0.1`，本机使用；关闭窗口即退出并清理调试子进程
 
 ## 目录
@@ -127,35 +127,32 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
 
 ## 快速开始
 
-前置：Windows x64。**没有其他前置**（不需要装 Ghidra / JDK / GDB / Python）。
+前置：Windows 10/11 x64 + 联网（仅首次初始化）。**没有其他前置**（不需要预装 Python / Node / GDB / Ghidra / JDK / gcc，也不需要安装 conda）。
 
-0. 首次使用前，先执行一次 Ghidra 内核下载（约 600 MB，只需一次；也可离线准备后整体复制）：
+1. **首次使用：双击根目录的 `start.bat`（或 `TakeApart.exe`）**。检测到缺少运行环境时会自动执行 `init.ps1` 初始化，完成后直接弹出 TakeApart 原生窗口；以后再次双击直接启动。
+   - 初始化内容：把嵌入式 Python 3.12 + 全部依赖、Node.js 24、GDB 17.2（含 GDB Python 标准库）以及 Ghidra 12.2 + Eclipse Temurin JDK 25 + PyGhidra 下载到 `vendor\`（全部来自官方源并校验 SHA-256），并用 Windows 自带的 .NET Framework 编译器生成 `TakeApart.exe` 启动器，最后做一次环境自检；已就绪的组件会自动跳过，可重复执行。
+   - **不改别人电脑的环境**：不调用/不修改系统 Python、pip、PATH、注册表或系统环境变量；不安装 conda、不需要 C 编译器；所有组件只装进本目录 `vendor\`（嵌入式 Python 以隔离模式运行，忽略系统/用户 site-packages；仅 `data\ghidra.json` 这类状态文件写入 `data\`），下载缓存只放在 `%TEMP%\takeapart-downloads`（可随时删除）。Ghidra 下载失败不会阻塞启动，联网后重新双击 `init.bat` 或 `start.bat` 会自动补齐。
+   - 想只初始化/修复环境而不启动：双击 **`init.bat`**（等价于 `powershell -ExecutionPolicy Bypass -File .\init.ps1`）：
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\fetch-ghidra.ps1
-```
+     ```powershell
+     .\init.bat                        # 只初始化/修复；完整初始化约需下载 1~2 GB（大部分是 Ghidra/JDK）
+     .\init.bat -SkipGhidra            # 先跳过 Ghidra/JDK（约 600MB），之后可再跑 scripts\fetch-ghidra.ps1
+     .\init.bat -WithLlm -WithRea      # 顺带准备本地小模型（约 0.5GB）与 REA（需要 git + npm）
+     ```
 
-   脚本会把 Ghidra 12.2、Eclipse Temurin JDK 25 装到 `vendor\ghidra`、`vendor\jdk`，并把 PyGhidra / JPype1 解包进 `vendor\python`；完成后 `data\ghidra.json` 记录状态。
-
-   本地小模型**不需要预装**：到「分析助手 → 大脑设置 → 本地模型」点「下载并启动」即可（llama.cpp 运行时 + Qwen2.5-0.5B，约 0.5GB，只需一次）。也可用命令行准备：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\fetch-llm.ps1
-```
-
-1. 双击根目录 **`TakeApart.exe`**（原生启动器），直接弹出 TakeApart 程序窗口（原生窗口，无浏览器界面）。关闭窗口即完全退出。`TakeApart.exe` 只是启动器（源码在 `launcher\TakeApart.c`；仓库不收录该 exe，可用 `build.ps1` 或 `gcc -O2 -s -mwindows launcher\TakeApart.c -o TakeApart.exe -luser32` 重编，或直接用 `start.bat`），实际仍拉起项目内 `vendor\python\pythonw.exe takeapart\desktop.py`；`start.bat` 是等价的备用入口。
-   也可以用浏览器模式调试界面：`vendor\python\python.exe run.py`（会自动打开带一次性 token 的地址，适合开发/排错；请直接从控制台打印的 URL 进入）；页面加载后会用 `history.replaceState` 把 `?token=` 从地址栏去掉，`/api/*` 只认 `X-TakeApart-Token` 请求头，只有页面入口 `/` 接受 `?token=`；`data/session.token` 仅在设置 `TAKEAPART_TEST=1` 时写入供自动化测试读取，正常使用不落盘。
-   服务默认端口 8721，被占用时自动向后探测 30 个端口（仅在程序内部使用，正常操作不需要关心）。
-2. 在地址栏填 `samples\keygenme.exe` → `打开` → 左侧点 `verify`；
-   窗口顶部切到 `动态调试` → `加载` → stdin 框选一个内容为 `takeapart` 的文本文件 → `运行`。
-3. 试固件：顶部切到 `固件分析`（或点顶栏「固件扫描」）→ 选一个固件/升级包 → `扫描`。
-4. 试助手：顶部切到 `分析助手`，先点右上「快速剖析」（**不需要任何模型/Key**）；想自由对话就点「大脑设置」→ 后端选 API → 粘贴 DeepSeek key（`https://api.deepseek.com/v1`、`deepseek-chat` 已预填）→ 保存。想连本机推理运行时就在后端预设里选 **Ollama**（`http://127.0.0.1:11434/v1`）或 **LM Studio**（`http://127.0.0.1:1234/v1`），key 可留空。不想用任何外部服务就选「本地内置小模型」→ 下载并启动（约 0.5GB，仅首次），之后纯离线。
+     初始化后也可以单独执行 `scripts\fetch-ghidra.ps1` 只下载/补齐 Ghidra 内核（约 600 MB，版本与 SHA-256 写死在该脚本里）；本地小模型**不需要预装**：到「分析助手 → 大脑设置 → 本地模型」点「下载并启动」即可（llama.cpp 运行时 + Qwen2.5-0.5B，约 0.5GB，只需一次），也可用 `scripts\fetch-llm.ps1`。下载优先使用 Windows 自带的 `curl.exe`（不可用时回退 PowerShell），失败自动重试 3 次；缓存默认留在 `%TEMP%\takeapart-downloads`，可随时删除。
+     从网络下载的 zip 若被 Windows 标记，首次运行 bat/exe 时可能弹出 SmartScreen 提示（“Windows 已保护你的电脑”），点「更多信息 → 仍要运行」即可。
+2. **启动方式**：双击根目录 **`TakeApart.exe`**（原生启动器，缺运行环境时会自动初始化后再启动），直接弹出 TakeApart 程序窗口（原生窗口，无浏览器界面）；关闭窗口即完全退出。`TakeApart.exe` 只是启动器（源码在 `launcher\TakeApart.cs`；仓库不收录该 exe，可用 `build.ps1` 或 Windows 自带编译器重编：`%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /target:winexe /optimize+ /codepage:65001 /r:System.dll /out:TakeApart.exe launcher\TakeApart.cs`），实际仍拉起项目内 `vendor\python\pythonw.exe takeapart\desktop.py`；`start.bat` 是等价的一键入口。
+   浏览器模式（开发/排错）：`vendor\python\python.exe run.py`（会自动打开带一次性 token 的地址，请直接从控制台打印的 URL 进入）；页面加载后会用 `history.replaceState` 把 `?token=` 从地址栏去掉，`/api/*` 只认 `X-TakeApart-Token` 请求头，只有页面入口 `/` 接受 `?token=`；`data/session.token` 仅在设置 `TAKEAPART_TEST=1` 时写入供自动化测试读取，正常使用不落盘。服务默认端口 8721，被占用时自动向后探测 30 个端口（仅在程序内部使用，正常操作不需要关心）。
+3. 在地址栏填 `samples\keygenme.exe` → `打开` → 左侧点 `verify`；窗口顶部切到 `动态调试` → `加载` → stdin 框选一个内容为 `takeapart` 的文本文件 → `运行`。
+4. 试固件：顶部切到 `固件分析`（或点顶栏「固件扫描」）→ 选一个固件/升级包 → `扫描`。
+5. 试助手：顶部切到 `分析助手`，先点右上「快速剖析」（**不需要任何模型/Key**）；想自由对话就点「大脑设置」→ 后端选 API → 粘贴 DeepSeek key（`https://api.deepseek.com/v1`、`deepseek-chat` 已预填）→ 保存。想连本机推理运行时就在后端预设里选 **Ollama**（`http://127.0.0.1:11434/v1`）或 **LM Studio**（`http://127.0.0.1:1234/v1`），key 可留空。不想用任何外部服务就选「本地内置小模型」→ 下载并启动（约 0.5GB，仅首次），之后纯离线。
 
 首次启动会在 `%LOCALAPPDATA%\TakeApart\ascii-root` 建一个指向本项目的 ASCII 目录联接（junction）。原因见下文「中文路径」；每次启动自动校验，项目整体搬移后会自动重建。
 
 > **English README**: [README.en.md](README.en.md)
 >
-> **关于 GitHub 仓库**：仓库只收录源码、脚本、测试与截图；`vendor/` 运行时（Python/GDB/Node/Ghidra/JDK 等）、`TakeApart.exe`、`dist/` 构建产物与 `data/` 本机数据不入库（见 `.gitignore`）；`samples/*.exe` 是刻意保留的极小测试夹具。**Releases 里的 zip 是“源码 + 启动器”包，不含 `vendor/`，下载后不能直接双击运行**；真正开箱即用的便携包请在已准备好 `vendor/` 的机器上执行 `build.ps1 -Zip -BundleGhidra` 生成（`scripts/fetch-ghidra.ps1`、`scripts/fetch-llm.ps1` 可下载 Ghidra/JDK 与本地小模型）。
+> **关于 GitHub 仓库**：仓库只收录源码、脚本、测试与截图；`vendor/` 运行时（Python/GDB/Node/Ghidra/JDK 等）、`TakeApart.exe`、`dist/` 构建产物与 `data/` 本机数据不入库（见 `.gitignore`）；`samples/*.exe` 是刻意保留的极小测试夹具。**Releases 里的 zip 是“源码 + 启动器”包，不含 `vendor/`，下载后直接双击 `TakeApart.exe` 或 `start.bat` 即可（首次会自动初始化运行环境，需联网）**；真正开箱即用的便携包请在已准备好 `vendor/` 的机器上执行 `build.ps1 -Zip -BundleGhidra` 生成（`scripts/fetch-ghidra.ps1`、`scripts/fetch-llm.ps1` 可下载 Ghidra/JDK 与本地小模型）。
 
 ## 自包含架构（重要）
 
@@ -207,9 +204,10 @@ Windows 版 GDB 没有 `startup-with-shell`，`run < file` 的输入重定向不
 
 ```
 TakeApart/
-├─ TakeApart.exe           # 双击启动 → 原生程序窗口（本地构建或 Releases 提供，仓库不收录）
-├─ launcher/TakeApart.c    # 启动器源码（gcc 可重编：见文件头注释）
-├─ start.bat              # 备用启动（同样拉起 pythonw + desktop.py）
+├─ TakeApart.exe           # 双击启动 → 原生程序窗口（缺环境自动初始化；本地构建或 Releases 提供，仓库不收录）
+├─ launcher/TakeApart.cs   # 启动器源码（Windows 自带 .NET 编译器 csc 可重编，无需 gcc）
+├─ start.bat              # 一键入口：缺少运行环境时自动执行 init.ps1，然后启动程序
+├─ init.bat / init.ps1    # 初始化/修复环境：只写入本目录（vendor\ 与 data\ 状态文件），不改系统 Python/PATH/注册表
 ├─ run.py                 # 浏览器模式启动器（开发/排错用）
 ├─ vendor/                # 全部运行时（见上：ghidra / jdk / python / gdb / node / lib）
 ├─ takeapart/
@@ -268,7 +266,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -BundleGhidra
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -BundleLLM
 ```
 
-- 打包前会自检 `vendor` 组件、重编译 `TakeApart.exe`（gcc 自动探测，也可用 `TAKEAPART_GCC` 指定）；
+- 打包前会自检 `vendor` 组件、用 Windows 自带的 .NET Framework 编译器重编译 `TakeApart.exe`（无需 gcc）；
 - 分发包的 `data\` 只保留配置模板，不含数据库、解包文件、日志、报告；
 - 配置只写相对路径（`vendor\gdb\gdb.exe`、`../rea`），整个目录可随意复制/改名/移动；
 - 构建后自动扫描包内文本文件，发现本机盘符绝对路径会给出警告；
@@ -283,11 +281,11 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -BundleLLM
 ### 发布与杀毒误报
 
 - 仓库**不收录** `TakeApart.exe` 与便携包；真正开箱即用的便携包由 `build.ps1 -Zip` 在本地生成（可加 `-BundleGhidra` / `-BundleLLM`），GitHub Releases 只提供源码 + 启动器包。仓库里只有 `samples/` 下三个极小的测试夹具（`keygenme.exe` 61KB、`sleepy.exe` 60KB、`injection_notice.bin` 1KB，前两个源码在同目录），用于冒烟测试、提示注入对抗评测与截图，不含恶意代码。
-- tag 触发的发布流程（`.github/workflows/release.yml`，推送 `v*` tag）：在 `windows-latest` 用 MSYS2 的 gcc 从 `launcher/TakeApart.c` 编译 `TakeApart.exe` → 打包 `TakeApart-<tag>-source-windows-x64.zip`（仓库源码 + 该 exe + `RELEASE-README.txt`；**不含 `vendor/`，不是便携包**）→ 生成 `SHA256SUMS.txt` → 用 `actions/attest-build-provenance` 为 exe 与 zip 生成构建来源证明（Sigstore，无需付费代码签名）→ 创建 GitHub Release。任何人拿到资产都可以核对：
+- tag 触发的发布流程（`.github/workflows/release.yml`，推送 `v*` tag）：在 `windows-latest` 用系统自带的 .NET Framework C# 编译器从 `launcher/TakeApart.cs` 编译 `TakeApart.exe`（无需 gcc）→ 打包 `TakeApart-<tag>-source-windows-x64.zip`（仓库源码 + 该 exe + `RELEASE-README.txt`；**不含 `vendor/`，不是便携包**）→ 生成 `SHA256SUMS.txt` → 用 `actions/attest-build-provenance` 为 exe 与 zip 生成构建来源证明（Sigstore，无需付费代码签名）→ 创建 GitHub Release。任何人拿到资产都可以核对：
   ```bash
   gh attestation verify TakeApart-<tag>-source-windows-x64.zip --repo polyi-mide/TakeApart
   ```
-- 未签名的启动器去拉起 `pythonw.exe` 的“释放器”行为容易被 Defender / 杀软启发式误报。建议在每个 Release 说明里附上 zip 与 `TakeApart.exe` 的 SHA-256（`Get-FileHash .\TakeApart.exe -Algorithm SHA256`）以及 VirusTotal 检测链接；使用者也可以完全不信任 exe：直接用 `start.bat`，或用 gcc 从 `launcher\TakeApart.c` 自行重编（等价命令见 `build.ps1` 第 2 步，仅链接 `user32`），再与 Release 的哈希 / 构建证明比对。
+- 未签名的启动器去拉起 `pythonw.exe` 的“释放器”行为容易被 Defender / 杀软启发式误报。建议在每个 Release 说明里附上 zip 与 `TakeApart.exe` 的 SHA-256（`Get-FileHash .\TakeApart.exe -Algorithm SHA256`）以及 VirusTotal 检测链接；使用者也可以完全不信任 exe：直接用 `start.bat`，或用 Windows 自带的 csc 从 `launcher\TakeApart.cs` 自行重编（等价命令见 `launcher\TakeApart.cs` 文件头或 `build.ps1` 第 2 步，仅引用 `System.dll`），再与 Release 的哈希 / 构建证明比对。
 - CI（`.github/workflows/ci.yml`）带 `concurrency` 取消重复运行、`pip-audit` 依赖审计、Dependabot（pip 与 github-actions，每周）、所有 actions 固定到 commit SHA，失败时上传 `data/*.log` 工件；release 流程的 attestation 依赖 `attestations: write` 与 `id-token: write` 权限。
 - `scripts\fetch-ghidra.ps1` 写死了 Ghidra、Temurin JDK 与三个 wheel 的版本和 SHA-256，下载后逐一校验；不匹配会立即删除文件并中止，不会继续解包。
 

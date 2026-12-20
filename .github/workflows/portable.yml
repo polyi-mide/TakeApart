@@ -1,7 +1,7 @@
 name: Portable build (self-hosted)
 
 # 精简便携包：包含 vendor/python、gdb、node、lib，不含 Ghidra/JDK/本地模型。
-# 需要有 vendor 与 gcc 的自托管 Windows runner（标签 takeapart-vendor）。
+# 需要有 vendor 的自托管 Windows runner（标签 takeapart-vendor）；启动器用 Windows 自带 csc 编译，无需 gcc。
 on:
   workflow_dispatch:
     inputs:
@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Check self-hosted runtime and gcc
+      - name: Check self-hosted runtime
         shell: pwsh
         run: |
           $need = @(
@@ -44,10 +44,6 @@ jobs:
           )
           foreach ($rel in $need) {
             if (-not (Test-Path $rel)) { throw "缺少 $rel；请先在 runner 上准备完整 vendor/" }
-          }
-          $gcc = Get-Command gcc -ErrorAction SilentlyContinue
-          if (-not $gcc -and -not ($env:TAKEAPART_GCC -and (Test-Path $env:TAKEAPART_GCC))) {
-            throw "找不到 gcc；请安装 MinGW-w64 或设置 TAKEAPART_GCC"
           }
 
       - name: Build slim portable zip
