@@ -38,7 +38,7 @@ jobs:
 
       - name: Syntax check (Python + JS)
         run: |
-          python -m py_compile takeapart/server.py takeapart/agent.py takeapart/emulator.py takeapart/projects.py takeapart/fwhealth.py takeapart/session_auth.py takeapart/secretstore.py takeapart/desktop.py run.py
+          python -m py_compile takeapart/server.py takeapart/agent.py takeapart/emulator.py takeapart/projects.py takeapart/hwaudit.py takeapart/fwhealth.py takeapart/session_auth.py takeapart/secretstore.py takeapart/desktop.py run.py
           node --check web/js/app.js
 
       - name: Agent eval selftest (scoring harness, no LLM)

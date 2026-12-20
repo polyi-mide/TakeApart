@@ -55,13 +55,13 @@ _CACHEABLE_TOOLS = frozenset({
     "relations", "strings_search", "imports_info", "segments_info",
     "read_hex", "search_bytes", "find_gadgets",
     "fw_scan", "fw_deep", "fw_health", "fw_diff",
-    "hw_info", "hw_components", "hw_nets", "hw_layers", "hw_query", "hw_debug",
+    "hw_info", "hw_components", "hw_nets", "hw_layers", "hw_query", "hw_debug", "hw_audit",
     "model_info", "model_tensors", "model_security", "model_strings", "model_hex",
 })
 # 纯本地、互不共享会话状态的只读工具：模型同一轮里给出多个调用时可以并行。
 _PARALLEL_TOOLS = frozenset({
     "fw_scan", "fw_deep", "fw_health", "fw_diff",
-    "hw_info", "hw_components", "hw_nets", "hw_layers", "hw_query", "hw_debug",
+    "hw_info", "hw_components", "hw_nets", "hw_layers", "hw_query", "hw_debug", "hw_audit",
     "model_info", "model_tensors", "model_security", "model_strings", "model_hex",
 })
 # 会改变目标/工程状态的工具：执行后清空只读缓存。
@@ -177,7 +177,7 @@ SYSTEM_PROMPT = """你是 TakeApart 的分析助手，一名专注逆向工程�
 6. 若尚未打开目标，提示用户先在“静态分析”页打开文件，不要假装有数据。
 7. 最终答复用中文，结构为：结论 / 证据（地址+关键片段） / 下一步建议。代码、常量、地址保持原样。
 8. 分析仅在本机进行；不要建议上传样本或连接外部服务。
-9. 硬件文件用 hw_open 打开后，用 hw_info / hw_components / hw_nets / hw_layers / hw_query 描述板框、元件、网络与走线；hw_debug 识别 UART/JTAG/SWD/SPI/BOOT 调试接口、焊盘位号与 MCU/Flash 候选；不要凭空猜测封装或连接关系。
+9. 硬件文件用 hw_open 打开后，用 hw_info / hw_components / hw_nets / hw_layers / hw_query 描述板框、元件、网络与走线；hw_debug 识别 UART/JTAG/SWD/SPI/BOOT 调试接口、焊盘位号与 MCU/Flash 候选；原理图（.SchDoc/.PrjPcb）可用 hw_audit 做硬件安全审查（调试口暴露、BOOT/复位配置、外部 Flash 总线、ESD 防护、USB-C CC、电源去耦、电源网络冲突、I2C 上拉、悬空引脚、原理图文本里的凭据）；不要凭空猜测封装或连接关系。
 10. 外接 MCP（如 REA）先用 mcp_status 检查；REA 有 284 个工具，先用 mcp_tools 的 filter 按关键词筛选（如 pe/elf/firmware/android/web），再 mcp_call，不要一次列全。未启动时提示用户到“分析助手 → MCP/REA”卡片启动，不要假装调用过。REA 未标注只读的工具会请求用户确认。
 11. 固件/升级包先用 fw_scan 做快速签名扫描；需要更多格式时用 fw_deep（内置 binwalk 2.4.3，470 条签名，默认前 8 MB）。tar/zip/cpio 解包需用户在“固件分析”页点“提取”；解包后可用 fw_health 体检根文件系统目录（ELF 加固、硬编码凭据、/etc/shadow、启动脚本、组件版本），用 fw_diff 对比两个解包目录（固件补丁差分：新增/删除/修改/重命名、权限与 SUID 变化）。凭据默认打码，除非用户明确要求查看明文，否则不要传 reveal=true。
 12. AI 模型文件（.gguf/.safetensors/.onnx/.pt/.pkl/.rknn/.tflite/.h5/.npy 等）用 model_open 打开，再用 model_info / model_tensors / model_security / model_strings / model_hex 描述格式、张量与风险；不要凭空猜测张量形状或权重内容。
@@ -204,6 +204,7 @@ LOCAL_TOOLS = [
     ("imports_info", "dangerous_only", "导入表"),
     ("search_bytes", "pattern,max", "按十六进制字节模式搜索"),
     ("hw_info", "", "硬件文件概况"),
+    ("hw_audit", "", "原理图安全审查"),
     ("model_info", "", "AI 模型文件概况"),
 ]
 
@@ -550,6 +551,16 @@ TOOL_SPECS = [
         "fn": "tool_hw_debug",
         "write": False,
         "params": {},
+    },
+    {
+        "name": "hw_audit",
+        "desc": "对当前打开的原理图（.SchDoc）或工程（.PrjPcb，多页）做硬件安全审查：基于原理图网表检查调试接口暴露（SWD/JTAG/UART/BOOT）、BOOT/复位配置、外部 Flash 控制脚与总线暴露、ESD/串阻防护、USB-C CC 下拉、电源去耦、电源网络冲突、I2C 上拉、悬空引脚、原理图文本里的明文凭据等。返回发现项（严重度/置信度/证据/建议）与统计。只读；需先用 hw_open 打开原理图。",
+        "fn": "tool_hw_audit",
+        "write": False,
+        "params": {
+            "severity": {"type": "string", "enum": ["high", "medium", "low", "info"], "description": "只返回某一严重度，可空"},
+            "max": {"type": "integer", "description": "最多返回发现项（默认 40，最大 200）"},
+        },
     },
     {
         "name": "model_open",
@@ -2071,6 +2082,11 @@ class AgentManager:
                 name = p.get("net_name") or ""
                 if name:
                     counts[name] = counts.get(name, 0) + 1
+        sch_pins = {}
+        for net in (m.get("sch_netlist") or {}).get("nets") or []:
+            sch_pins[net.get("name") or ""] = [
+                {"designator": p.get("designator"), "pin": p.get("pin"), "name": p.get("name")}
+                for p in (net.get("pins") or [])[:24]]
         items = []
         for net in m.get("nets") or []:
             name = net.get("name") or ""
@@ -2078,8 +2094,11 @@ class AgentManager:
                 continue
             if flt and flt not in name.lower():
                 continue
-            items.append({"网络": name, "图元数": counts.get(name, 0),
-                          "pads": net.get("pads")})
+            row = {"网络": name, "图元数": counts.get(name, 0), "pads": net.get("pads")}
+            if name in sch_pins:
+                row["pins"] = sch_pins[name]
+                row["图元数"] = net.get("count", len(sch_pins[name]))
+            items.append(row)
             if len(items) >= n:
                 break
         return {"count": len(items), "total": len(m.get("nets") or []), "nets": items}
@@ -2157,6 +2176,23 @@ class AgentManager:
             "mcu": list(raw.get("mcu") or [])[:12],
             "flash": list(raw.get("flash") or [])[:12],
             "labels": list(raw.get("labels") or [])[:40],
+            "notes": raw.get("notes") or [],
+        }
+
+    def tool_hw_audit(self, args):
+        self._require_hw()
+        raw = self.hw.audit()
+        sev = str(args.get("severity") or "").strip().lower()
+        n = max(1, min(int(args.get("max") or 40), 200))
+        all_items = list(raw.get("findings") or [])
+        items = [f for f in all_items if not sev or f.get("severity") == sev][:n]
+        return {
+            "path": raw.get("path"), "name": raw.get("name"), "scope": raw.get("scope"),
+            "sheets": raw.get("sheets") or [],
+            "summary": raw.get("summary") or {},
+            "stats": raw.get("stats") or {},
+            "findings": items,
+            "truncated": bool(raw.get("truncated")) or len(items) < len(all_items),
             "notes": raw.get("notes") or [],
         }
 

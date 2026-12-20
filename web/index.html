@@ -385,6 +385,7 @@
           <button data-hwtab="comps">元件</button>
           <button data-hwtab="nets">网络</button>
           <button data-hwtab="debug">接口</button>
+          <button data-hwtab="audit">审查</button>
           <button data-hwtab="marks">标记</button>
           <button data-hwtab="stats">概况</button>
         </div>
@@ -413,6 +414,14 @@
               <button id="btnHwBom" class="ghost small" title="把当前元件导出为 CSV（位号/型号/封装/坐标）">导出 BOM</button>
             </div>
             <div id="hwDebug" class="list"></div>
+          </div>
+          <div id="hwPaneAudit" class="pane">
+            <div class="row hwtools">
+              <span id="hwAuditSummary" class="dim small grow"></span>
+              <button id="btnHwAuditRun" class="ghost small" title="重新读取当前原理图的审查结果">刷新</button>
+              <button id="btnHwAuditExport" class="ghost small" title="把审查发现导出为 Markdown 报告">导出报告</button>
+            </div>
+            <div id="hwAudit" class="list"></div>
           </div>
           <div id="hwPaneMarks" class="pane">
             <div class="row hwtools">

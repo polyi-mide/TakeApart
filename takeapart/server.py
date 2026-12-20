@@ -1581,6 +1581,25 @@ def hw_debug():
     return _guard(hw.debug)
 
 
+@app.get("/api/hw/audit")
+def hw_audit():
+    try:
+        return hw.audit()
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/hw/audit.md")
+def hw_audit_md():
+    try:
+        text = hw.audit_markdown()
+    except RuntimeError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return Response(
+        content=text, media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="takeapart-sch-audit.md"'})
+
+
 @app.get("/api/hw/bom.csv")
 def hw_bom():
     try:

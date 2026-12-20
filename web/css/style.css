@@ -552,6 +552,29 @@ aside, section { background: var(--bg); min-width: 0; min-height: 0; }
 .hwdebugitem { display: block; cursor: default; padding: 6px 10px; border-bottom: 1px solid var(--line); }
 .hwdebugitem .hwname { display: block; white-space: normal; }
 .hwdebugitem .hwnetline { font-family: var(--mono); font-size: 10.8px; color: var(--dim); padding: 2px 0 0 10px; white-space: normal; word-break: break-all; }
+.hwaudititem { display: block; padding: 7px 10px 8px; border-bottom: 1px solid var(--line); border-left: 2px solid transparent; cursor: default; }
+.hwaudititem.sev-high { border-left-color: var(--red); }
+.hwaudititem.sev-medium { border-left-color: var(--orange); }
+.hwaudititem.sev-low { border-left-color: var(--accent); }
+.hwaudititem.sev-info { border-left-color: var(--line); }
+.hwauditrow { display: flex; align-items: baseline; gap: 6px; }
+.hwsev { flex: none; font-size: 10px; padding: 1px 5px; border-radius: 3px; border: 1px solid var(--line); font-family: var(--mono); }
+.hwsev.high { color: var(--red); border-color: rgba(255,123,114,.4); background: rgba(255,123,114,.08); }
+.hwsev.medium { color: var(--orange); border-color: rgba(255,184,107,.35); background: rgba(255,184,107,.07); }
+.hwsev.low { color: var(--accent); border-color: rgba(77,163,255,.35); background: rgba(77,163,255,.07); }
+.hwsev.info { color: var(--dim); }
+.hwaudittitle { flex: 1; font-size: 11.8px; color: var(--txt); font-weight: 600; overflow-wrap: anywhere; }
+.hwauditconf { flex: none; font-size: 10px; color: var(--dim); font-family: var(--mono); }
+.hwauditcat { font-size: 10.2px; color: var(--dim); font-family: var(--mono); margin-top: 2px; }
+.hwauditdetail { font-size: 11.2px; color: #c4d3e6; margin-top: 4px; line-height: 1.55; overflow-wrap: anywhere; }
+.hwauditlinks { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+.hwauditchip { padding: 1px 6px; min-height: 0; font-family: var(--mono); font-size: 10.3px; }
+.hwauditpins { font-family: var(--mono); font-size: 10.2px; color: var(--dim); margin-top: 4px; overflow-wrap: anywhere; }
+.hwauditsug { font-size: 11px; color: #9fb7a8; margin-top: 4px; line-height: 1.5; overflow-wrap: anywhere; }
+.hwauditnote { padding: 5px 10px; font-size: 10.8px; color: var(--dim); line-height: 1.5; }
+.hwauditnotes { border-top: 1px solid var(--line); padding: 4px 10px; font-size: 11px; color: var(--dim); }
+.hwauditnotes summary { cursor: pointer; padding: 3px 0; }
+.hwauditnotes .hwauditnote { padding: 3px 0; }
 .fwdiffbar { padding-top: 6px; align-items: center; }
 .hwtools { margin: 8px 8px 0; align-items: center; }
 .hwtools .filter { margin: 0; flex: 1; }

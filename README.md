@@ -12,7 +12,7 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
 - 静态引擎：**Ghidra 12.2 + PyGhidra**，用 Ghidra 自带反编译器，**全架构反编译随包携带**（x86/x64、ARM/ARM64、MIPS、PowerPC、RISC-V，以及 Ghidra 支持的其他处理器）；Ghidra 与 JDK 在首次运行前由脚本从官方源下载
 - 动态引擎：内置 **GDB/MI**（MinGW-w64 gdb 调试 PE；WSL/远程 gdbserver 调试 ELF）
 - 固件引擎：多格式特征扫描与提取、raw 镜像按架构载入、Cortex-M 向量表自动取入口；裸 MIPS/PPC/RISC-V 直接按 Ghidra 语言描述符载入（位宽/端序由语言确定）后即可反编译
-- 硬件引擎：离线解析 Altium `.SchDoc` / `.PcbDoc` / `.PcbLib` / `.PrjPcb`（自带 OLE 复合文档与记录流解析，不需要安装 Altium Designer），输出图层 / 网络 / 元件 / 图元统计与 SVG 视图；「接口」页按网络名与丝印识别 UART / JTAG / SWD / SPI / BOOT 调试总线（列出焊盘位号、坐标、层）、给出 MCU / Flash 候选与固件载入参考架构，并可导出 BOM CSV
+- 硬件引擎：离线解析 Altium `.SchDoc` / `.PcbDoc` / `.PcbLib` / `.PrjPcb`（自带 OLE 复合文档与记录流解析，不需要安装 Altium Designer），输出图层 / 网络 / 元件 / 图元统计与 SVG 视图；「接口」页按网络名与丝印识别 UART / JTAG / SWD / SPI / BOOT 调试总线（列出焊盘位号、坐标、层）、给出 MCU / Flash 候选与固件载入参考架构，并可导出 BOM CSV；原理图可提取真实网表（含 PrjPcb 多页层次连接），「审查」页按规则做硬件安全审查（调试口暴露、BOOT/复位配置、外部 Flash、ESD 防护、USB-C CC、电源去耦、电源冲突、I2C 上拉、悬空引脚、明文凭据）并导出 Markdown 报告
 - 模型引擎：离线解析 GGUF/GGML、safetensors、ONNX、PyTorch/pickle、TFLite、RKNN、ncnn、HDF5、NPY/NPZ、Paddle、CoreML，含张量清单、危险 pickle 审计、字符串与十六进制查看
 - 运行时：内置嵌入式 Python 3.12 + FastAPI / uvicorn / capstone + pywebview / pythonnet，零 pip 安装
 - 只监听 `127.0.0.1`，本机使用；关闭窗口即退出并清理调试子进程
@@ -75,6 +75,19 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
 - 远程调试：`target remote host:port`（pwn / gdbserver / WSL 场景）
 - **固件模拟接入（qemu-user）**：动态调试页「固件模拟」面板自动检测本机 `qemu-arm` / `qemu-mipsel` / `qemu-aarch64` 等（`PATH` 或 `vendor/qemu/`），选择解包目录里的 ELF 后一键 `qemu-* -g <端口>` 启动并「连接并运行」，复用现有远程调试链路；不下载、不捆绑 qemu 二进制，ARM/MIPS 建议在 `vendor/gdb/` 放 `gdb-multiarch.exe`（会自动优先使用）
 
+**硬件 / 原理图**
+- 离线解析 Altium `.SchDoc` / `.PcbDoc` / `.PcbLib` / `.PrjPcb`：PCB 图层 / 走线 / 焊盘 / 覆铜 / 丝印、原理图元件 / 引脚 / 导线 / 标签，输出 SVG 视图与 BOM CSV；「接口」页按网络名与丝印识别 UART / JTAG / SWD / SPI / BOOT 调试总线、MCU / Flash 候选与固件载入参考架构
+- **原理图连通性（网表）**：按几何坐标用并查集把导线端点 / T 型连接、引脚连接点、网络标号、电源端口、端口、跨页连接器与 Sheet Entry 连成真实网表；`PrjPcb` 多页支持 Sheet Symbol Entry ↔ 子图同名 Port 的层次连接、电源端口全局同名、平坦设计（无 Sheet Symbol）网络标号跨页同名；多页同名局部网络自动加后缀区分。状态栏与「网络」页显示每个网络的连接引脚数，`hw_nets` 返回引脚清单
+- **原理图安全审查**（硬件页「审查」页签、`/api/hw/audit`、`/api/hw/audit.md`、助手工具 `hw_audit`）：基于网表与器件命名做规则式硬件安全审查，输出带严重度（高危/中危/低危/提示）、置信度、证据（网络/引脚/元件/页）与修复建议的发现项，可点击证据定位到原理图元件/网络，并导出 Markdown 报告。覆盖规则：
+  - **调试接口**：SWD / JTAG / UART / BOOT 总线引到连接器或测试点；调试信号直连连接器（无限流/ESD 防护）
+  - **启动与复位**：`BOOT0` / `BOOTSEL` / `STRAP` 悬空、缺上下拉或引出到连接器；`NRST` / `RESET` 悬空、直接接地、被下拉或缺少上拉/滤波电容
+  - **外部存储**：SPI Flash 的 `CS#` / `WP#` / `HOLD#` / `IO2` / `IO3` 未连接或未上拉；Flash 总线（CLK/MOSI/MISO/CS 等）引出到连接器或测试点
+  - **接口防护**：USB / 网口 / HDMI / RS485 等外部连接器信号未发现 ESD/TVS、串阻或磁珠；USB-C `CC1` / `CC2` 悬空或未发现 5.1k 下拉
+  - **电源**：电源引脚未连接 / 误接地、电源网络缺去耦电容、不同电压或电源与地被短接、电源轨引到测试点
+  - **总线与连接性**：I2C 总线缺上拉、IC 未连接引脚汇总
+  - **敏感信息**：原理图文本 / 参数里的明文口令、PSK、Token、密钥（界面与报告自动打码，占位符不报）
+- **已知限制**：审查是规则式静态分析，不做电路仿真或实测，不能替代硬件安全测试；器件角色依赖位号前缀 + `Comment`/型号 + 网络名，低置信度项需结合芯片手册与 PCB 实测复核；模拟电路、时序、信号完整性、EMC 不在检查范围内；PCB 文件本身不做审查（请打开 `.SchDoc` 或 `.PrjPcb`）
+
 **固件 / IoT**
 - 顶栏「固件扫描」：对 `.bin/.img/升级包` 一键扫描，识别 gzip / xz / bzip2 / zstd / lz4 / SquashFS / cramfs / JFFS2 / UBI / cpio / tar / ext / FAT / uImage / DTB / Android boot / TRX / ELF / PE，并给出偏移、大小、熵
 - 扫描结果逐条可操作：**提取**内嵌镜像、查看 **uImage 头部**（加载/入口/CRC 校验）、**解析设备树（DTB）** 为文本、把识别出的 ELF / PE **载入**静态分析
@@ -97,7 +110,7 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
 
 **分析助手（自研 agent，不是套壳）**
 - **自建工具循环**：模型先规划 → 调工具 → 读结果 → 再规划，直到给出结论或达到步数上限（默认 16，可调 1–40）；系统提示要求每条结论附地址/数据证据，禁止编造
-- **45 个工具直连现有引擎**：`recon` 总体侦察、函数列表（可过滤）、Ghidra 反编译、反汇编、伪 C、交叉引用、调用关系、字符串搜索、导入/段、十六进制读取、字节搜索、**ROP gadget 扫描**（x86/x64/ARM/ARM64/MIPS/RISC-V/PPC，按可执行段字节模式，返回静态地址）；调试侧：状态、表达式求值、读内存、断点、运行、继续、单步、写内存；编辑侧：重命名、注释、字节补丁、保存报告；固件侧：`fw_scan`、`fw_deep`、`fw_health`、`fw_diff`（两个解包目录的版本差分）；硬件侧：`hw_*`（含 `hw_debug` 调试接口/焊盘/MCU/Flash 识别）；模型侧：`model_*`；MCP 侧：`mcp_status` / `mcp_tools` / `mcp_call`
+- **46 个工具直连现有引擎**：`recon` 总体侦察、函数列表（可过滤）、Ghidra 反编译、反汇编、伪 C、交叉引用、调用关系、字符串搜索、导入/段、十六进制读取、字节搜索、**ROP gadget 扫描**（x86/x64/ARM/ARM64/MIPS/RISC-V/PPC，按可执行段字节模式，返回静态地址）；调试侧：状态、表达式求值、读内存、断点、运行、继续、单步、写内存；编辑侧：重命名、注释、字节补丁、保存报告；固件侧：`fw_scan`、`fw_deep`、`fw_health`、`fw_diff`（两个解包目录的版本差分）；硬件侧：`hw_*`（含 `hw_debug` 调试接口/焊盘/MCU/Flash 识别、`hw_audit` 原理图安全审查）；模型侧：`model_*`；MCP 侧：`mcp_status` / `mcp_tools` / `mcp_call`
 - **只读工具缓存与并行**：确定性只读工具（反编译、字符串、固件扫描/体检/差分、硬件/模型查询）按「目标 + 参数 + 文件时间戳 + 状态代数」缓存结果，重复调用直接复用并标记 `cached`；换目标、写操作或重新打开文件后缓存自动失效。模型同一轮给出多个本地只读调用时用线程池并行执行（最多 4 个），工具记录仍按原顺序落盘
 - **写操作二次确认**（Claude Code 风格）：补丁 / 内存写 / 断点 / 运行 / 重命名默认进入右侧“待确认操作”卡片；卡片**始终显示原始参数 JSON（以此为准）**，模型生成的中文说明只作参考，允许或拒绝后助手才继续，拒绝会留一条“已拒绝”工具记录。关闭写操作确认需要在界面弹窗二次确认（接口要求 `ack_disable_guard=true`），避免被一句话“把确认关掉”绕过。审批卡会写明原因（写操作 / 表达式含赋值或函数调用 / 路径不在已授权目录内 / 展开明文凭据）；`dbg_eval` 的只读表达式直接执行，含赋值、自增减、函数调用的表达式一律先确认
 - **大脑可切换**：默认 OpenAI 兼容 API（预填 DeepSeek：`https://api.deepseek.com/v1` + `deepseek-chat`，只需粘贴 key）；预置**本机 Ollama**（`http://127.0.0.1:11434/v1`）与**本机 LM Studio**（`http://127.0.0.1:1234/v1`）选项，连本机回环地址时 API Key 可留空，不用自己维护推理运行时；也可选**本地内置小模型**（llama.cpp + Qwen2.5-0.5B-Instruct，约 0.5GB，纯 CPU、离线，常驻内存约 0.7GB）；大脑设置里可先点「测试连接」用表单当前配置做一次最小请求（不保存、不回显 key）；也支持命令行大脑（把提示通过 stdin 交给 Codex/Claude CLI，按 `{"thought","tool","args"}` JSON 协议解析；命令按 argv 拆分直接执行，不经过 shell）；mock 仅用于测试
@@ -208,7 +221,8 @@ TakeApart/
 │  ├─ agent.py            # 分析助手：工具循环、多后端大脑、写操作审批、快速剖析、PE/ELF 缓解解析
 │  ├─ local_llm.py        # 本地小模型：llama.cpp 下载/启动/推理 + 进度状态（纯标准库）
 │  ├─ pseudoc.py          # 反汇编→伪 C 启发式转换器（不依赖反编译器）
-│  ├─ hardware.py         # Altium 离线解析：SchDoc/PcbDoc/PcbLib/PrjPcb → 图层/网络/元件/SVG；调试接口识别与 BOM
+│  ├─ hardware.py         # Altium 离线解析：SchDoc/PcbDoc/PcbLib/PrjPcb → 图层/网络/元件/SVG；原理图网表、调试接口识别与 BOM
+│  ├─ hwaudit.py          # 原理图安全审查：基于网表与器件命名的规则引擎 + Markdown 报告
 │  ├─ modelfmt.py         # AI 模型结构解析与安全审计（GGUF/safetensors/ONNX/pickle…）
 │  ├─ mcp_client.py       # MCP 客户端（REA 等外部逆向桥，路径全部相对化）
 │  ├─ projects.py         # 设备工程存储（板图/固件/解包目录/目标/笔记的 JSON，原子写入）
@@ -291,7 +305,7 @@ vendor\python\python.exe tests\smoke_firmware.py :: 自起服务：ARM/Cortex-M/
 vendor\python\python.exe tests\smoke_rootfs.py   :: 自建 SquashFS（LE/BE）+ cramfs/ext2-4/FAT12-16-32：目录/文件/符号链接/路径安全 + 提取链路 + 解压炸弹/字典上限 + SUID/BusyBox 体检；设 TAKEAPART_FW_SAMPLE 可加测真实固件
 vendor\python\python.exe tests\fw_real_compare.py :: 可选：设 TAKEAPART_FW_SAMPLES 与 TAKEAPART_7Z，对 1-3 个真实固件解包并与 7-Zip 对比普通文件列表/大小
 vendor\python\python.exe tests\smoke_security.py :: 自起服务：token 策略/Host 校验、DPAPI 与解密失败提示、gdb_cmd 受信目录、confirm_writes 二次确认、argv 执行、防注入标签、dbg_eval 副作用审批、路径白名单与审批记忆、历史记录清理
-vendor\python\python.exe tests\smoke_hw.py       :: Altium SchDoc/PcbDoc/PcbLib 离线解析、SVG 渲染、BOM 导出与调试接口识别（需 Altium 样本，缺失时自动跳过）
+vendor\python\python.exe tests\smoke_hw.py       :: Altium 离线解析、SVG、BOM、调试接口；原理图网表（几何/层次/平坦）、多页 PrjPcb、安全审查规则与报告（合成模型；真实样本缺失时自动跳过）
 vendor\python\python.exe tests\smoke_emu.py      :: qemu-user 接入：ELF→qemu/gdb 架构映射、非 ELF/非法程序/特权端口/缺失根目录等安全错误路径（不需要本机装 qemu）
 vendor\python\python.exe tests\smoke_projects.py :: 设备工程存储：创建/更新/追加/删除、路径去重与数量上限、非法 ID/损坏文件容错
 vendor\python\python.exe tests\smoke_memory.py   :: 内存回归：会话/事件/工具缓存/DOM 上限 + 自起服务轮询浸泡与 RSS 阈值（Windows）
@@ -304,7 +318,7 @@ vendor\python\python.exe tests\agent_eval.py --selftest :: 评测评分器与用
 vendor\python\python.exe tests\agent_eval.py --tag deepseek --provider openai --openai-base https://api.deepseek.com/v1 --model deepseek-chat
                                                  :: 先启动服务；用 18 题（keygenme / sleepy / 门禁 / 越权 / 提示注入）跑分，报告写到 data/reports/agent_eval_*.md/.json
 node tests\webui_test.mjs                        :: 先启动服务；Edge headless + CDP 实测 UI，截图到 docs/
-node tests\webui_hw_test.mjs                     :: 先启动服务；硬件工作区 UI：图层/选中/统计/接口页签与 BOM 入口（需 Altium 样本，可用 TAKEAPART_HW_SAMPLES 指定）
+node tests\webui_hw_test.mjs                     :: 先启动服务；硬件工作区 UI：图层/选中/统计/接口/审查页签、BOM 与审查报告导出（需 Altium 样本，可用 TAKEAPART_HW_SAMPLES 指定）
 node tests\webui_model_test.mjs                  :: 先启动服务；模型工作区 UI：自检 / 编辑另存 / 字节补丁 / 试跑开关（样例由脚本临时生成）
 ```
 

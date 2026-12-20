@@ -57,7 +57,7 @@ const S = {
   fwDirSrc: "",
   proj: { list: [], id: "", doc: null },
   hw: {
-    state: null, busy: false, zoom: 1, mode: "vector", debug: null,
+    state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
     tool: "", pending: null, markers: [], measures: [], activeMark: null, annPath: null,
   },
@@ -2094,9 +2094,9 @@ function hwMetaLine(st) {
     bits.push(`${stats.tracks || 0} 走线 · ${stats.vias || 0} 过孔 · ${stats.pads || 0} 焊盘`);
   } else if (sm.type === "SCH") {
     bits.push(`图幅 ${sm.sheet || "?"}`);
-    bits.push(`${stats.components || 0} 器件 · ${stats.wires || 0} 导线 · ${stats.labels || 0} 标签`);
+    bits.push(`${stats.components || 0} 器件 · ${stats.wires || 0} 导线 · ${stats.nets || 0} 网络`);
   } else if (sm.type === "PROJECT") {
-    bits.push(`${(st.documents || []).length} 个文档`);
+    bits.push(`${(st.documents || []).length} 个文档 · ${sm.sheets || 0} 页原理图 · ${stats.components || 0} 器件 · ${stats.nets || 0} 网络`);
   }
   return bits.join(" · ");
 }
@@ -2119,6 +2119,7 @@ async function openHardware(path) {
     S.hw.activeComp = null;
     S.hw.activeNet = null;
     S.hw.debug = null;
+    S.hw.audit = null;
     S.hw.mode = st.has_preview ? "preview" : "vector";
     $("#hwPath").value = st.path || path;
     await hwRenderAll(st);
@@ -2156,6 +2157,7 @@ async function hwRenderAll(st) {
   hwRenderComps();
   hwRenderNets();
   hwRenderDebug();
+  hwRenderAudit();
   hwRenderMarks();
   hwRenderStats("#hwStats");
   hwRenderStats("#hwQuickStats");
@@ -2245,7 +2247,7 @@ function hwApplyLayerVisibility() {
 function hwSetTab(name) {
   $$("#hwTabs button").forEach((b) => b.classList.toggle("active", b.dataset.hwtab === name));
   const map = { layers: "hwPaneLayers", comps: "hwPaneComps", nets: "hwPaneNets",
-    debug: "hwPaneDebug", marks: "hwPaneMarks", stats: "hwPaneStats" };
+    debug: "hwPaneDebug", audit: "hwPaneAudit", marks: "hwPaneMarks", stats: "hwPaneStats" };
   $$("#wsHardware .pane").forEach((p) => p.classList.remove("active"));
   const el = $("#" + (map[name] || "hwPaneLayers"));
   if (el) el.classList.add("active");
@@ -2375,6 +2377,109 @@ async function hwRenderDebug() {
   } catch (e) {
     S.hw.debug = null;
     box.innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
+  }
+}
+
+const HW_SEV_LABEL = { high: "高危", medium: "中危", low: "低危", info: "提示" };
+const HW_CONF_LABEL = { high: "高", medium: "中", low: "低" };
+
+function hwAuditChip(kind, value, label) {
+  const attr = kind === "comp" ? "data-audit-comp" : "data-audit-net";
+  return `<button class="ghost small hwauditchip" ${attr}="${esc(value)}" title="点击在视图中定位">${esc(label)}</button>`;
+}
+
+async function hwRenderAudit() {
+  const box = $("#hwAudit");
+  const sum = $("#hwAuditSummary");
+  if (!box || !sum) return;
+  const st = S.hw.state;
+  if (!st) { box.innerHTML = ""; sum.textContent = ""; return; }
+  if (st.kind !== "sch" && st.kind !== "project") {
+    S.hw.audit = null;
+    sum.textContent = "";
+    box.innerHTML = `<div class="panehint">原理图安全审查需要打开 .SchDoc 或 .PrjPcb 工程；当前是${esc(hwKindLabel(st.kind))}。</div>`;
+    return;
+  }
+  box.innerHTML = `<div class="panehint">正在分析原理图网表…</div>`;
+  sum.textContent = "审查中…";
+  try {
+    const r = await api("/api/hw/audit");
+    if (S.hw.state !== st) return;
+    S.hw.audit = r;
+    const sm = r.summary || {};
+    const stats = r.stats || {};
+    sum.textContent = `高危 ${sm.high || 0} · 中危 ${sm.medium || 0} · 低危 ${sm.low || 0} · 提示 ${sm.info || 0}` +
+      ` · 网络 ${stats.nets || 0} / 引脚 ${stats.pins || 0}`;
+    const items = r.findings || [];
+    if (!items.length) {
+      box.innerHTML = `<div class="panehint">未发现规则命中的风险项（共审查 ${stats.nets || 0} 个网络、${stats.components || 0} 个元件）。</div>` +
+        (r.notes || []).map((n) => `<div class="hwauditnote">${esc(n)}</div>`).join("");
+      return;
+    }
+    const parts = [];
+    const groups = { high: [], medium: [], low: [], info: [] };
+    for (const f of items) (groups[f.severity] || groups.info).push(f);
+    for (const sev of ["high", "medium", "low", "info"]) {
+      const rows = groups[sev] || [];
+      if (!rows.length) continue;
+      parts.push(`<div class="panehint hwaudithead">${esc(HW_SEV_LABEL[sev] || sev)}（${rows.length}）</div>`);
+      for (const f of rows.slice(0, 80)) {
+        const ev = f.evidence || {};
+        const chips = [];
+        for (const c of (ev.components || []).slice(0, 8)) chips.push(hwAuditChip("comp", c, c));
+        for (const n of (ev.nets || []).slice(0, 8)) chips.push(hwAuditChip("net", n, n));
+        const pinTxt = (ev.pins || []).slice(0, 10).join("、");
+        parts.push(`<div class="hwaudititem sev-${esc(sev)}" data-hw-audit="${esc(f.id || "")}">
+          <div class="hwauditrow">
+            <span class="hwsev ${esc(sev)}">${esc(HW_SEV_LABEL[sev] || sev)}</span>
+            <span class="hwaudittitle">${esc(f.title || "")}</span>
+            <span class="hwauditconf" title="置信度">${esc(HW_CONF_LABEL[f.confidence] || f.confidence || "?")}</span>
+          </div>
+          <div class="hwauditcat">${esc(f.id || "")} · ${esc(f.category || "")}${f.rule ? " · " + esc(f.rule) : ""}</div>
+          ${f.detail ? `<div class="hwauditdetail">${esc(f.detail)}</div>` : ""}
+          ${chips.length ? `<div class="hwauditlinks">${chips.join("")}</div>` : ""}
+          ${pinTxt ? `<div class="hwauditpins">${esc(pinTxt)}</div>` : ""}
+          ${f.suggestion ? `<div class="hwauditsug">建议：${esc(f.suggestion)}</div>` : ""}
+        </div>`);
+      }
+    }
+    if (r.truncated) parts.push(`<div class="panehint">发现项过多，已截断显示；请导出报告查看完整结果。</div>`);
+    if ((r.notes || []).length) {
+      parts.push(`<details class="hwauditnotes"><summary>审查说明（${(r.notes || []).length}）</summary>` +
+        (r.notes || []).map((n) => `<div class="hwauditnote">${esc(n)}</div>`).join("") + `</details>`);
+    }
+    box.innerHTML = parts.join("");
+  } catch (e) {
+    S.hw.audit = null;
+    sum.textContent = "";
+    box.innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
+  }
+}
+
+async function hwDownloadAudit() {
+  if (!S.hw.state) { toast("请先打开硬件文件", "error"); return; }
+  try {
+    const r = await fetch("/api/hw/audit.md", {
+      cache: "no-store",
+      headers: API_TOKEN ? { "X-TakeApart-Token": API_TOKEN } : {},
+    });
+    if (!r.ok) {
+      let detail = `HTTP ${r.status}`;
+      try { const d = await r.json(); detail = d.detail || detail; } catch (e) { /* ignore */ }
+      throw new Error(detail);
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = String(S.hw.state.name || "sch").replace(/\.[^.]+$/, "") + "_audit.md";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    toast("已导出审查报告", "ok");
+  } catch (e) {
+    toast(e.message, "error", 6000);
   }
 }
 
@@ -2855,6 +2960,8 @@ async function hwSyncState() {
     }
     if (S.hw.state && S.hw.state.path === hs.path) return;
     S.hw.state = hs;
+    S.hw.debug = null;
+    S.hw.audit = null;
     S.hw.zoom = 1;
     S.hw.hiddenLayers = new Set();
     S.hw.mode = hs.has_preview ? "preview" : "vector";
@@ -2866,6 +2973,8 @@ async function hwSyncState() {
 async function hwClose() {
   try { await api("/api/hw/close", { method: "POST" }); } catch (e) { /* ignore */ }
   S.hw.state = null;
+  S.hw.debug = null;
+  S.hw.audit = null;
   S.hw.zoom = 1;
   S.hw.hiddenLayers = new Set();
   S.hw.annPath = null;
@@ -2880,6 +2989,8 @@ async function hwClose() {
   $("#hwLayers").innerHTML = "";
   $("#hwComps").innerHTML = "";
   $("#hwNets").innerHTML = "";
+  $("#hwAudit").innerHTML = "";
+  $("#hwAuditSummary").textContent = "";
   $("#hwMarks").innerHTML = "";
   $("#hwMarkCount").textContent = "";
   $("#hwCompCount").textContent = "";
@@ -2909,6 +3020,14 @@ function wireHardware() {
   $("#btnHwBrowse").addEventListener("click", () => openBrowse("hw"));
   $("#btnHwClose").addEventListener("click", hwClose);
   $("#btnHwBom").addEventListener("click", hwDownloadBom);
+  $("#btnHwAuditRun").addEventListener("click", hwRenderAudit);
+  $("#btnHwAuditExport").addEventListener("click", hwDownloadAudit);
+  $("#hwAudit").addEventListener("click", (e) => {
+    const comp = e.target.closest("[data-audit-comp]");
+    if (comp) { hwSelectComp(comp.dataset.auditComp); return; }
+    const net = e.target.closest("[data-audit-net]");
+    if (net) hwSelectNet(net.dataset.auditNet);
+  });
   $("#hwDebug").addEventListener("click", (e) => {
     const row = e.target.closest("[data-hw-comp]");
     if (row && row.dataset.hwComp) hwSelectComp(row.dataset.hwComp);

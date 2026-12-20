@@ -5,6 +5,7 @@ Uses local sample fixtures when present; skips those cases otherwise.
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -13,7 +14,8 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
 
-from takeapart.hardware import HardwareEngine, analyze_debug
+from takeapart import hwaudit
+from takeapart.hardware import HardwareEngine, analyze_debug, build_sch_netlist
 
 HW = HardwareEngine(str(BASE / "data"))
 SAMPLES = Path(os.environ.get("TEMP", tempfile.gettempdir())) / "altium2kicad" / "Tests"
@@ -127,5 +129,259 @@ assert [c["designator"] for c in dbg["flash"]] == ["U2"]
 assert dbg["labels"] and dbg["labels"][0]["signal"] == "TX"
 print("    buses:", sorted(buses), "| mcu:", dbg["mcu"][0]["matched"],
       "| flash:", dbg["flash"][0]["matched"])
+
+print("[6] schematic netlist: geometry + labels + power + hierarchy + flat")
+def _pin(num, name, x, y):
+    return {"number": str(num), "name": name, "x": 0.0, "y": 0.0, "x2": x, "y2": y}
+
+main_sheet = {
+    "name": "main.SchDoc",
+    "components": [
+        {"designator": "R1", "comment": "10k", "pattern": "R0603",
+         "pins": [_pin(1, "", 10, 0), _pin(2, "", 10, 10)]},
+        {"designator": "U1", "comment": "STM32", "pattern": "LQFP48",
+         "pins": [_pin("A", "PA0", 20, 0), _pin("B", "PA1", 20, 10)]},
+        {"designator": "J1", "comment": "Header 2", "pattern": "HDR",
+         "pins": [_pin(1, "1", 30, 0), _pin(2, "2", 30, 10)]},
+        {"designator": "C1", "comment": "100nF", "pattern": "C0603",
+         "pins": [_pin(1, "", 40, 0), _pin(2, "", 40, 10)]},
+        {"designator": "J2", "comment": "Header 1", "pattern": "HDR",
+         "pins": [_pin(1, "1", 70, 0)]},
+    ],
+    "wires": [
+        {"points": [(10, 0), (20, 0)]},
+        {"points": [(20, 0), (30, 0)]},
+        {"points": [(20, 0), (20, 10)]},   # T 型连接：U1.B 落在横线上
+        {"points": [(40, 0), (50, 0)]},
+        {"points": [(60, 0), (70, 0)]},
+    ],
+    "netlabels": [{"name": "CLK", "x": 15, "y": 0}],
+    "power": [{"name": "GND", "x": 50, "y": 0}],
+    "ports": [], "offsheet": [], "junctions": [], "no_erc": [],
+    "sheet_symbols": [{"name": "Sub", "filename": "sub.SchDoc",
+                       "entries": [{"name": "CLK", "x": 60, "y": 0}]}],
+}
+sub_sheet = {
+    "name": "sub.SchDoc",
+    "components": [{"designator": "U2", "comment": "W25Q64", "pattern": "SOIC8",
+                    "pins": [_pin(1, "CLK", 15, 0)]}],
+    "wires": [{"points": [(5, 0), (15, 0)]}],
+    "netlabels": [], "power": [{"name": "GND", "x": 20, "y": 20}],
+    "ports": [{"name": "CLK", "x": 5, "y": 0}],
+    "offsheet": [], "junctions": [], "no_erc": [], "sheet_symbols": [],
+}
+nl = build_sch_netlist([main_sheet, sub_sheet])
+by_name = {n["name"]: n for n in nl["nets"]}
+clk = by_name.get("CLK")
+assert clk, list(by_name)
+clk_pins = {(p["designator"], p["pin"]) for p in clk["pins"]}
+assert {("R1", "1"), ("U1", "A"), ("U1", "B"), ("J1", "1"), ("J2", "1"), ("U2", "1")} <= clk_pins, clk_pins
+assert set(clk["sheets"]) == {"main.SchDoc", "sub.SchDoc"}, clk["sheets"]
+gnd = by_name.get("GND")
+assert gnd and {("C1", "1")} <= {(p["designator"], p["pin"]) for p in gnd["pins"]}, gnd
+print("    multi-sheet CLK pins:", sorted(clk_pins), "| stats:", nl["stats"])
+
+# 平坦模式（无 Sheet Symbol）：网络标号跨页同名相连
+flat_a = {"name": "a.SchDoc", "components": [{"designator": "U1", "pins": [_pin(1, "", 0, 0)]}],
+          "wires": [{"points": [(0, 0), (10, 0)]}], "netlabels": [{"name": "BUS", "x": 5, "y": 0}],
+          "power": [], "ports": [], "offsheet": [], "junctions": [], "no_erc": [], "sheet_symbols": []}
+flat_b = {"name": "b.SchDoc", "components": [{"designator": "U2", "pins": [_pin(1, "", 0, 0)]}],
+          "wires": [{"points": [(0, 0), (10, 0)]}], "netlabels": [{"name": "BUS", "x": 5, "y": 0}],
+          "power": [], "ports": [], "offsheet": [], "junctions": [], "no_erc": [], "sheet_symbols": []}
+nlf = build_sch_netlist([flat_a, flat_b])
+bus = next(n for n in nlf["nets"] if n["name"] == "BUS")
+assert bus["pin_total"] == 2, bus
+print("    flat BUS merged pins:", bus["pin_total"])
+
+# 层次模式下不同页的同名局部网络不合并，显示名自动去重
+h_a = {"name": "a.SchDoc", "components": [{"designator": "U1", "pins": [_pin(1, "", 0, 0)]}],
+       "wires": [{"points": [(0, 0), (10, 0)]}], "netlabels": [{"name": "CLK", "x": 5, "y": 0}],
+       "power": [], "ports": [], "offsheet": [], "junctions": [], "no_erc": [],
+       "sheet_symbols": [{"name": "Missing", "filename": "nope.SchDoc", "entries": []}]}
+h_b = {"name": "b.SchDoc", "components": [{"designator": "U2", "pins": [_pin(1, "", 0, 0)]}],
+       "wires": [{"points": [(0, 0), (10, 0)]}], "netlabels": [{"name": "CLK", "x": 5, "y": 0}],
+       "power": [], "ports": [], "offsheet": [], "junctions": [], "no_erc": [], "sheet_symbols": []}
+nlh = build_sch_netlist([h_a, h_b])
+names = sorted(n["name"] for n in nlh["nets"] if n["pins"])
+assert names == ["CLK", "CLK#2"], names
+assert any("nope.SchDoc" in w for w in nlh["warnings"]), nlh["warnings"]
+print("    hierarchical duplicate labels:", names, "| warning ok")
+
+print("[7] real SchDoc fixtures: vias.SchDoc / via2.SchDoc netlist")
+if not (SAMPLES / "vias.SchDoc").is_file():
+    print("    SKIP: sample not found:", SAMPLES)
+else:
+    st = HW.open(str(SAMPLES / "vias.SchDoc"))
+    nets = HW.model["sch_netlist"]["nets"]
+    assert st["stats"]["nets"] == 6 and st["stats"]["pins"] == 15, st["stats"]
+    chain = next(n for n in nets if {("Q1", "3"), ("Q2", "2")} <= {(p["designator"], p["pin"]) for p in n["pins"]})
+    emitters = next(n for n in nets if n["pin_total"] == 5)
+    assert len(chain["pins"]) == 2 and {p["designator"] for p in emitters["pins"]} == {"Q1", "Q2", "Q3", "Q4", "Q5"}
+    st2 = HW.open(str(SAMPLES / "via2.SchDoc"))
+    by_name = {n["name"]: n for n in HW.model["sch_netlist"]["nets"]}
+    assert any(p["designator"] == "Q1" and p["pin"] == "1" for p in by_name["gnd"]["pins"]), by_name
+    assert any(p["designator"] == "Q1" and p["pin"] == "2" for p in by_name["signal"]["pins"]), by_name
+    print("    vias nets:", st["stats"]["nets"], "| emitters:", emitters["pin_total"],
+          "| via2 gnd/signal pins ok")
+
+print("[8] multi-page PrjPcb parsing + audit")
+if not (SAMPLES / "vias.SchDoc").is_file():
+    print("    SKIP: sample not found:", SAMPLES)
+else:
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        shutil.copy2(SAMPLES / "vias.SchDoc", td / "vias.SchDoc")
+        shutil.copy2(SAMPLES / "via2.SchDoc", td / "via2.SchDoc")
+        (td / "demo.PrjPcb").write_text(
+            "[Document1]\nDocumentPath=vias.SchDoc\n[Document2]\nDocumentPath=via2.SchDoc\n",
+            encoding="utf-8")
+        st = HW.open(str(td / "demo.PrjPcb"))
+        assert st["kind"] == "project" and st["summary"]["sheets"] == 2, st["summary"]
+        assert st["stats"]["components"] == 6 and st["stats"]["nets"] >= 8, st["stats"]
+        assert all(c.get("sheet") for c in st["components"])
+        res = HW.audit()
+        assert res["scope"] == "project" and res["stats"]["sheets"] == 2, res["stats"]
+        assert res["sheets"] == ["vias.SchDoc", "via2.SchDoc"], res["sheets"]
+        md = HW.audit_markdown()
+        assert "# TakeApart 原理图安全审查报告" in md and "多页工程" in md, md[:200]
+        print("    project:", st["summary"], "| audit stats:", res["stats"])
+
+print("[9] schematic security audit rules (synthetic model)")
+SHEET = "main.SchDoc"
+
+
+def _net(name, pins, aliases=None, power=False, power_names=None):
+    return {"name": name,
+            "pins": [{"designator": d, "pin": str(p), "name": n, "sheet": SHEET} for d, p, n in pins],
+            "pin_total": len(pins),
+            "aliases": aliases if aliases is not None else ([] if name.startswith("N$") else [name]),
+            "power": power, "power_names": power_names or ([name] if power else []),
+            "sheets": [SHEET], "no_erc": False}
+
+
+comps = [
+    {"designator": "U1", "comment": "STM32F103C8T6", "pattern": "LQFP48", "sheet": SHEET},
+    {"designator": "U2", "comment": "W25Q64JVSSIQ", "pattern": "SOIC8", "sheet": SHEET},
+    {"designator": "U3", "comment": "BME280", "pattern": "LGA8", "sheet": SHEET},
+    {"designator": "J1", "comment": "Header 4", "pattern": "HDR1X4", "sheet": SHEET},
+    {"designator": "J2", "comment": "Header 6", "pattern": "HDR1X6", "sheet": SHEET},
+    {"designator": "J3", "comment": "USB-C", "pattern": "TYPEC16", "sheet": SHEET},
+    {"designator": "J4", "comment": "USB", "pattern": "USB-B", "sheet": SHEET},
+    {"designator": "R1", "comment": "10k", "pattern": "R0603", "sheet": SHEET},
+    {"designator": "R2", "comment": "10k", "pattern": "R0603", "sheet": SHEET},
+    {"designator": "R3", "comment": "5.1k", "pattern": "R0603", "sheet": SHEET},
+    {"designator": "C1", "comment": "100nF", "pattern": "C0603", "sheet": SHEET},
+    {"designator": "C3", "comment": "1uF", "pattern": "C0603", "sheet": SHEET},
+    {"designator": "D1", "comment": "USBLC6-2SC6", "pattern": "SOT23-6", "sheet": SHEET},
+    {"designator": "TP1", "comment": "TestPoint", "pattern": "TP", "sheet": SHEET},
+]
+nets = [
+    _net("3V3", [("U1", 1, "VDD"), ("C1", 1, "")], power=True),
+    _net("GND", [("C1", 2, ""), ("R1", 2, ""), ("R3", 2, ""), ("TP1", 1, "")], power=True),
+    _net("3V3_A", [("U1", 2, "VDDA")], power=True),
+    _net("N$boot", [("U1", 3, "BOOT0")]),
+    _net("N$rst", [("U1", 4, "NRST")]),
+    _net("UART1_TX", [("U1", 5, "TX"), ("J1", 1, "1")]),
+    _net("UART1_RX", [("U1", 6, "RX"), ("J1", 2, "2")]),
+    _net("SWDIO", [("U1", 7, "SWDIO"), ("J1", 3, "3")]),
+    _net("SWCLK", [("U1", 8, "SWCLK"), ("J1", 4, "4")]),
+    _net("N$pa0", [("U1", 9, "PA0")]),
+    _net("I2C1_SDA", [("U1", 10, "SDA"), ("U3", 1, "SDA")]),
+    _net("I2C1_SCL", [("U1", 11, "SCL"), ("U3", 2, "SCL")]),
+    _net("SPI1_CS", [("U1", 12, "PA4"), ("U2", 1, "CS#")]),
+    _net("N$wp", [("U2", 2, "WP#")]),
+    _net("SPI1_HOLD", [("U2", 3, "HOLD#"), ("U1", 13, "PA5")]),
+    _net("SPI1_CLK", [("U2", 4, "CLK"), ("U1", 14, "PA6"), ("J2", 1, "1")]),
+    _net("CC1", [("J3", 1, "CC1")]),
+    _net("CC2", [("J3", 2, "CC2"), ("R3", 1, "")]),
+    _net("USB_DP", [("J4", 1, "D+"), ("U1", 15, "PA12")]),
+    _net("USB_DM", [("J4", 2, "D-"), ("U1", 16, "PA11"), ("D1", 1, "")]),
+    _net("PWR_SHORT", [("U1", 20, "VDD"), ("C3", 1, "")], aliases=["GND", "+5V"],
+         power=True, power_names=["GND", "+5V"]),
+    _net("VBAT", [("U1", 17, "VBAT"), ("C3", 2, ""), ("TP1", 2, "")], power=True),
+]
+model = {
+    "kind": "sch", "components": comps,
+    "nets": [{"name": n["name"], "count": n["pin_total"]} for n in nets],
+    "sch_netlist": {"sheets": [SHEET], "nets": nets,
+                    "stats": {"sheets": 1, "nets": len(nets),
+                              "pins": sum(n["pin_total"] for n in nets)}},
+    "sch_texts": [{"sheet": SHEET, "text": "Password: SuperSecret123"},
+                  {"sheet": SHEET, "text": "Password=***"}],
+}
+res = hwaudit.audit_schematic(model)
+rules = {f["rule"] for f in res["findings"]}
+expect = {"debug-exposed", "debug-no-protect", "boot-floating", "reset-floating", "flash-exposed",
+          "flash-pin-open", "flash-no-pullup", "power-short", "power-no-decoupling",
+          "usbc-cc-open", "usbc-cc-ok", "ext-no-esd", "i2c-no-pullup", "ic-floating-pins",
+          "tp-power", "secret-text"}
+assert expect <= rules, sorted(expect - rules)
+assert res["summary"]["high"] >= 7 and res["summary"]["total"] == len(res["findings"]), res["summary"]
+assert res["findings"][0]["severity"] == "high" and res["findings"][0]["id"] == "HW-001"
+secret = next(f for f in res["findings"] if f["rule"] == "secret-text")
+assert "SuperSecret123" not in secret["title"] and "Su***23" in secret["title"], secret["title"]
+assert "Password=***" not in json.dumps(res, ensure_ascii=False), "占位符不应报凭据"
+# 电源/地冲突只由 power-short 报告一次，不重复出 power-pin-gnd
+assert not any(f["rule"] == "power-pin-gnd" for f in res["findings"])
+md = hwaudit.render_report(res)
+assert "## 高危" in md and "HW-001" in md and "建议：" in md, md[:300]
+print("    findings:", res["summary"], "| rules:", len(rules))
+
+# 已正确配置的路径：BOOT 上下拉 / 复位 RC / CC 下拉 / Flash 上拉 → info，不报高危
+ok_comps = [
+    {"designator": "U1", "comment": "STM32F103C8T6", "pattern": "LQFP48", "sheet": SHEET},
+    {"designator": "U2", "comment": "W25Q64JVSSIQ", "pattern": "SOIC8", "sheet": SHEET},
+    {"designator": "J3", "comment": "USB-C", "pattern": "TYPEC16", "sheet": SHEET},
+    {"designator": "R1", "comment": "10k", "pattern": "R0603", "sheet": SHEET},
+    {"designator": "R2", "comment": "10k", "pattern": "R0603", "sheet": SHEET},
+    {"designator": "R3", "comment": "10k", "pattern": "R0603", "sheet": SHEET},
+    {"designator": "R4", "comment": "5.1k", "pattern": "R0603", "sheet": SHEET},
+    {"designator": "R5", "comment": "5.1k", "pattern": "R0603", "sheet": SHEET},
+    {"designator": "C1", "comment": "100nF", "pattern": "C0603", "sheet": SHEET},
+    {"designator": "C2", "comment": "100nF", "pattern": "C0603", "sheet": SHEET},
+]
+ok_nets = [
+    _net("3V3", [("U1", 1, "VDD"), ("R1", 1, ""), ("R2", 1, ""), ("R3", 1, ""), ("C2", 1, "")], power=True),
+    _net("GND", [("R1", 2, ""), ("C1", 2, ""), ("R4", 2, ""), ("R5", 2, ""), ("C2", 2, "")], power=True),
+    _net("BOOT0", [("U1", 2, "BOOT0"), ("R2", 2, "")]),
+    _net("NRST", [("U1", 3, "NRST"), ("R3", 2, ""), ("C1", 1, "")]),
+    _net("CC1", [("J3", 1, "CC1"), ("R4", 1, "")]),
+    _net("CC2", [("J3", 2, "CC2"), ("R5", 1, "")]),
+    _net("SPI1_CS", [("U1", 4, "PA4"), ("U2", 1, "CS#")]),
+    _net("SPI1_WP", [("U2", 2, "WP#"), ("R1", 3, "")]),
+    _net("SPI1_HOLD", [("U2", 3, "HOLD#"), ("R2", 3, "")]),
+    _net("SPI1_CLK", [("U1", 5, "PA5"), ("U2", 4, "CLK")]),
+]
+# 把 WP/HOLD 上拉接到 3V3（复用 R1/R2 的另一端不现实，这里直接用独立电阻 R6/R7）
+ok_comps += [{"designator": "R6", "comment": "10k", "pattern": "R0603", "sheet": SHEET},
+             {"designator": "R7", "comment": "10k", "pattern": "R0603", "sheet": SHEET}]
+ok_nets[0]["pins"] += [{"designator": "R6", "pin": "1", "name": "", "sheet": SHEET},
+                       {"designator": "R7", "pin": "1", "name": "", "sheet": SHEET}]
+ok_nets[0]["pin_total"] += 2
+ok_nets[7] = _net("SPI1_WP", [("U2", 2, "WP#"), ("R6", 2, "")])
+ok_nets[8] = _net("SPI1_HOLD", [("U2", 3, "HOLD#"), ("R7", 2, "")])
+ok_model = {"kind": "sch", "components": ok_comps,
+            "nets": [{"name": n["name"], "count": n["pin_total"]} for n in ok_nets],
+            "sch_netlist": {"sheets": [SHEET], "nets": ok_nets,
+                            "stats": {"sheets": 1, "nets": len(ok_nets),
+                                      "pins": sum(n["pin_total"] for n in ok_nets)}},
+            "sch_texts": []}
+ok_res = hwaudit.audit_schematic(ok_model)
+ok_rules = {f["rule"] for f in ok_res["findings"]}
+assert {"boot-strap", "reset-ok", "usbc-cc-ok", "flash-strap-ok"} <= ok_rules, sorted(ok_rules)
+assert ok_res["summary"]["high"] == 0, [f["title"] for f in ok_res["findings"] if f["severity"] == "high"]
+print("    configured paths:", ok_res["summary"], "| info rules:", sorted(ok_rules))
+
+print("[10] audit API surface: PCB rejects audit with clear message")
+if (SAMPLES / "via2.PcbDoc").is_file():
+    HW.open(str(SAMPLES / "via2.PcbDoc"))
+    try:
+        HW.audit()
+    except RuntimeError as e:
+        assert "原理图" in str(e), e
+    else:
+        raise AssertionError("PCB should not support schematic audit")
+    print("    rejected:", "需要 .SchDoc / .PrjPcb")
+HW.reset()
 
 print("HW SMOKE: PASS")

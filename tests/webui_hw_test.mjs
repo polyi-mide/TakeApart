@@ -226,6 +226,11 @@ async function main() {
   console.log("    net:", netName, "|", netHl.sel.slice(0, 80), "| hl:", netHl.hl);
   await shot("ui_hw_pcb_net.png");
 
+  console.log("[4b] audit tab explains schematic-only requirement on PCB");
+  await evaluate(`document.querySelector('#hwTabs button[data-hwtab="audit"]').click()`);
+  await waitFor(`document.querySelector('#hwPaneAudit').classList.contains('active') && document.querySelector('#hwAudit').textContent.includes('需要打开')`, 8000, "pcb audit hint");
+  console.log("    pcb audit hint ok");
+
   console.log("[5] open SchDoc via hardware workspace");
   await evaluate(`(() => {
     document.querySelector('#hwPath').value = ${JSON.stringify(SCH)};
@@ -257,6 +262,23 @@ async function main() {
   if (!schHl.sel.includes("Q3") || !schHl.hl) throw new Error("sch component highlight failed: " + JSON.stringify(schHl));
   console.log("    Q3:", schHl.sel.slice(0, 120), "| hl:", schHl.hl);
   await shot("ui_hw_sch.png");
+
+  console.log("[5a] schematic audit tab + report export");
+  await evaluate(`document.querySelector('#hwTabs button[data-hwtab="audit"]').click()`);
+  await waitFor(`document.querySelector('#hwPaneAudit').classList.contains('active') && (document.querySelector('#hwAuditSummary').textContent || '').includes('高危')`, 15000, "audit summary");
+  const audit = await evaluate(`({
+    summary: document.querySelector('#hwAuditSummary').textContent.trim(),
+    text: document.querySelector('#hwAudit').textContent.replace(/\\s+/g, ' ').trim().slice(0, 240),
+    exportBtn: !!document.querySelector('#btnHwAuditExport'),
+    refreshBtn: !!document.querySelector('#btnHwAuditRun')
+  })`);
+  console.log("    audit:", JSON.stringify(audit));
+  if (!audit.exportBtn || !audit.refreshBtn) throw new Error("audit controls missing");
+  if (!audit.summary.includes("网络")) throw new Error("audit summary unexpected: " + audit.summary);
+  const mdRes = await fetch(`http://127.0.0.1:8721/api/hw/audit.md`, { headers: { "X-TakeApart-Token": TOKEN } });
+  const mdText = await mdRes.text();
+  if (!mdRes.ok || !mdText.includes("原理图安全审查报告")) throw new Error("audit markdown export failed: " + mdRes.status);
+  console.log("    audit report chars:", mdText.length);
 
   console.log("[6] stats tab + MCP/REA card");
   await evaluate(`document.querySelector('#hwTabs button[data-hwtab="stats"]').click()`);

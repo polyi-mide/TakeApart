@@ -611,6 +611,12 @@ def analyze_debug(model):
         if net:
             pads_by_net.setdefault(net, []).append(p)
 
+    # 原理图/工程没有焊盘：用网表里的引脚（位号.引脚号）作为连接点
+    sch_pins = {}
+    for net in (model.get("sch_netlist") or {}).get("nets") or []:
+        for p in net.get("pins") or []:
+            sch_pins.setdefault(str(net.get("name") or ""), []).append(p)
+
     groups = {}
     for net in model.get("nets") or []:
         name = str(net.get("name") or "")
@@ -634,6 +640,14 @@ def analyze_debug(model):
                 "layer": layer_names.get(p.get("layer")) or ("Layer %s" % p.get("layer")),
                 "hole": round(float(p.get("hole") or 0), 3),
             })
+        if not pads_out:
+            for p in sch_pins.get(name, [])[:60]:
+                pads_out.append({
+                    "designator": p.get("designator") or "",
+                    "pad": p.get("pin") or "",
+                    "x": 0.0, "y": 0.0, "layer": "SCH", "hole": 0.0,
+                    "pin_name": p.get("name") or "",
+                })
         g["nets"][name] = pads_out
 
     buses = []
@@ -737,6 +751,7 @@ class HardwareEngine:
         self.error = ""
         self._lock = None
         self._debug_cache = None
+        self._audit_cache = None
 
     def reset(self):
         self.path = None
@@ -746,6 +761,7 @@ class HardwareEngine:
         self.svg_text = ""
         self.error = ""
         self._debug_cache = None
+        self._audit_cache = None
 
     def open(self, path):
         p = Path(str(path or "")).expanduser()
@@ -806,6 +822,12 @@ class HardwareEngine:
                 lid = p.get("layer")
                 if lid:
                     layer_counts[lid] = layer_counts.get(lid, 0) + 1
+        # 原理图/工程：网络计数来自网表的连接引脚数
+        for net in m.get("nets") or []:
+            if isinstance(net, dict) and net.get("count") is not None:
+                name = net.get("name") or ""
+                if name and name not in net_counts:
+                    net_counts[name] = int(net["count"])
         return {
             "open": True,
             "path": path,
@@ -850,6 +872,25 @@ class HardwareEngine:
         out["path"] = path
         out["name"] = os.path.basename(path)
         return out
+
+    def audit(self):
+        """原理图安全审查（基于网表与器件命名的规则式审查）；结果按当前文件缓存。"""
+        path = self.path
+        if not path:
+            raise RuntimeError("尚未打开硬件文件")
+        if not (self.model or {}).get("sch_netlist"):
+            raise RuntimeError("原理图审查需要打开 .SchDoc 或 .PrjPcb 工程（当前文件不是原理图）")
+        if self._audit_cache is None:
+            from . import hwaudit
+            self._audit_cache = hwaudit.audit_schematic(self.model)
+        out = dict(self._audit_cache)
+        out["path"] = path
+        out["name"] = os.path.basename(path)
+        return out
+
+    def audit_markdown(self):
+        from . import hwaudit
+        return hwaudit.render_report(self.audit())
 
     def bom_csv(self):
         """把已解析的元件导出为 CSV（UTF-8 BOM，Excel 可直接打开）。"""
@@ -1239,59 +1280,24 @@ class HardwareEngine:
     # ------------------------------------------------------------------ SCH
     def _load_sch(self, path, ole):
         warnings = []
-        records = []
-        try:
-            records = list(_sch_records(ole.openstream("FileHeader")))
-        except Exception:
-            records = []
-        if not records:
-            raise RuntimeError("SchDoc 缺少 FileHeader")
-        # 记录 0 是格式头，记录 1 是图纸对象；OWNERINDEX 直接对应记录下标
-        objs = []
-        for i, (typ, payload) in enumerate(records):
-            if i == 0:
-                objs.append(None)
-            else:
-                objs.append({"props": _sch_props(payload), "children": []})
-        sheet = objs[1] if len(objs) > 1 and objs[1] else None
-        sheet_props = sheet["props"] if sheet else {}
-        if sheet:
-            for i in range(2, len(objs)):
-                obj = objs[i]
-                # OWNERINDEX 以图纸为 0、跳过格式头，因此记录下标 = OWNERINDEX + 1
-                idx = _sint(obj["props"], "OWNERINDEX", -1) + 1
-                owner = objs[idx] if 0 <= idx < len(objs) and objs[idx] and objs[idx] is not obj else sheet
-                owner["children"].append(obj)
-        roots = [sheet] if sheet else []
-        if ole.exists("Additional"):
-            try:
-                add = []
-                for typ, payload in _sch_records(ole.openstream("Additional")):
-                    add.append({"props": _sch_props(payload), "children": []})
-                base = len(objs)
-                objs.extend(add)
-                for j, obj in enumerate(add):
-                    if "RECORD" not in obj["props"]:
-                        continue
-                    idx = _sint(obj["props"], "OWNERINDEX", -1) + 1
-                    owner = objs[idx] if 0 <= idx < len(objs) and objs[idx] and objs[idx] is not obj else sheet
-                    if owner:
-                        owner["children"].append(obj)
-            except Exception:
-                pass
+        data = _sch_sheet_data(path, ole)
+        sheet_props = data["sheet_props"]
         sheet_w, sheet_h = _sch_sheet_size(sheet_props)
-        components = _sch_components(roots)
-        wires, labels, texts = _sch_wires_labels(roots)
+        components = data["components"]
+        wires, labels, texts = data["wires"], data["labels"], data["texts"]
         bbox = _sch_bbox(components, wires, labels)
         preview = _extract_preview(ole)
         if preview is None:
             warnings.append("没有内嵌预览图，使用简化矢量图；复杂图形可能与 Altium 显示略有差异")
         svg = _render_sch(sheet_w, sheet_h, components, wires, labels, texts, sheet_props, bbox)
+        netlist = build_sch_netlist([data])
+        warnings.extend(netlist.get("warnings") or [])
+        nets = _nets_from_netlist(netlist)
         summary = {
             "type": "SCH",
             "sheet": "%s · %.3f × %.3f mm" % (_sp(sheet_props, "SHEETSTYLE", "?"), sheet_w, sheet_h),
             "components": len(components), "wires": len(wires),
-            "labels": len(labels),
+            "labels": len(labels), "nets": len(nets),
             "title": _sp(sheet_props, "TITLE", ""),
             "revision": _sp(sheet_props, "REVISION", ""),
             "file": os.path.basename(str(path)),
@@ -1300,12 +1306,14 @@ class HardwareEngine:
             {"id": 1, "name": "原理图", "kind": "overlay", "color": "#8fd3a6"},
         ]
         stats = {"components": len(components), "wires": len(wires),
-                 "labels": len(labels), "texts": len(texts)}
+                 "labels": len(labels), "texts": len(texts),
+                 "nets": len(nets), "pins": int((netlist.get("stats") or {}).get("pins") or 0)}
         return ({
             "kind": "sch", "summary": summary, "layers": layers,
-            "components": components, "nets": _sch_nets(labels),
+            "components": components, "nets": nets,
             "outline": bbox, "extents": _bbox_to_ext(bbox), "stats": stats,
             "warnings": warnings,
+            "sch_netlist": netlist, "sch_texts": _sch_audit_texts([data]),
         }, preview, svg)
 
 
@@ -1754,6 +1762,577 @@ def _sch_nets(labels):
     return [{"name": k, "count": v} for k, v in sorted(names.items(), key=lambda kv: (-kv[1], kv[0]))]
 
 
+# ------------------------------------------------------------------ 原理图连通性（网表）
+# 按几何坐标把导线、引脚连接点、网络标号、电源端口、端口、跨页连接器与 Sheet Entry 连成网表；
+# 再按 Altium 规则合并：网络标号同页同名、电源/跨页连接器全局同名、Sheet Symbol 的 Entry 对应子图同名 Port。
+_SCH_GRID = 0.01  # mm，坐标量化精度（Altium 原理图 1 单位 = 0.254 mm）
+_SCH_TOL = 0.03   # mm，点落在导线上的判定容差
+_SCH_MAX_NETS = 30000
+_SCH_MAX_PINS_PER_NET = 600
+_SCH_MAX_TOTAL_PINS = 200000  # 网表常驻内存的引脚条目总预算（pin_total 仍保留真实计数）
+
+
+class _UF:
+    """小型并查集（路径压缩）。"""
+
+    def __init__(self):
+        self.parent = {}
+
+    def find(self, a):
+        p = self.parent
+        if a not in p:
+            p[a] = a
+            return a
+        root = a
+        while p[root] != root:
+            root = p[root]
+        while p[a] != root:
+            p[a], a = root, p[a]
+        return root
+
+    def union(self, a, b):
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[rb] = ra
+        return ra
+
+
+def _pkey(x, y):
+    return (int(round(float(x) / _SCH_GRID)), int(round(float(y) / _SCH_GRID)))
+
+
+def _pt_seg_dist(px, py, x1, y1, x2, y2):
+    dx, dy = x2 - x1, y2 - y1
+    if dx == 0.0 and dy == 0.0:
+        return math.hypot(px - x1, py - y1)
+    t = ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)
+    t = max(0.0, min(1.0, t))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+class _SegGrid:
+    """导线段空间网格：让每个引脚/端点只检查附近几条导线，避免 O(点×线)。"""
+
+    CELL = 2.54
+
+    def __init__(self, segs, tol=_SCH_TOL):
+        self.segs = segs
+        self.tol = tol
+        self.cells = {}
+        for i, (x1, y1, x2, y2, _key) in enumerate(segs):
+            cx1 = int(math.floor((min(x1, x2) - tol) / self.CELL))
+            cx2 = int(math.floor((max(x1, x2) + tol) / self.CELL))
+            cy1 = int(math.floor((min(y1, y2) - tol) / self.CELL))
+            cy2 = int(math.floor((max(y1, y2) + tol) / self.CELL))
+            if (cx2 - cx1 + 1) * (cy2 - cy1 + 1) > 20000:
+                continue  # 异常超长线段不建索引（按设计不会出现）
+            for cx in range(cx1, cx2 + 1):
+                for cy in range(cy1, cy2 + 1):
+                    self.cells.setdefault((cx, cy), []).append(i)
+
+    def near(self, x, y):
+        cx = int(math.floor(x / self.CELL))
+        cy = int(math.floor(y / self.CELL))
+        seen = set()
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for i in self.cells.get((cx + dx, cy + dy), ()):
+                    if i in seen:
+                        continue
+                    seen.add(i)
+                    x1, y1, x2, y2, key = self.segs[i]
+                    if _pt_seg_dist(x, y, x1, y1, x2, y2) <= self.tol:
+                        yield key
+
+
+def _dedupe_names(names, limit=40):
+    out = []
+    for n in names or []:
+        s = str(n or "").strip()
+        if s and s not in out:
+            out.append(s)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _pin_sort_key(pin):
+    s = str(pin or "")
+    m = re.match(r"^(\D*)(\d+)(.*)$", s)
+    if m:
+        return (m.group(1), int(m.group(2)), m.group(3))
+    return (s, 0, "")
+
+
+def build_sch_netlist(sheets):
+    """从多页原理图提取结果构建整机网表。
+
+    sheets 每项字段：name、components（含 pins[{name,number,x,y}]）、wires[{points}]、
+    netlabels/power/ports/offsheet[{name,x,y}]、junctions/no_erc[(x,y)]、
+    sheet_symbols[{name,filename,entries[{name,x,y}]}]。
+    """
+    sheets = [s for s in (sheets or []) if isinstance(s, dict)]
+    names = [str(s.get("name") or ("Sheet%d" % (i + 1))) for i, s in enumerate(sheets)]
+    warnings = []
+    sheet_local = []      # 每页的本地网表（已按同页同名标签/端口/电源合并）
+    entry_maps = []       # 每页 (symbol_idx, entry_name_upper) -> 本地网下标
+
+    for si, sheet in enumerate(sheets):
+        uf = _UF()
+        segs = []
+        for w in sheet.get("wires") or []:
+            pts = w.get("points") or []
+            for i in range(len(pts) - 1):
+                x1, y1 = float(pts[i][0]), float(pts[i][1])
+                x2, y2 = float(pts[i + 1][0]), float(pts[i + 1][1])
+                ka, kb = _pkey(x1, y1), _pkey(x2, y2)
+                uf.union(ka, kb)
+                segs.append((x1, y1, x2, y2, ka))
+        grid = _SegGrid(segs)
+
+        attach = []  # (x, y, kind, payload)
+        for c in sheet.get("components") or []:
+            des = str(c.get("designator") or "")
+            for p in c.get("pins") or []:
+                # Altium 引脚 LOCATION 是靠近器件体的一端，电气连接点是 PINLENGTH 延伸后的 x2/y2
+                px = p.get("x2", p.get("x"))
+                py = p.get("y2", p.get("y"))
+                attach.append((float(px or 0), float(py or 0), "pin",
+                               {"designator": des, "pin": str(p.get("number") or ""),
+                                "name": str(p.get("name") or "")}))
+        for lab in sheet.get("netlabels") or []:
+            if lab.get("name"):
+                attach.append((float(lab.get("x") or 0), float(lab.get("y") or 0), "label", str(lab["name"])))
+        for pwr in sheet.get("power") or []:
+            if pwr.get("name"):
+                attach.append((float(pwr.get("x") or 0), float(pwr.get("y") or 0), "power", str(pwr["name"])))
+        for port in sheet.get("ports") or []:
+            if port.get("name"):
+                attach.append((float(port.get("x") or 0), float(port.get("y") or 0), "port", str(port["name"])))
+        for off in sheet.get("offsheet") or []:
+            if off.get("name"):
+                attach.append((float(off.get("x") or 0), float(off.get("y") or 0), "offsheet", str(off["name"])))
+        for j in sheet.get("junctions") or []:
+            attach.append((float(j[0]), float(j[1]), "junction", None))
+        for ne in sheet.get("no_erc") or []:
+            attach.append((float(ne[0]), float(ne[1]), "no_erc", None))
+        for sym_idx, sym in enumerate(sheet.get("sheet_symbols") or []):
+            for e in sym.get("entries") or []:
+                if e.get("name"):
+                    attach.append((float(e.get("x") or 0), float(e.get("y") or 0), "entry",
+                                   {"symbol": sym_idx, "name": str(e["name"])}))
+
+        # 附着点挂到所在导线；导线端点落在其他导线上也算连接（T 型连接）
+        for x, y, kind, payload in attach:
+            k = _pkey(x, y)
+            uf.find(k)
+            for seg_key in grid.near(x, y):
+                uf.union(k, seg_key)
+        for x1, y1, x2, y2, ka in segs:
+            for seg_key in grid.near(x1, y1):
+                uf.union(ka, seg_key)
+            for seg_key in grid.near(x2, y2):
+                uf.union(ka, seg_key)
+
+        clusters = {}
+
+        def cluster(k):
+            r = uf.find(k)
+            return clusters.setdefault(r, {"pins": [], "labels": [], "power": [], "ports": [],
+                                           "offsheet": [], "entries": [], "no_erc": False})
+
+        for x, y, kind, payload in attach:
+            c = cluster(_pkey(x, y))
+            if kind == "pin":
+                c["pins"].append(dict(payload, sheet=names[si]))
+            elif kind == "label":
+                c["labels"].append(payload)
+            elif kind == "power":
+                c["power"].append(payload)
+            elif kind == "port":
+                c["ports"].append(payload)
+            elif kind == "offsheet":
+                c["offsheet"].append(payload)
+            elif kind == "entry":
+                c["entries"].append(payload)
+            elif kind == "no_erc":
+                c["no_erc"] = True
+
+        # 同页内：同名网络标号 / 端口 / 电源 / 跨页连接器 / Sheet Entry 视为同一网络
+        # （Altium 按网络名连接；不同页的局部网络要到全局阶段再区分）
+        uf2 = _UF()
+        owner = {}
+        for r, c in clusters.items():
+            uf2.find(r)
+            names_here = list(c["labels"]) + list(c["power"]) + list(c["ports"]) + list(c["offsheet"]) \
+                + [str(e.get("name") or "") for e in c["entries"] if e.get("name")]
+            for name in names_here:
+                key = name.upper()
+                if key in owner:
+                    uf2.union(r, owner[key])
+                else:
+                    owner[key] = r
+        local_nets = []
+        root_to_local = {}
+        entry_map = {}
+        for r, c in clusters.items():
+            gr = uf2.find(r)
+            li = root_to_local.get(gr)
+            if li is None:
+                li = len(local_nets)
+                root_to_local[gr] = li
+                local_nets.append({"pins": [], "labels": [], "power": [], "ports": [],
+                                   "offsheet": [], "entries": [], "no_erc": False})
+            ln = local_nets[li]
+            ln["pins"].extend(c["pins"])
+            ln["labels"].extend(c["labels"])
+            ln["power"].extend(c["power"])
+            ln["ports"].extend(c["ports"])
+            ln["offsheet"].extend(c["offsheet"])
+            ln["no_erc"] = ln["no_erc"] or c["no_erc"]
+            for e in c["entries"]:
+                ln["entries"].append(str(e["name"]))
+                entry_map[(e["symbol"], str(e["name"]).upper())] = li
+        sheet_local.append(local_nets)
+        entry_maps.append(entry_map)
+
+    guf = _UF()
+
+    def gnode(si, li):
+        return (si, li)
+
+    # 电源端口与跨页连接器：全工程同名相连
+    for kind in ("power", "offsheet"):
+        owner = {}
+        for si, local_nets in enumerate(sheet_local):
+            for li, ln in enumerate(local_nets):
+                for name in ln[kind]:
+                    key = name.upper()
+                    if key in owner:
+                        guf.union(gnode(si, li), owner[key])
+                    else:
+                        owner[key] = gnode(si, li)
+
+    # 平坦设计（工程里没有 Sheet Symbol）：网络标号跨页同名相连
+    has_hierarchy = any(sheet.get("sheet_symbols") for sheet in sheets)
+    if not has_hierarchy:
+        owner = {}
+        for si, local_nets in enumerate(sheet_local):
+            for li, ln in enumerate(local_nets):
+                for name in ln["labels"]:
+                    key = name.upper()
+                    if key in owner:
+                        guf.union(gnode(si, li), owner[key])
+                    else:
+                        owner[key] = gnode(si, li)
+
+    # 层次连接：父页 Sheet Symbol 的 Sheet Entry ↔ 子页同名 Port
+    by_base = {}
+    for si, name in enumerate(names):
+        by_base.setdefault(os.path.basename(name.replace("\\", "/")).lower(), []).append(si)
+    for si, sheet in enumerate(sheets):
+        for sym_idx, sym in enumerate(sheet.get("sheet_symbols") or []):
+            fn = str(sym.get("filename") or "").strip()
+            child = None
+            if fn:
+                base = os.path.basename(fn.replace("\\", "/")).lower()
+                cands = by_base.get(base) or []
+                if cands:
+                    child = cands[0]
+            if child is None:
+                sn = os.path.basename(str(sym.get("name") or "")).lower()
+                for ci, cname in enumerate(names):
+                    cbase = os.path.splitext(os.path.basename(cname))[0].lower()
+                    if sn and (cbase == sn or cname.lower() == sn):
+                        child = ci
+                        break
+            if child is None:
+                if fn:
+                    warnings.append("Sheet Symbol %s 引用的子图 %s 未找到" % (sym.get("name") or sym_idx, fn))
+                continue
+            for e in sym.get("entries") or []:
+                ename = str(e.get("name") or "").upper()
+                if not ename:
+                    continue
+                parent_li = entry_maps[si].get((sym_idx, ename))
+                if parent_li is None:
+                    continue
+                for cli, cln in enumerate(sheet_local[child]):
+                    if any(str(p).upper() == ename for p in cln["ports"]):
+                        guf.union(gnode(si, parent_li), gnode(child, cli))
+
+    groups = {}
+    for si, local_nets in enumerate(sheet_local):
+        for li, ln in enumerate(local_nets):
+            root = guf.find(gnode(si, li))
+            g = groups.setdefault(root, {"pins": [], "labels": [], "power": [], "ports": [],
+                                         "offsheet": [], "entries": [], "no_erc": False,
+                                         "sheets": set()})
+            g["pins"].extend(ln["pins"])
+            g["labels"].extend(ln["labels"])
+            g["power"].extend(ln["power"])
+            g["ports"].extend(ln["ports"])
+            g["offsheet"].extend(ln["offsheet"])
+            g["entries"].extend(ln["entries"])
+            g["no_erc"] = g["no_erc"] or ln["no_erc"]
+            if ln["pins"] or ln["labels"] or ln["power"] or ln["ports"] or ln["offsheet"] or ln["entries"]:
+                g["sheets"].add(names[si])
+
+    nets = []
+    pin_budget = _SCH_MAX_TOTAL_PINS
+    for idx, g in enumerate(groups.values()):
+        seen = set()
+        pins = []
+        for p in g["pins"]:
+            k = (p.get("designator"), p.get("pin"), p.get("sheet"))
+            if k in seen:
+                continue
+            seen.add(k)
+            pins.append(p)
+        pins.sort(key=lambda p: (str(p.get("designator") or ""), _pin_sort_key(p.get("pin"))))
+        stored = pins[:_SCH_MAX_PINS_PER_NET]
+        if pin_budget > 0:
+            stored = stored[:pin_budget]
+            pin_budget -= len(stored)
+        else:
+            stored = []
+        power_names = _dedupe_names(g["power"])
+        label_names = _dedupe_names(g["labels"])
+        port_names = _dedupe_names(g["ports"])
+        entry_names = _dedupe_names(g["entries"])
+        off_names = _dedupe_names(g["offsheet"])
+        name = ""
+        for cand in (power_names, label_names, port_names, entry_names, off_names):
+            if cand:
+                name = cand[0]
+                break
+        if not name:
+            name = "N$%d" % (idx + 1)
+        aliases = []
+        for arr in (power_names, label_names, port_names, entry_names, off_names):
+            for n in arr:
+                if n not in aliases:
+                    aliases.append(n)
+        nets.append({
+            "name": name,
+            "pins": stored,
+            "pin_total": len(pins),
+            "aliases": aliases[:40],
+            "power": bool(power_names),
+            "power_names": power_names[:20],
+            "sheets": sorted(x for x in g["sheets"] if x)[:40],
+            "no_erc": bool(g["no_erc"]),
+        })
+    # 不同页的局部网络（同名网络标号但不相连）显示名去重，原名称保留在 aliases 里
+    used = {}
+    for net in nets:
+        base = net["name"]
+        n = used.get(base, 0)
+        used[base] = n + 1
+        if n:
+            net["name"] = "%s#%d" % (base, n + 1)
+    nets.sort(key=lambda n: (0 if n["power"] else 1, n["name"].upper()))
+    if len(nets) > _SCH_MAX_NETS:
+        warnings.append("网络数量超过上限 %d，仅保留前 %d 个" % (_SCH_MAX_NETS, _SCH_MAX_NETS))
+        nets = nets[:_SCH_MAX_NETS]
+    total_pins = sum(int(n.get("pin_total") or 0) for n in nets)
+    stats = {
+        "sheets": len(sheets),
+        "nets": len(nets),
+        "pins": total_pins,
+        "power_nets": sum(1 for n in nets if n.get("power")),
+        "labeled": sum(1 for n in nets if len(n.get("aliases") or []) > 0),
+        "unconnected_pins": sum(1 for n in nets if (n.get("pin_total") or 0) <= 1
+                                and not (n.get("aliases") or n.get("power"))),
+    }
+    return {"sheets": names, "nets": nets, "stats": stats, "warnings": warnings}
+
+
+def _nets_from_netlist(netlist):
+    """把网表压成前端/状态接口用的轻量网络列表（名称 + 连接引脚数）。"""
+    out = []
+    for n in (netlist or {}).get("nets") or []:
+        out.append({"name": n.get("name") or "",
+                    "count": int(n.get("pin_total") or len(n.get("pins") or []))})
+    return out
+
+
+def _sch_tree(ole):
+    """读取 SchDoc 的 FileHeader/Additional，按 OWNERINDEX 还原对象树。"""
+    records = []
+    try:
+        records = list(_sch_records(ole.openstream("FileHeader")))
+    except Exception:
+        records = []
+    if not records:
+        raise RuntimeError("SchDoc 缺少 FileHeader")
+    # 记录 0 是格式头，记录 1 是图纸对象；OWNERINDEX 直接对应记录下标
+    objs = []
+    for i, (typ, payload) in enumerate(records):
+        if i == 0:
+            objs.append(None)
+        else:
+            objs.append({"props": _sch_props(payload), "children": []})
+    sheet = objs[1] if len(objs) > 1 and objs[1] else None
+    sheet_props = sheet["props"] if sheet else {}
+    if sheet:
+        for i in range(2, len(objs)):
+            obj = objs[i]
+            # OWNERINDEX 以图纸为 0、跳过格式头，因此记录下标 = OWNERINDEX + 1
+            idx = _sint(obj["props"], "OWNERINDEX", -1) + 1
+            owner = objs[idx] if 0 <= idx < len(objs) and objs[idx] and objs[idx] is not obj else sheet
+            owner["children"].append(obj)
+    roots = [sheet] if sheet else []
+    if ole.exists("Additional"):
+        try:
+            add = []
+            for typ, payload in _sch_records(ole.openstream("Additional")):
+                add.append({"props": _sch_props(payload), "children": []})
+            objs.extend(add)
+            for j, obj in enumerate(add):
+                if "RECORD" not in obj["props"]:
+                    continue
+                idx = _sint(obj["props"], "OWNERINDEX", -1) + 1
+                owner = objs[idx] if 0 <= idx < len(objs) and objs[idx] and objs[idx] is not obj else sheet
+                if owner:
+                    owner["children"].append(obj)
+        except Exception:
+            pass
+    return sheet_props, roots
+
+
+def _sch_connectivity(roots):
+    """提取连通性图元：导线、网络标号、电源端口、端口、跨页连接器、节点、No ERC、层次图符。"""
+    out = {"netlabels": [], "power": [], "ports": [], "offsheet": [], "junctions": [],
+           "no_erc": [], "sheet_symbols": [], "text_values": [], "params": []}
+    seen_entries = set()
+    for obj in _walk(roots):
+        p = obj["props"]
+        rec = _sint(p, "RECORD", -1)
+        if rec in (25, 4):
+            name = _sp(p, "TEXT") or _sp(p, "NAME")
+            if name:
+                out["netlabels"].append({"name": name,
+                                         "x": _sxy(p, "LOCATION.X", "LOCATION.X_FRAC"),
+                                         "y": _sxy(p, "LOCATION.Y", "LOCATION.Y_FRAC")})
+        elif rec == 17:
+            name = _sp(p, "TEXT") or _sp(p, "NAME")
+            if name:
+                out["power"].append({"name": name,
+                                     "x": _sxy(p, "LOCATION.X", "LOCATION.X_FRAC"),
+                                     "y": _sxy(p, "LOCATION.Y", "LOCATION.Y_FRAC")})
+        elif rec == 18:
+            name = _sp(p, "NAME") or _sp(p, "TEXT")
+            if name:
+                out["ports"].append({"name": name,
+                                     "x": _sxy(p, "LOCATION.X", "LOCATION.X_FRAC"),
+                                     "y": _sxy(p, "LOCATION.Y", "LOCATION.Y_FRAC")})
+        elif rec == 19:
+            name = _sp(p, "TEXT") or _sp(p, "NAME")
+            if name:
+                out["offsheet"].append({"name": name,
+                                        "x": _sxy(p, "LOCATION.X", "LOCATION.X_FRAC"),
+                                        "y": _sxy(p, "LOCATION.Y", "LOCATION.Y_FRAC")})
+        elif rec == 29:
+            out["junctions"].append((_sxy(p, "LOCATION.X", "LOCATION.X_FRAC"),
+                                     _sxy(p, "LOCATION.Y", "LOCATION.Y_FRAC")))
+        elif rec == 22:
+            out["no_erc"].append((_sxy(p, "LOCATION.X", "LOCATION.X_FRAC"),
+                                  _sxy(p, "LOCATION.Y", "LOCATION.Y_FRAC")))
+        elif rec == 15:
+            x = _sxy(p, "LOCATION.X", "LOCATION.X_FRAC")
+            y = _sxy(p, "LOCATION.Y", "LOCATION.Y_FRAC")
+            w = _sxy(p, "XSIZE", "XSIZE_FRAC")
+            h = _sxy(p, "YSIZE", "YSIZE_FRAC")
+            sym = {"name": _sp(p, "SHEETNAME") or _sp(p, "NAME") or "",
+                   "filename": _sp(p, "FILENAME") or _sp(p, "FILESHEETNAME") or _sp(p, "FILE") or "",
+                   "x1": min(x, x + w), "y1": min(y, y + h),
+                   "x2": max(x, x + w), "y2": max(y, y + h), "entries": []}
+            for child in _walk(obj.get("children") or []):
+                cp = child["props"]
+                if _sint(cp, "RECORD", -1) == 16:
+                    en = _sp(cp, "NAME") or _sp(cp, "TEXT")
+                    if en:
+                        ex = _sxy(cp, "LOCATION.X", "LOCATION.X_FRAC")
+                        ey = _sxy(cp, "LOCATION.Y", "LOCATION.Y_FRAC")
+                        sym["entries"].append({"name": en, "x": ex, "y": ey})
+                        seen_entries.add((round(ex, 3), round(ey, 3)))
+            out["sheet_symbols"].append(sym)
+        elif rec == 8:
+            t = _sp(p, "TEXT")
+            if t:
+                out["text_values"].append(t)
+        elif rec == 41:
+            name = _sp(p, "NAME")
+            text = _sp(p, "TEXT") or _sp(p, "VALUE")
+            if text and name:
+                out["params"].append({"name": name, "text": text})
+    # 个别导出工具不会把 Sheet Entry 挂在 Sheet Symbol 下：按几何位置（落在图符边框附近）补挂
+    for obj in _walk(roots):
+        p = obj["props"]
+        if _sint(p, "RECORD", -1) != 16:
+            continue
+        ex = _sxy(p, "LOCATION.X", "LOCATION.X_FRAC")
+        ey = _sxy(p, "LOCATION.Y", "LOCATION.Y_FRAC")
+        if (round(ex, 3), round(ey, 3)) in seen_entries:
+            continue
+        en = _sp(p, "NAME") or _sp(p, "TEXT")
+        if not en:
+            continue
+        best, best_d = None, 1e9
+        for sym in out["sheet_symbols"]:
+            if sym["x1"] - 1.5 <= ex <= sym["x2"] + 1.5 and sym["y1"] - 1.5 <= ey <= sym["y2"] + 1.5:
+                d = min(abs(ex - sym["x1"]), abs(ex - sym["x2"]),
+                        abs(ey - sym["y1"]), abs(ey - sym["y2"]))
+                if d < best_d:
+                    best, best_d = sym, d
+        if best is not None:
+            best["entries"].append({"name": en, "x": ex, "y": ey})
+            seen_entries.add((round(ex, 3), round(ey, 3)))
+    return out
+
+
+def _sch_sheet_data(path, ole):
+    """解析一页原理图：渲染数据 + 连通性图元。"""
+    sheet_props, roots = _sch_tree(ole)
+    components = _sch_components(roots)
+    wires, labels, texts = _sch_wires_labels(roots)
+    conn = _sch_connectivity(roots)
+    data = {"name": os.path.basename(str(path)), "sheet_props": sheet_props,
+            "components": components, "wires": wires, "labels": labels, "texts": texts}
+    data.update(conn)
+    return data
+
+
+_SENSITIVE_PARAM_RE = re.compile(
+    r"(?i)(pass|pwd|secret|key|token|psk|ssid|wifi|user|login|cred|serial|\bsn\b|mac|密码|口令|密钥)")
+
+
+def _sch_audit_texts(sheets):
+    """收集供安全审查扫描的文本：图纸文本、敏感参数、元件型号/注释。"""
+    out = []
+    for s in sheets:
+        name = s.get("name") or ""
+        for t in s.get("text_values") or []:
+            t = str(t or "").strip()
+            if t:
+                out.append({"sheet": name, "text": t})
+        for par in s.get("params") or []:
+            pn = str(par.get("name") or "")
+            pt = str(par.get("text") or "").strip()
+            if pt and pn and _SENSITIVE_PARAM_RE.search(pn) and pn.lower() not in ("currenttime", "currentdate"):
+                out.append({"sheet": name, "text": "%s=%s" % (pn, pt)})
+        for c in s.get("components") or []:
+            des = str(c.get("designator") or "")
+            for field in ("comment", "pattern"):
+                val = str(c.get(field) or "").strip()
+                if val:
+                    out.append({"sheet": name, "text": ("%s %s=%s" % (des, field, val)) if des else val})
+        if len(out) >= 4000:
+            break
+    return out[:4000]
+
+
 def _render_sch(w, h, components, wires, labels, texts, sheet_props, bbox=None):
     if bbox and bbox.get("x2", 0) > bbox.get("x1", 0) and bbox.get("y2", 0) > bbox.get("y1", 0):
         x1, y1, x2, y2 = bbox["x1"], bbox["y1"], bbox["x2"], bbox["y2"]
@@ -1872,19 +2451,81 @@ def _load_project_impl(path):
                     if p.suffix.lower() in (".schdoc", ".pcbdoc", ".pcblib", ".schlib")]
         except OSError:
             docs = []
-    model = {
-        "kind": "project", "summary": {"type": "PROJECT", "documents": len(docs)},
-        "layers": [], "components": [], "nets": [], "outline": [],
-        "extents": {"x1": 0, "y1": 0, "x2": 1, "y2": 1},
-        "stats": {"documents": len(docs)}, "warnings": [],
-        "documents": docs,
+    warnings = []
+    parsed = []
+    for rel in docs:
+        if not rel.lower().endswith(".schdoc"):
+            continue
+        p = base / rel.replace("\\", "/")
+        if not p.is_file():
+            # 工程里常见相对路径大小写/子目录差异：按文件名在工程目录下兜底查找
+            want = os.path.basename(rel.replace("\\", "/")).lower()
+            try:
+                cand = [q for q in base.iterdir() if q.is_file() and q.name.lower() == want]
+            except OSError:
+                cand = []
+            if not cand:
+                warnings.append("工程引用的原理图不存在：%s" % rel)
+                continue
+            p = cand[0]
+        try:
+            ole = OleFileIO(str(p))
+            try:
+                parsed.append(_sch_sheet_data(p, ole))
+            finally:
+                try:
+                    ole.close()
+                except Exception:
+                    pass
+        except Exception as e:
+            warnings.append("解析 %s 失败：%s" % (rel, e))
+    netlist = build_sch_netlist(parsed) if parsed else {"sheets": [], "nets": [], "stats": {}, "warnings": []}
+    warnings.extend(netlist.get("warnings") or [])
+    components = []
+    for s in parsed:
+        sname = s.get("name") or ""
+        for c in s.get("components") or []:
+            cc = dict(c)
+            cc["sheet"] = sname
+            components.append(cc)
+    nets = _nets_from_netlist(netlist)
+    stats = {
+        "documents": len(docs), "sheets": len(parsed),
+        "components": len(components), "nets": len(nets),
+        "pins": int((netlist.get("stats") or {}).get("pins") or 0),
+        "wires": sum(len(s.get("wires") or []) for s in parsed),
+        "labels": sum(len(s.get("labels") or []) for s in parsed),
     }
-    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 300" data-coord="none">'
-           '<rect width="800" height="300" fill="#0e1417"/>'
-           '<text x="30" y="50" fill="#e8d96a" font-family="Consolas" font-size="24">Altium 工程</text>'
-           '<text x="30" y="90" fill="#8fd3a6" font-family="Consolas" font-size="14">'
-           + _esc(", ".join(docs) or "工程中没有找到原理图/PCB 文档") + '</text></svg>')
-    return model, None, svg
+    summary = {
+        "type": "PROJECT", "documents": len(docs), "sheets": len(parsed),
+        "components": len(components), "nets": len(nets),
+    }
+    model = {
+        "kind": "project", "summary": summary,
+        "layers": [], "components": components, "nets": nets, "outline": [],
+        "extents": {"x1": 0, "y1": 0, "x2": 1, "y2": 1},
+        "stats": stats, "warnings": warnings, "documents": docs,
+        "sch_netlist": netlist, "sch_texts": _sch_audit_texts(parsed),
+    }
+    rows = []
+    for s in parsed:
+        rows.append("%s · 器件 %d · 导线 %d · 标签 %d" % (
+            s.get("name") or "?", len(s.get("components") or []),
+            len(s.get("wires") or []), len(s.get("labels") or [])))
+    if not rows:
+        rows = list(docs) or ["工程中没有找到原理图/PCB 文档"]
+    h = 110 + 22 * min(len(rows), 24)
+    parts = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 %d" data-coord="none">' % h,
+             '<rect width="800" height="%d" fill="#0e1417"/>' % h,
+             '<text x="30" y="48" fill="#e8d96a" font-family="Consolas" font-size="24">Altium 工程</text>',
+             '<text x="30" y="78" fill="#9fb7a8" font-family="Consolas" font-size="13">'
+             + _esc("%d 个文档 · %d 页原理图 · %d 个器件 · %d 个网络" % (
+                 len(docs), len(parsed), len(components), len(nets))) + '</text>']
+    for i, row in enumerate(rows[:24]):
+        parts.append('<text x="30" y="%d" fill="#8fd3a6" font-family="Consolas" font-size="13">%s</text>'
+                     % (106 + i * 22, _esc(row)))
+    parts.append('</svg>')
+    return model, None, "".join(parts)
 
 
 HardwareEngine._load_project = lambda self, path: _load_project_impl(path)
