@@ -38,7 +38,7 @@ jobs:
 
       - name: Syntax check (Python + JS)
         run: |
-          python -m py_compile takeapart/server.py takeapart/agent.py takeapart/fwhealth.py takeapart/session_auth.py takeapart/secretstore.py takeapart/desktop.py run.py
+          python -m py_compile takeapart/server.py takeapart/agent.py takeapart/emulator.py takeapart/projects.py takeapart/fwhealth.py takeapart/session_auth.py takeapart/secretstore.py takeapart/desktop.py run.py
           node --check web/js/app.js
 
       - name: Agent eval selftest (scoring harness, no LLM)
@@ -46,6 +46,15 @@ jobs:
 
       - name: Hardware smoke (offline Altium engine)
         run: python tests/smoke_hw.py
+
+      - name: Emulator smoke (ELF arch mapping + safe errors, no qemu needed)
+        run: python tests/smoke_emu.py
+
+      - name: Device project store smoke
+        run: python tests/smoke_projects.py
+
+      - name: Memory regression (caps + polling soak)
+        run: python tests/smoke_memory.py
 
       - name: MCP smoke (mock stdio server)
         run: python tests/smoke_mcp.py

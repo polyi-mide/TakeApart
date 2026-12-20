@@ -69,6 +69,7 @@ const edge = spawn(EDGE, [
   `--remote-debugging-port=${PORT}`,
   `--user-data-dir=${PROFILE}`,
   "--window-size=1600,1000",
+  "--enable-precise-memory-info",
   "--disable-features=CalculateNativeWinOcclusion",
   "--disable-backgrounding-occluded-windows",
   "--no-first-run",
@@ -169,6 +170,21 @@ async function main() {
   console.log("[1b] token stripped from URL:", locSearch);
   await shot("ui_welcome.png");
   console.log("[1] welcome page ok, title:", await evaluate("document.title"));
+
+  console.log("[1c] device project panel");
+  await evaluate("document.querySelector('#btnProj').click()");
+  await waitFor(`!document.querySelector('#projModal').classList.contains('hidden')`, 5000, "project modal");
+  await waitFor(`document.querySelector('#projStatus').textContent.trim().length > 0`, 8000, "project status");
+  const proj = await evaluate(`({
+    name: !!document.querySelector('#projName'),
+    board: !!document.querySelector('#btnProjBoard'),
+    rootfs: !!document.querySelector('#btnProjRootfs'),
+    targets: !!document.querySelector('#btnProjTarget'),
+    status: document.querySelector('#projStatus').textContent.replace(/\\s+/g, ' ').trim()
+  })`);
+  console.log("    project panel:", JSON.stringify(proj));
+  if (!proj.name || !proj.board || !proj.rootfs || !proj.targets) throw new Error("project panel incomplete");
+  await evaluate(`document.querySelector('#projModal [data-close="projModal"]').click()`);
 
   console.log("[2] open sample");
   await evaluate(`(() => {
@@ -297,6 +313,18 @@ async function main() {
   await waitFor(`document.querySelectorAll('#bpList .bpitem').length > 0 && document.querySelectorAll('#bpList .bpitem .bpkind').length > 0`, 20000, "breakpoint + watchpoint rows");
   console.log("    bps:", await evaluate(`[...document.querySelectorAll('#bpList .bpitem')].map((e) => e.textContent.replace(/\\s+/g, ' ').trim().slice(0, 60))`));
   await shot("ui_debug.png");
+
+  console.log("[5a] emulator panel (qemu-user)");
+  await waitFor(`document.querySelector('#emuHint').textContent.trim().length > 0`, 15000, "emulator status");
+  const emu = await evaluate(`({
+    chip: document.querySelector('#emuChip').textContent.trim(),
+    hint: document.querySelector('#emuHint').textContent.replace(/\\s+/g, ' ').trim().slice(0, 140),
+    options: document.querySelectorAll('#emuQemu option').length,
+    buttons: ['btnEmuStart', 'btnEmuConnect', 'btnEmuStop'].every((id) => !!document.getElementById(id))
+  })`);
+  console.log("    emulator:", JSON.stringify(emu));
+  if (!emu.buttons) throw new Error("emulator controls missing");
+  if (!emu.hint) throw new Error("emulator hint empty");
 
   console.log("[5b] condition editor survives debug polling");
   const editOpen = await evaluate(`(() => {
@@ -488,6 +516,32 @@ async function main() {
   const thinkGone = await evaluate("!document.querySelector('#agThink')");
   if (!thinkGone) throw new Error("thinking indicator not removed when idle");
   console.log("    human summary / tool label / step animation ok");
+
+  console.log("[9] chat DOM cap + workspace switching");
+  const dom = await evaluate(`(() => {
+    const box = document.querySelector('#agChat');
+    const before = box.children.length;
+    for (let i = 0; i < 700; i++) {
+      agAppend({ kind: i % 3 === 0 ? 'assistant' : 'tool', name: 'recon', ok: true,
+                 dur: 0.1, ts: '12:00:00', args: { path: 'a' }, text: 'x'.repeat(2000) });
+    }
+    const after = box.children.length;
+    agClearChat(false);
+    return { before, after };
+  })()`);
+  if (dom.after > 300) throw new Error("chat DOM not capped: " + JSON.stringify(dom));
+  const buttons = await evaluate(`[...document.querySelectorAll('#wsbar button')].map((b) => b.dataset.ws)`);
+  for (let round = 0; round < 3; round++) {
+    for (const ws of buttons) {
+      await evaluate(`setWorkspace(${JSON.stringify(ws)})`);
+      await sleep(80);
+    }
+  }
+  await evaluate("setWorkspace('agent')");
+  await send("HeapProfiler.collectGarbage");
+  const heapMB = await evaluate("performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : 0");
+  if (heapMB > 220) throw new Error("JS heap too large after GC: " + heapMB + " MB");
+  console.log("    chat nodes:", JSON.stringify(dom), "| workspaces:", buttons.length, "| heap:", heapMB, "MB");
 
   console.log("[8] errors:", errors.length ? errors : "none");
   if (errors.length) throw new Error("page errors detected");

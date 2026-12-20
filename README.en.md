@@ -57,6 +57,9 @@ Hardware screenshots use test fixtures from the open-source [altium2kicad](https
 - Byte patching (in-memory database or a `.patched` copy with read-back verification).
 - Export current disassembly / decompilation / pseudo-C / hex, or **export all functions as one `.c` file** into `data/exports/`.
 
+**Device projects**
+- The top-bar **工程** dialog stores one device per `data/projects/<id>.json` — board file, firmware, extracted rootfs directories, analysis targets and notes. Selecting a project fills those paths into the hardware / firmware / static workspaces; files are only referenced, never copied or uploaded.
+
 **Dynamic debugging**
 - Load → run (auto-breaks at `main`, or at the entry point when symbols are stripped) → pause / step into / over / out / stop.
 - Registers (double-click to edit), call stack, stack dump, breakpoints (conditions, ignore count, enable/disable), watchpoints, memory read/write, expression evaluation, threads, modules, console.
@@ -64,6 +67,7 @@ Hardware screenshots use test fixtures from the open-source [altium2kicad](https
 - Automatic static↔runtime delta calculation; F9 breakpoints in the disassembly use runtime addresses; "sync instruction" jumps back to the static view.
 - **stdin file redirection** for interactive crackmes such as `samples/keygenme.exe` (launch suspended + attach; see Chinese README for details).
 - Remote debugging via `target remote host:port` (pwn / gdbserver / WSL).
+- **Firmware emulation (qemu-user)**: the debug page detects local `qemu-*` binaries (from `PATH` or `vendor/qemu/`), launches `qemu-* -g <port> <elf>` for an ELF unpacked from firmware, and connects/runs it through the existing remote GDB path. Nothing is downloaded or bundled; for ARM/MIPS put `gdb-multiarch.exe` in `vendor/gdb/` and it is preferred automatically.
 
 **Firmware / IoT**
 - Firmware scan identifies gzip / xz / bzip2 / zstd / lz4 / SquashFS / cramfs / JFFS2 / UBI / cpio / tar / ext / FAT / uImage / DTB / Android boot / TRX / ELF / PE with offset, size and entropy. Deep scan uses a bundled binwalk 2.4.3 magic database (470 signatures).
@@ -137,6 +141,27 @@ vendor/
 - **Resource use and cleanup on exit**: the main process joins a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) at startup. Closing the window / Ctrl+C runs a bounded shutdown (agent, local LLM, GDB + debuggee, MCP, debug decompiler, Ghidra worker in parallel, ~9 s cap); even on crash or a forced kill from Task Manager the kernel terminates every child (Ghidra worker + JVM, gdb and the debuggee, llama-server, MCP node trees, Edge window, conhost) when the job handle closes.
 - **JVM heap cap**: the static-analysis worker's JVM defaults to `-Xmx2g` (matching Ghidra's `analyzeHeadless` default); without it JPype caps the heap at 25% of physical RAM (~8 GB per worker on a 32 GB machine). Override with the `TAKEAPART_JVM_XMX` environment variable (e.g. `4g`) for large samples.
 - **Temp files and project dirs**: stdin-debug output temp files and GDB temp copies are deleted at session end/exit; `data/db/projects/p<pid>_*` is removed on project close, worker exit or server shutdown; leftovers from a previous crash (`takeapart_out_*`, dead-pid project dirs) are cleaned on the next start / next sample open.
+- **Long-running memory bounds**: the UI polls state every 900 ms, and every growing structure has a hard cap — 160 chat messages (evicted by whole user turns), 400 events, a 12 MiB tool-result cache (single results over 2 MiB are not cached), and at most 300 DOM nodes in the chat pane. Closing the static target also frees the agent's function/string caches. DPAPI is bound once at import, so polling does not create DLL/structure objects repeatedly.
+- **Memory regression**: `tests/smoke_memory.py` checks those caps, then starts a server and soaks 120 rounds × 9 endpoints plus repeated firmware scans, failing when RSS grows past a threshold (Windows; also run in CI).
+
+## Project layout
+
+```
+TakeApart/
+├─ TakeApart.exe            # native launcher built from launcher/TakeApart.c (Releases; not in git)
+├─ start.bat / run.py       # fallback launcher / browser-mode launcher
+├─ vendor/                  # bundled runtimes (ghidra, jdk, python, gdb, node, lib)
+├─ takeapart/               # desktop.py, server.py, ghidra_worker.py, static_engine.py, gdb_engine.py,
+│                           # emulator.py, agent.py, local_llm.py, hardware.py, modelfmt.py, firmware.py,
+│                           # rootfs.py, fwhealth.py, projects.py, mcp_client.py, pseudoc.py, secretstore.py
+├─ web/                     # index.html, css/style.css, js/app.js + js/model.js
+├─ data/                    # runtime only (gitignored): config.json, projects/, db/, fw/, reports/, agent_sessions/, session.token
+├─ samples/                 # keygenme.exe / sleepy.exe / injection_notice.bin fixtures
+├─ tests/                   # smoke tests (static/debug/API/firmware/rootfs/hardware/emulator/projects/MCP/agent/security/memory/UI)
+├─ scripts/                 # fetch-ghidra / fetch-llm / fetch-rea / verify-portable
+├─ docs/                    # README screenshots generated by the UI test
+└─ build.ps1                # portable package build + verification
+```
 
 ## Portable distribution
 
@@ -183,6 +208,9 @@ vendor\python\python.exe tests\smoke_rootfs.py    :: synthetic SquashFS (LE/BE) 
 vendor\python\python.exe tests\fw_real_compare.py :: optional: set TAKEAPART_FW_SAMPLES and TAKEAPART_7Z to compare 1-3 real firmware extractions against 7-Zip file lists/sizes
 vendor\python\python.exe tests\smoke_security.py  :: self-hosted server: token policy/Host checks, DPAPI + decrypt-failure prompt, gdb_cmd trusted dir, confirm_writes ack, argv exec, prompt-injection tags, dbg_eval side-effect approval, path allowlist + approval memory, transcript cleanup
 vendor\python\python.exe tests\smoke_hw.py        :: Altium SchDoc/PcbDoc/PcbLib offline parsing + SVG + BOM export + debug-interface detection (skips missing fixtures)
+vendor\python\python.exe tests\smoke_emu.py       :: qemu-user integration: ELF→qemu/gdb arch mapping + safe error paths (non-ELF, arbitrary exe, privileged port, missing sysroot); no qemu required
+vendor\python\python.exe tests\smoke_projects.py  :: device project store: create/update/attach/delete, path dedupe + caps, invalid IDs and corrupt files
+vendor\python\python.exe tests\smoke_memory.py    :: memory regression: message/event/cache/DOM caps + self-hosted polling soak with an RSS threshold (Windows)
 vendor\python\python.exe tests\smoke_mcp.py       :: MCP client: mock server start / list tools / call / stop
 vendor\python\python.exe tests\smoke_release.py   :: auto-release on exit: after a forced kill / graceful stop all children (Ghidra worker+JVM, gdb, debuggee) are gone and temp files + project dirs are removed (needs Ghidra + GDB)
 vendor\python\python.exe tests\smoke_api.py       :: requires running server; static/debug/firmware HTTP API
@@ -194,7 +222,7 @@ node tests\webui_hw_test.mjs                      :: hardware workspace UI test:
 node tests\webui_model_test.mjs                   :: model workspace UI test (generates its own fixtures)
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs the Ghidra/GDB-free smoke suite on `windows-latest`: install pinned `requirements.txt` + `pip-audit`, Python/JS syntax checks, eval selftest, hardware / MCP / security / firmware (including health check) / rootfs (SquashFS/cramfs/ext/FAT) smoke; `concurrency` cancels superseded runs, actions are pinned to commit SHAs, and `data/*.log` artifacts are uploaded on failure. Dependabot opens weekly PRs for pip and actions; tag releases are described under Releases and antivirus false positives.
+GitHub Actions (`.github/workflows/ci.yml`) runs the Ghidra/GDB-free smoke suite on `windows-latest`: install pinned `requirements.txt` + `pip-audit`, Python/JS syntax checks, eval selftest, hardware / emulator / device projects / memory regression / MCP / security / firmware (including health check) / rootfs (SquashFS/cramfs/ext/FAT) smoke; `concurrency` cancels superseded runs, actions are pinned to commit SHAs, and `data/*.log` artifacts are uploaded on failure. Dependabot opens weekly PRs for pip and actions; tag releases are described under Releases and antivirus false positives.
 
 The static and dynamic core paths need `vendor/` (Ghidra/JDK/GDB), which GitHub-hosted runners do not have. They live in `.github/workflows/core-nightly.yml`: a self-hosted Windows runner labelled `takeapart-vendor` runs `smoke_static` (open / decompile / rename / save), `smoke_debug` (stdin attach / breakpoints / step / memory), `smoke_rootfs` (all rootfs formats) and optional `smoke_rea` daily at 03:00 or on manual dispatch; REA-related steps skip automatically when `../rea` is absent; setting the repository variables `TAKEAPART_FW_SAMPLES` / `TAKEAPART_7Z` also runs `fw_real_compare.py` against 7-Zip. The slim portable package is built and verified by `.github/workflows/portable.yml` on the same kind of runner (`build.ps1 -Clean -Smoke -Zip` → `verify-portable.ps1` → Actions artifact; tags also trigger it).
 

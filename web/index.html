@@ -25,6 +25,10 @@
   <div class="topstatus">
     <span id="fileChip" class="chip gray">未打开文件</span>
     <span id="jobChip" class="chip hidden"></span>
+    <select id="projSel" class="projsel" title="设备工程：板图 / 固件 / 解包目录 / 目标 / 笔记">
+      <option value="">设备工程…</option>
+    </select>
+    <button id="btnProj" class="ghost" title="新建设备工程或编辑当前工程">工程</button>
     <button id="btnFwScan" class="ghost" title="切换到固件分析工作区">固件扫描</button>
     <button id="btnSettings" class="ghost">设置</button>
   </div>
@@ -226,6 +230,30 @@
             <button id="btnWatchExpr" class="ghost">添加</button>
           </div>
           <div id="watchList" class="list"></div>
+        </div>
+        <div class="card emucard">
+          <div class="cardhead">
+            <span>固件模拟（qemu-user）</span>
+            <span class="grow"></span>
+            <span id="emuChip" class="chip gray">未检测</span>
+          </div>
+          <div class="row cardrow">
+            <input id="emuElf" spellcheck="false" class="grow" placeholder="解包目录里的 ELF 路径">
+            <button id="btnEmuBrowse" class="ghost small" title="选择固件里的 ELF">…</button>
+          </div>
+          <div class="row cardrow">
+            <select id="emuQemu" title="本机检测到的 qemu-user"></select>
+            <input id="emuPort" spellcheck="false" value="1234" class="emupo" title="GDB 端口">
+          </div>
+          <div class="row cardrow">
+            <input id="emuSysroot" spellcheck="false" class="grow" placeholder="根目录 -L（可空，通常填解包根目录）">
+          </div>
+          <div class="row cardrow">
+            <button id="btnEmuStart">启动</button>
+            <button id="btnEmuConnect" class="ghost">连接并运行</button>
+            <button id="btnEmuStop" class="ghost danger">停止</button>
+          </div>
+          <div id="emuHint" class="panehint emuhint"></div>
         </div>
       </aside>
 
@@ -647,6 +675,36 @@
       <div class="modalfoot">
         <input id="browseSelected" spellcheck="false" class="grow" placeholder="选中的文件">
         <button id="btnBrowseOpen">打开</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="projModal" class="modal hidden">
+  <div class="modalbox">
+    <div class="modalhead"><span>设备工程</span><button class="ghost close" data-close="projModal">×</button></div>
+    <div class="modalbody">
+      <div class="row">
+        <select id="projList" class="grow" title="选择已有工程"></select>
+        <button id="btnProjNew" class="ghost">新建</button>
+        <button id="btnProjDelete" class="ghost danger">删除</button>
+      </div>
+      <label>工程名称</label>
+      <input id="projName" spellcheck="false" placeholder="如 AC1200 路由器">
+      <label>板图（Altium 文件）</label>
+      <div class="row"><input id="projBoard" class="grow" spellcheck="false" placeholder=".PcbDoc / .SchDoc / .PrjPcb"><button id="btnProjBoard" class="ghost small">当前板图</button></div>
+      <label>固件 / 升级包</label>
+      <div class="row"><input id="projFirmware" class="grow" spellcheck="false" placeholder=".bin / .img / .tar.gz"><button id="btnProjFw" class="ghost small">当前固件</button></div>
+      <label>解包根目录 <span class="dim small">（每行一个，供体检与版本对比）</span></label>
+      <div class="row"><textarea id="projRootfs" class="grow projarea" spellcheck="false"></textarea><button id="btnProjRootfs" class="ghost small">添加当前</button></div>
+      <label>分析目标 <span class="dim small">（每行一个 ELF / PE）</span></label>
+      <div class="row"><textarea id="projTargets" class="grow projarea" spellcheck="false"></textarea><button id="btnProjTarget" class="ghost small">添加当前</button></div>
+      <label>笔记</label>
+      <textarea id="projNotes" class="projnotes" spellcheck="false" placeholder="板子型号、串口波特率、测试点、固件版本…"></textarea>
+      <div class="modalfoot">
+        <button id="btnProjApply" class="ghost">应用</button>
+        <button id="btnProjSave">保存</button>
+        <span id="projStatus" class="dim small grow"></span>
       </div>
     </div>
   </div>

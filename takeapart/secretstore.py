@@ -11,6 +11,29 @@ import os
 
 PREFIX = "dpapi:"
 
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    class _DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    _crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    _kernel32.LocalFree.restype = ctypes.c_void_p
+    _ARG_TYPES = [
+        ctypes.POINTER(_DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_DATA_BLOB),
+    ]
+    # 只在导入时绑定一次：DPAPI 每 900ms 会被状态轮询调用，重复创建 DLL/结构体对象会持续占内存
+    _CRYPT_PROTECT = _crypt32.CryptProtectData
+    _CRYPT_PROTECT.argtypes = _ARG_TYPES
+    _CRYPT_PROTECT.restype = wintypes.BOOL
+    _CRYPT_UNPROTECT = _crypt32.CryptUnprotectData
+    _CRYPT_UNPROTECT.argtypes = _ARG_TYPES
+    _CRYPT_UNPROTECT.restype = wintypes.BOOL
+
 
 class DecryptError(RuntimeError):
     """DPAPI 密文无法用当前 Windows 用户解开（换了用户/电脑或密文损坏）。"""
@@ -38,27 +61,13 @@ def unprotect(text):
 
 
 def _crypt(value, encrypt):
-    import ctypes
-    from ctypes import wintypes
-
-    class DATA_BLOB(ctypes.Structure):
-        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
-
-    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-    kernel32.LocalFree.restype = ctypes.c_void_p
-    func = crypt32.CryptProtectData if encrypt else crypt32.CryptUnprotectData
-    func.argtypes = [
-        ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB),
-    ]
-    func.restype = wintypes.BOOL
-
+    if os.name != "nt":
+        raise RuntimeError("DPAPI 仅在 Windows 上可用")
     raw = value.encode("utf-8") if encrypt else base64.b64decode(value)
     buf = ctypes.create_string_buffer(raw, len(raw)) if raw else ctypes.create_string_buffer(0)
-    blob_in = DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
-    blob_out = DATA_BLOB()
+    blob_in = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    blob_out = _DATA_BLOB()
+    func = _CRYPT_PROTECT if encrypt else _CRYPT_UNPROTECT
     # CRYPTPROTECT_UI_FORBIDDEN = 0x1：后台服务里禁止弹窗
     ok = func(ctypes.byref(blob_in), None, None, None, None, 0x1, ctypes.byref(blob_out))
     if not ok:
@@ -66,5 +75,5 @@ def _crypt(value, encrypt):
     try:
         out = ctypes.string_at(blob_out.pbData, blob_out.cbData)
     finally:
-        kernel32.LocalFree(blob_out.pbData)
+        _kernel32.LocalFree(blob_out.pbData)
     return out.decode("utf-8") if not encrypt else out

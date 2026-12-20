@@ -12,7 +12,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -30,6 +30,8 @@ from .firmware import (
 from .agent import AgentManager
 from .hardware import HardwareEngine
 from .mcp_client import McpManager
+from .emulator import EmulatorManager, elf_info
+from .projects import ProjectStore
 from .fwhealth import analyze_rootfs
 from . import lifecycle
 from . import modelfmt
@@ -47,6 +49,8 @@ gdb = GdbSession()
 dbg_decomp = DebugDecompiler(static, DATA)
 hw = HardwareEngine(DATA)
 mcp = McpManager(DATA, BASE)
+emu = EmulatorManager()
+projects = ProjectStore(DATA / "projects")
 
 DELTA = {"value": None, "key": None}
 agent = AgentManager(BASE, SETTINGS_PATH, static, gdb, DELTA, hw, mcp)
@@ -71,6 +75,7 @@ def shutdown_all(deadline=9.0):
         steps = [
             ("agent", agent.stop),
             ("local-llm", agent.local.shutdown),
+            ("emulator", emu.stop),
             ("gdb", gdb.shutdown),
             ("mcp", mcp.stop_all),
             ("debug-decomp", dbg_decomp.shutdown),
@@ -157,11 +162,14 @@ def _dir_within(path, root):
 
 
 def _gdb_cmd_allowed(value):
-    """gdb_cmd 必须是名为 gdb(.exe) 的可执行文件，并且位于受信位置：
-    项目 vendor/gdb/ 目录下，或与 shutil.which("gdb") 解析出的结果一致。
+    """gdb_cmd 必须是名为 gdb / gdb-multiarch 的可执行文件，并且位于受信位置：
+    项目 vendor/gdb/ 目录下，或与 shutil.which(...) 解析出的结果一致。
     拒绝 UNC 路径；裸名字只在系统 PATH 中存在时接受。"""
     text = str(value or "").strip().strip('"')
-    if not text or os.path.basename(text).lower() not in ("gdb.exe", "gdb"):
+    if not text:
+        return False
+    if os.path.basename(text).lower() not in (
+            "gdb.exe", "gdb", "gdb-multiarch.exe", "gdb-multiarch"):
         return False
     if text.startswith("\\\\") or text.startswith("//"):
         return False
@@ -171,8 +179,8 @@ def _gdb_cmd_allowed(value):
     vendor = os.path.normcase(os.path.realpath(str(BASE / "vendor" / "gdb")))
     if _dir_within(real, vendor):
         return True
-    for name in ("gdb", "gdb.exe"):
-        found = shutil.which(name)
+    for cand in ("gdb", "gdb.exe", "gdb-multiarch", "gdb-multiarch.exe"):
+        found = shutil.which(cand)
         if found and os.path.normcase(os.path.realpath(found)) == real:
             return True
     return False
@@ -192,6 +200,11 @@ def _check_gdb_cmd(value):
 
 
 def _detect_gdb():
+    # 用户把 gdb-multiarch 放进 vendor/gdb 时优先用它（可调 ARM/MIPS/PPC 等固件 ELF）
+    for name in ("gdb-multiarch.exe", "gdb-multiarch"):
+        p = BASE / "vendor" / "gdb" / name
+        if p.is_file():
+            return str(p)
     vendor = BASE / "vendor" / "gdb" / "gdb.exe"
     if vendor.is_file():
         return str(vendor)
@@ -322,6 +335,31 @@ class RunReq(BaseModel):
     args: str = ""
     cwd: str = ""
     stdin: str = ""
+
+
+class EmuStartReq(BaseModel):
+    elf: str
+    qemu: str = ""
+    port: int = 1234
+    sysroot: str = ""
+
+
+class ProjectCreateReq(BaseModel):
+    name: str = ""
+
+
+class ProjectUpdateReq(BaseModel):
+    name: Optional[str] = None
+    board: Optional[str] = None
+    firmware: Optional[str] = None
+    rootfs: Optional[List[str]] = None
+    targets: Optional[List[str]] = None
+    notes: Optional[str] = None
+
+
+class ProjectAttachReq(BaseModel):
+    kind: str
+    path: str
 
 
 class BreakReq(BaseModel):
@@ -1060,6 +1098,7 @@ def static_close():
     finally:
         static.meta = None
         static.file_path = None
+        agent.forget_static()
         _reset_delta()
     return {"closed": True}
 
@@ -1471,6 +1510,34 @@ def debug_stop():
         _reset_delta()
 
 
+# ----------------------------- emulator (qemu-user) -----------------------------
+
+@app.get("/api/emu/status")
+def emu_status():
+    return emu.status()
+
+
+@app.get("/api/emu/elf")
+def emu_elf(path: str = ""):
+    try:
+        return elf_info(path)
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/emu/start")
+def emu_start(req: EmuStartReq):
+    try:
+        return emu.start(req.elf, req.qemu, req.port, req.sysroot)
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/emu/stop")
+def emu_stop():
+    return emu.stop()
+
+
 # ----------------------------- hardware -----------------------------
 
 class HwOpenReq(BaseModel):
@@ -1726,3 +1793,50 @@ def agent_export():
 @app.post("/api/agent/sessions/clear")
 def agent_sessions_clear():
     return agent.clear_sessions()
+
+
+# ----------------------------- device projects -----------------------------
+
+@app.get("/api/projects")
+def projects_list():
+    return projects.list()
+
+
+@app.post("/api/projects")
+def projects_create(req: ProjectCreateReq):
+    try:
+        return projects.create(req.name)
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/projects/{pid}")
+def projects_get(pid: str):
+    try:
+        return projects.get(pid)
+    except RuntimeError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@app.post("/api/projects/{pid}")
+def projects_update(pid: str, req: ProjectUpdateReq):
+    try:
+        return projects.update(pid, req.model_dump(exclude_unset=True))
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/projects/{pid}/attach")
+def projects_attach(pid: str, req: ProjectAttachReq):
+    try:
+        return projects.attach(pid, req.kind, req.path)
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.delete("/api/projects/{pid}")
+def projects_delete(pid: str):
+    try:
+        return projects.delete(pid)
+    except RuntimeError as e:
+        raise HTTPException(status_code=404, detail=str(e))

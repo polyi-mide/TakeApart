@@ -45,6 +45,9 @@ AGENT_DEFAULTS = {
 TOOL_RESULT_MAX = 15000
 MAX_SESSIONS = 20  # data/agent_sessions 最多保留的对话记录份数（含工具结果，可能敏感）
 TOOL_CACHE_MAX = 64  # 工具结果缓存条目上限（按目标路径 + 参数 + 文件时间戳隔离）
+TOOL_CACHE_CHARS = 12 * 1024 * 1024  # 缓存文本总字符预算，避免大结果把内存吃满
+TOOL_CACHE_ENTRY_CHARS = 2 * 1024 * 1024  # 单条结果超过该长度不缓存（仍正常返回给模型）
+MAX_HISTORY_MSGS = 160  # 会话内保留的消息条数；超出后按“用户消息”为边界整轮丢弃
 
 # 确定性只读工具：同一目标、同一参数重复调用时直接复用结果，减少重复取证。
 _CACHEABLE_TOOLS = frozenset({
@@ -795,6 +798,7 @@ class AgentManager:
         self.pending = None
         self._cache = {}
         self._tool_cache = {}
+        self._tool_cache_chars = 0
         self._tool_cache_lock = threading.Lock()
         self._cache_epoch = 0
         self._model_data = None
@@ -1023,6 +1027,7 @@ class AgentManager:
         self._event("user", text=visible)
         with self.lock:
             self.msgs.append({"role": "user", "content": text + ("\n\n[工作台上下文]\n" + ctx if ctx else "")})
+            self._trim_msgs_locked()
         t = threading.Thread(target=self._run, name="takeapart-agent", daemon=True)
         t.start()
         return {"started": True}
@@ -1121,11 +1126,13 @@ class AgentManager:
                         content = "（模型没有返回内容）"
                     with self.lock:
                         self.msgs.append({"role": "assistant", "content": content})
+                        self._trim_msgs_locked()
                     self._event("assistant", text=content)
                     self._persist_transcript()
                     return
                 with self.lock:
                     self.msgs.append({"role": "assistant", "content": content, "tool_calls": calls})
+                    self._trim_msgs_locked()
                 if content:
                     self._event("assistant", text=content)
                 self._execute_batch(calls, cfg)
@@ -1175,17 +1182,50 @@ class AgentManager:
             return self._tool_cache.get(self._cache_key(name, args))
 
     def _cache_put(self, name, args, text):
+        text = text or ""
+        if len(text) > TOOL_CACHE_ENTRY_CHARS:
+            return  # 单条结果过大：不缓存，避免常驻内存
         key = self._cache_key(name, args)
         with self._tool_cache_lock:
-            if len(self._tool_cache) >= TOOL_CACHE_MAX:
-                for old in list(self._tool_cache)[:max(1, TOOL_CACHE_MAX // 4)]:
-                    self._tool_cache.pop(old, None)
+            old = self._tool_cache.pop(key, None)
+            if old is not None:
+                self._tool_cache_chars -= len(old)
+            while self._tool_cache and (
+                    len(self._tool_cache) >= TOOL_CACHE_MAX
+                    or self._tool_cache_chars + len(text) > TOOL_CACHE_CHARS):
+                first = next(iter(self._tool_cache))
+                self._tool_cache_chars -= len(self._tool_cache.pop(first))
             self._tool_cache[key] = text
+            self._tool_cache_chars += len(text)
 
     def _invalidate_tool_cache(self):
         with self._tool_cache_lock:
             self._cache_epoch += 1
             self._tool_cache.clear()
+            self._tool_cache_chars = 0
+
+    def forget_static(self):
+        """目标关闭/切换后丢掉静态工具的中间缓存，避免旧文件数据长期驻留。"""
+        with self.lock:
+            self._cache = {}
+        self._invalidate_tool_cache()
+
+    def _trim_msgs_locked(self):
+        """把会话消息限制在 MAX_HISTORY_MSGS 内。
+
+        以“用户消息”为边界整轮丢弃，保证 assistant(tool_calls) 与 tool 结果不会被拆开；
+        找不到边界时保留末尾窗口，并去掉开头孤立的工具结果。
+        """
+        if len(self.msgs) <= MAX_HISTORY_MSGS:
+            return
+        start = len(self.msgs) - MAX_HISTORY_MSGS
+        for i in range(start, len(self.msgs)):
+            if self.msgs[i].get("role") == "user":
+                del self.msgs[:i]
+                return
+        del self.msgs[:start]
+        while self.msgs and self.msgs[0].get("role") == "tool":
+            self.msgs.pop(0)
 
     def _parse_call(self, call):
         fn = call.get("function") or {}
@@ -1231,6 +1271,7 @@ class AgentManager:
         with self.lock:
             self.msgs.append({"role": "tool", "tool_call_id": call.get("id") or name,
                               "name": name, "content": _wrap_tool_content(name, text[:TOOL_RESULT_MAX])})
+            self._trim_msgs_locked()
         fields = {"reason": reason} if reason else {}
         if denied:
             fields["denied"] = True

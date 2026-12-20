@@ -55,6 +55,7 @@ const S = {
   fwBusy: false,
   fwLastDir: "",
   fwDirSrc: "",
+  proj: { list: [], id: "", doc: null },
   hw: {
     state: null, busy: false, zoom: 1, mode: "vector", debug: null,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
@@ -872,7 +873,7 @@ function setWorkspace(name) {
   S.ws = name;
   $$("#wsbar button").forEach((b) => b.classList.toggle("active", b.dataset.ws === name));
   $$(".workspace").forEach((w) => w.classList.toggle("active", w.id === map[name]));
-  if (name === "debug") refreshDebug(true);
+  if (name === "debug") { refreshDebug(true); emuRefresh(); }
   if (name === "firmware") setTimeout(() => $("#fwPath").focus(), 30);
   if (name === "hardware") {
     hwSyncState();
@@ -1452,6 +1453,100 @@ async function dbgAction(fn, okMsg) {
   }
 }
 
+/* ============================ emulator ============================ */
+async function emuRefresh() {
+  const chip = $("#emuChip");
+  const hint = $("#emuHint");
+  if (!chip || !hint) return;
+  try {
+    const st = await api("/api/emu/status");
+    const det = st.detected || {};
+    const sel = $("#emuQemu");
+    const cur = sel.value;
+    sel.innerHTML = (det.qemu || []).map((q) =>
+      `<option value="${esc(q.path)}">${esc(q.name)}</option>`).join("")
+      || `<option value="">未检测到 qemu-*</option>`;
+    if (cur) sel.value = cur;
+    const lines = [];
+    if (st.running) {
+      chip.className = "chip ok";
+      chip.textContent = `运行中 :${st.port}`;
+      lines.push(`已启动 ${basename(st.qemu)} · ${st.arch} · 端口 ${st.port} · PID ${st.pid}`);
+      if ((st.output || []).length) lines.push(st.output.slice(-6).join("\n"));
+    } else {
+      chip.className = det.count ? "chip gray" : "chip err";
+      chip.textContent = det.count ? `已检测 ${det.count} 个` : "未检测到";
+      if (det.hint) lines.push(det.hint);
+      if (st.error) lines.push(st.error);
+      else if (st.exit_code) lines.push(`上次退出码 ${st.exit_code}`);
+      lines.push(det.gdb_multiarch
+        ? `gdb-multiarch: ${det.gdb_multiarch}`
+        : "未找到 gdb-multiarch（ARM/MIPS 远程调试需要；也可用 WSL/Linux 的 gdb）");
+    }
+    hint.textContent = lines.filter(Boolean).join("\n");
+    hint.classList.toggle("err", !det.count && !st.running);
+  } catch (e) {
+    chip.className = "chip err";
+    chip.textContent = "状态读取失败";
+    hint.textContent = e.message;
+    hint.classList.add("err");
+  }
+}
+
+async function emuStart() {
+  const elf = ($("#emuElf").value || "").trim().replace(/^"|"$/g, "");
+  if (!elf) { toast("请填写或选择固件里的 ELF", "error"); return null; }
+  const body = {
+    elf,
+    qemu: $("#emuQemu").value || "",
+    port: Number($("#emuPort").value) || 1234,
+    sysroot: ($("#emuSysroot").value || "").trim().replace(/^"|"$/g, ""),
+  };
+  try {
+    const st = await api("/api/emu/start", { method: "POST", body });
+    $("#dbgRemote").value = `127.0.0.1:${st.port}`;
+    toast(`模拟器已启动，等待 GDB 连接（${st.arch}）`, "ok", 6000);
+    await emuRefresh();
+    return st;
+  } catch (e) {
+    toast(e.message, "error", 8000);
+    await emuRefresh();
+    return null;
+  }
+}
+
+async function emuConnect() {
+  let st = null;
+  try { st = await api("/api/emu/status"); } catch (e) { /* ignore */ }
+  if (!st || !st.running) {
+    st = await emuStart();
+    if (!st) return;
+  }
+  const remote = `127.0.0.1:${st.port}`;
+  $("#dbgRemote").value = remote;
+  await dbgAction(async () => {
+    const loaded = await api("/api/debug/load", {
+      method: "POST",
+      body: { path: st.elf, remote, arch: st.gdb_arch || "" },
+    });
+    S.dbgCur = 0;
+    S.dbgPseudoSig = "";
+    S.dbgDisasmSig = "";
+    renderDebug(loaded, true);
+    return api("/api/debug/run", { method: "POST", body: { args: "", stdin: "" } });
+  }, "已连接模拟器");
+}
+
+async function emuStop() {
+  try {
+    const r = await api("/api/emu/stop", { method: "POST" });
+    if (r.stopped) toast("模拟器已停止", "ok");
+    await emuRefresh();
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
 /* ============================ attach events ============================ */
 function wireEvents() {
   $("#btnOpen").addEventListener("click", () => openFile($("#filePath").value));
@@ -1545,6 +1640,11 @@ function wireEvents() {
   });
   $("#btnDbgRun").addEventListener("click", () => dbgAction(() => api("/api/debug/run", { method: "POST", body: { args: $("#dbgArgs").value, stdin: ($("#dbgStdin").value || "").trim() } }), "已运行"));
   $("#btnDbgStdin").addEventListener("click", () => openBrowse("stdin"));
+  $("#btnEmuBrowse").addEventListener("click", () => openBrowse("emu"));
+  $("#btnEmuStart").addEventListener("click", emuStart);
+  $("#btnEmuConnect").addEventListener("click", emuConnect);
+  $("#btnEmuStop").addEventListener("click", emuStop);
+  $("#emuPort").addEventListener("keydown", (e) => { if (e.key === "Enter") emuStart(); });
   $("#btnFwScan").addEventListener("click", openFwScan);
   $("#btnFwGo").addEventListener("click", runFwScan);
   $("#fwPath").addEventListener("keydown", (e) => { if (e.key === "Enter") runFwScan(); });
@@ -1918,6 +2018,10 @@ function wireBrowse() {
         $("#dbgStdin").value = file.dataset.file;
         return;
       }
+      if (browseMode === "emu") {
+        $("#emuElf").value = file.dataset.file;
+        return;
+      }
       if (browseMode === "fw") {
         $("#fwPath").value = file.dataset.file;
         return;
@@ -1946,6 +2050,10 @@ function wireBrowse() {
     closeModal("browseModal");
     if (browseMode === "stdin") {
       $("#dbgStdin").value = p;
+      return;
+    }
+    if (browseMode === "emu") {
+      $("#emuElf").value = p;
       return;
     }
     if (browseMode === "fw") {
@@ -3246,6 +3354,7 @@ const AG_PRESETS = {
   custom: { help: "任何 OpenAI 兼容接口：base_url 填到 /v1（或 /v4），模型名按服务商文档填。本机地址（127.0.0.1 / localhost）可不填 API Key。" },
 };
 
+const AG_MAX_NODES = 300;  // 对话区最多保留的事件节点数，长时间使用不会无限堆积 DOM
 const AG_EMPTY_HTML = `<div class="agempty">
   <h2>分析助手</h2>
   <p>这是 TakeApart 自带的逆向 / pwn 助手：像人一样<b>分步调用工具</b>——反汇编、反编译、交叉引用、gadget 扫描、GDB 调试、补丁——每条结论都要求给出地址或数据证据。</p>
@@ -3332,6 +3441,7 @@ function agAppend(ev) {
     box.appendChild(el);
   }
   if (atBottom || ev.kind === "user") box.scrollTop = box.scrollHeight;
+  while (box.children.length > AG_MAX_NODES) box.firstElementChild.remove();
 }
 
 function renderAgentBrain(b) {
@@ -3954,6 +4064,175 @@ async function agMcpAct(name, act) {
   }
 }
 
+/* ============================ device projects ============================ */
+function projLines(value) {
+  return String(value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+}
+
+async function projRefresh(selectId) {
+  try {
+    const r = await api("/api/projects");
+    S.proj.list = r.projects || [];
+    const cur = selectId || S.proj.id || $("#projSel").value;
+    $("#projSel").innerHTML = `<option value="">设备工程…</option>` +
+      S.proj.list.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+    $("#projList").innerHTML = S.proj.list.map((p) =>
+      `<option value="${esc(p.id)}">${esc(p.name)} · ${esc(p.updated || "")}</option>`).join("")
+      || `<option value="">（还没有工程）</option>`;
+    if (cur) { $("#projSel").value = cur; $("#projList").value = cur; }
+    $("#projStatus").textContent = `${S.proj.list.length} 个工程`;
+    return r;
+  } catch (e) {
+    $("#projStatus").textContent = e.message;
+    return null;
+  }
+}
+
+async function projLoad(id, syncTop) {
+  if (!id) return null;
+  try {
+    const doc = await api(`/api/projects/${encodeURIComponent(id)}`);
+    S.proj.id = id;
+    S.proj.doc = doc;
+    $("#projName").value = doc.name || "";
+    $("#projBoard").value = doc.board || "";
+    $("#projFirmware").value = doc.firmware || "";
+    $("#projRootfs").value = (doc.rootfs || []).join("\n");
+    $("#projTargets").value = (doc.targets || []).join("\n");
+    $("#projNotes").value = doc.notes || "";
+    $("#projStatus").textContent = `当前：${doc.name || id} · 更新 ${doc.updated || "?"}`;
+    if (syncTop) $("#projSel").value = id;
+    return doc;
+  } catch (e) {
+    toast(e.message, "error");
+    return null;
+  }
+}
+
+async function projNew() {
+  try {
+    const name = ($("#projName").value || "").trim() || "未命名工程";
+    const doc = await api("/api/projects", { method: "POST", body: { name } });
+    await projRefresh(doc.id);
+    await projLoad(doc.id, true);
+    toast(`已新建设备工程：${doc.name}`, "ok");
+  } catch (e) { toast(e.message, "error"); }
+}
+
+async function projSave() {
+  try {
+    let id = S.proj.id;
+    if (!id) {
+      const created = await api("/api/projects", {
+        method: "POST", body: { name: ($("#projName").value || "").trim() || "未命名工程" },
+      });
+      id = created.id;
+      S.proj.id = id;
+    }
+    const patch = {
+      name: ($("#projName").value || "").trim() || "未命名工程",
+      board: ($("#projBoard").value || "").trim(),
+      firmware: ($("#projFirmware").value || "").trim(),
+      rootfs: projLines($("#projRootfs").value),
+      targets: projLines($("#projTargets").value),
+      notes: $("#projNotes").value || "",
+    };
+    const doc = await api(`/api/projects/${encodeURIComponent(id)}`, { method: "POST", body: patch });
+    S.proj.doc = doc;
+    await projRefresh(id);
+    $("#projStatus").textContent = `已保存 · ${doc.updated}`;
+    toast("设备工程已保存", "ok");
+  } catch (e) { toast(e.message, "error"); }
+}
+
+async function projDelete() {
+  if (!S.proj.id) { toast("先选择一个工程", "error"); return; }
+  if (!confirm("删除这个设备工程？只删工程记录，不会删除板图/固件/解包文件。")) return;
+  try {
+    await api(`/api/projects/${encodeURIComponent(S.proj.id)}`, { method: "DELETE" });
+    S.proj.id = "";
+    S.proj.doc = null;
+    $("#projName").value = "";
+    $("#projBoard").value = "";
+    $("#projFirmware").value = "";
+    $("#projRootfs").value = "";
+    $("#projTargets").value = "";
+    $("#projNotes").value = "";
+    await projRefresh("");
+    toast("工程已删除", "ok");
+  } catch (e) { toast(e.message, "error"); }
+}
+
+function projApplyToWorkspace(doc) {
+  let n = 0;
+  if (doc.board) { $("#hwPath").value = doc.board; n++; }
+  if (doc.firmware) { $("#fwPath").value = doc.firmware; S.fwPath = doc.firmware; n++; }
+  const root = (doc.rootfs || [])[0];
+  if (root) {
+    S.fwLastDir = root;
+    $("#fwDiffA").value = root;
+    n++;
+  }
+  const target = (doc.targets || [])[0];
+  if (target) { $("#filePath").value = target; n++; }
+  toast(n ? `已填入 ${n} 个路径；可在对应工作区打开` : "该工程还没有路径", n ? "ok" : "", 6000);
+}
+
+async function projOpenModal() {
+  openModal("projModal");
+  await projRefresh();
+  const id = S.proj.id || (S.proj.list[0] && S.proj.list[0].id);
+  if (id) await projLoad(id, true);
+}
+
+function projAppendCurrent(kind) {
+  const getters = {
+    board: () => (S.hw.state && S.hw.state.path) || $("#hwPath").value,
+    firmware: () => S.fwPath || $("#fwPath").value,
+    rootfs: () => S.fwLastDir,
+    target: () => (S.meta && S.meta.path) || $("#filePath").value,
+  };
+  const value = String((getters[kind] || (() => ""))() || "").trim();
+  if (!value) { toast("当前没有可添加的路径", "error"); return; }
+  if (kind === "board") {
+    $("#projBoard").value = value;
+  } else if (kind === "firmware") {
+    $("#projFirmware").value = value;
+  } else {
+    const box = kind === "rootfs" ? $("#projRootfs") : $("#projTargets");
+    const lines = projLines(box.value);
+    if (!lines.includes(value)) lines.push(value);
+    box.value = lines.join("\n");
+  }
+  toast("已加入工程（记得点保存）", "ok", 2500);
+}
+
+function wireProjects() {
+  $("#btnProj").addEventListener("click", projOpenModal);
+  $("#btnProjNew").addEventListener("click", projNew);
+  $("#btnProjSave").addEventListener("click", projSave);
+  $("#btnProjDelete").addEventListener("click", projDelete);
+  $("#btnProjApply").addEventListener("click", async () => {
+    const doc = await projLoad(S.proj.id, true);
+    if (doc) projApplyToWorkspace(doc);
+  });
+  $("#btnProjBoard").addEventListener("click", () => projAppendCurrent("board"));
+  $("#btnProjFw").addEventListener("click", () => projAppendCurrent("firmware"));
+  $("#btnProjRootfs").addEventListener("click", () => projAppendCurrent("rootfs"));
+  $("#btnProjTarget").addEventListener("click", () => projAppendCurrent("target"));
+  $("#projList").addEventListener("change", (e) => projLoad(e.target.value, true));
+  $("#projSel").addEventListener("change", async (e) => {
+    const id = e.target.value;
+    if (!id) return;
+    const doc = await projLoad(id, true);
+    if (doc) projApplyToWorkspace(doc);
+  });
+  $("#projModal").addEventListener("click", (e) => {
+    if (e.target.id === "projModal" || e.target.dataset.close) closeModal("projModal");
+  });
+  projRefresh();
+}
+
 /* ============================ modal helpers ============================ */
 function openModal(id) { $("#" + id).classList.remove("hidden"); }
 function closeModal(id) { $("#" + id).classList.add("hidden"); }
@@ -3963,6 +4242,7 @@ function closeModal(id) { $("#" + id).classList.add("hidden"); }
   wireTabs();
   wireEvents();
   wireBrowse();
+  wireProjects();
   try {
     const h = await api("/api/health");
     S.settings = h.settings || {};

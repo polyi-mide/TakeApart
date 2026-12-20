@@ -264,6 +264,7 @@ class GdbSession:
         self._reader = None
         self._tok = 1
         self._results = {}
+        self._awaiting = None  # 当前 send() 正在等待的 token；迟到的旧响应直接丢弃
         self.console = deque(maxlen=1200)
         self.console_seq = 0
         self.running = False
@@ -332,8 +333,15 @@ class GdbSession:
             klass, _, tail = rest.partition(",")
             payload = _parse_results(tail) if tail else {}
             if token is not None:
+                try:
+                    tok = int(token)
+                except ValueError:
+                    return
                 with self._cv:
-                    self._results[int(token)] = (klass, payload)
+                    # 命令超时后迟到的响应没人接收了，直接丢弃，避免 _results 越积越多
+                    if tok != self._awaiting:
+                        return
+                    self._results[tok] = (klass, payload)
                     self._cv.notify_all()
             elif klass == "error":
                 self._log(f"[gdb] error: {payload.get('msg', '')}")
@@ -436,20 +444,29 @@ class GdbSession:
             token = self._tok
             self._tok += 1
             cmd_name = cmd[1:] if cmd.startswith("-") else cmd
+            with self._cv:
+                self._awaiting = token
             try:
                 self.proc.stdin.write(f"{token}-{cmd_name}\n")
                 self.proc.stdin.flush()
             except Exception as e:
+                with self._cv:
+                    self._awaiting = None
                 raise RuntimeError(f"向 GDB 发送命令失败: {e}")
             deadline = time.time() + timeout
             while token not in self._results:
                 remaining = deadline - time.time()
                 if remaining <= 0:
+                    with self._cv:
+                        self._results.pop(token, None)
+                        self._awaiting = None
                     raise RuntimeError(f"GDB 命令超时: {cmd}")
                 if not self.proc or self.proc.poll() is not None:
                     raise RuntimeError("GDB 进程已退出")
                 self._cv.wait(min(remaining, 0.5))
-            klass, payload = self._results.pop(token)
+            with self._cv:
+                klass, payload = self._results.pop(token)
+                self._awaiting = None
         if klass == "error":
             raise RuntimeError(payload.get("msg") or f"GDB 错误: {cmd}")
         return payload
@@ -495,6 +512,7 @@ class GdbSession:
             self._snap = None
             self._snap_seq = -1
             self._results.clear()
+            self._awaiting = None
             self.console.clear()
             self.console_seq = 0
             self._reader = threading.Thread(target=self._reader_loop, name="gdb-reader", daemon=True)
@@ -950,6 +968,8 @@ class GdbSession:
         self.stopped = False
         self.exited = False
         self.pid = None
+        self._results.clear()
+        self._awaiting = None
         self.breakpoints = {}
         self.modules = []
         self.thread_id = ""
@@ -996,6 +1016,8 @@ class GdbSession:
         self.stopped = False
         self.exited = False
         self.pid = None
+        self._results.clear()
+        self._awaiting = None
         self.breakpoints = {}
         self.modules = []
         self.thread_id = ""
@@ -1046,7 +1068,12 @@ class GdbSession:
             elif spec.startswith("*"):
                 arg = spec
             payload = self.send(f"-break-insert {arg}", timeout=15)
-            return payload.get("bkpt") or {}
+            bp = payload.get("bkpt") or {}
+            # MI 不保证为 -break-insert 发 =breakpoint-created 通知，直接把结果记进状态，
+            # 否则界面要等到下一次 -break-list 才看得到新断点。
+            if isinstance(bp, dict) and bp.get("number"):
+                self._store_bkpt(bp)
+            return bp
 
     def break_delete(self, number):
         with self._lock:

@@ -8,6 +8,7 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
 
 - 界面形态：**原生 Windows 窗口**（pywebview + WebView2 外壳，窗口标题栏 = 程序本身，无地址栏/标签页），经典逆向工具的三栏布局，**所有菜单与选项均为中文**
 - **六个顶层工作区**（窗口顶部切换）：`静态分析` / `动态调试` / `固件分析` / `硬件分析` / `模型分析` / `分析助手`，各自独立布局，互不挤占
+- **设备工程**：顶栏「工程」把同一台设备的板图、固件、解包根目录、分析目标与笔记存成一个 `data/projects/<id>.json`；选中工程即可把路径填入硬件 / 固件 / 静态工作区（只记录路径，不复制或上传文件，也不改原文件）
 - 静态引擎：**Ghidra 12.2 + PyGhidra**，用 Ghidra 自带反编译器，**全架构反编译随包携带**（x86/x64、ARM/ARM64、MIPS、PowerPC、RISC-V，以及 Ghidra 支持的其他处理器）；Ghidra 与 JDK 在首次运行前由脚本从官方源下载
 - 动态引擎：内置 **GDB/MI**（MinGW-w64 gdb 调试 PE；WSL/远程 gdbserver 调试 ELF）
 - 固件引擎：多格式特征扫描与提取、raw 镜像按架构载入、Cortex-M 向量表自动取入口；裸 MIPS/PPC/RISC-V 直接按 Ghidra 语言描述符载入（位宽/端序由语言确定）后即可反编译
@@ -15,6 +16,10 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
 - 模型引擎：离线解析 GGUF/GGML、safetensors、ONNX、PyTorch/pickle、TFLite、RKNN、ncnn、HDF5、NPY/NPZ、Paddle、CoreML，含张量清单、危险 pickle 审计、字符串与十六进制查看
 - 运行时：内置嵌入式 Python 3.12 + FastAPI / uvicorn / capstone + pywebview / pythonnet，零 pip 安装
 - 只监听 `127.0.0.1`，本机使用；关闭窗口即退出并清理调试子进程
+
+## 目录
+
+[截图](#截图) · [功能](#功能) · [快速开始](#快速开始) · [自包含架构](#自包含架构重要) · [资源占用](#资源占用与退出释放) · [调试配置](#调试配置) · [目录结构](#目录结构) · [便携分发](#便携分发) · [测试](#测试) · [许可证](#许可证) · [威胁模型](#威胁模型) · [安全与边界](#安全与边界)
 
 ## 截图
 
@@ -68,6 +73,7 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
 - **静态↔运行时地址偏移（DELTA）自动计算**：反汇编里选中一行按“断点”/F9，自动换算运行时地址；`同步指令` 把当前 PC 跳回静态视图
 - **stdin 文件重定向**：交互式程序（如 `samples/keygenme.exe`）也能喂输入
 - 远程调试：`target remote host:port`（pwn / gdbserver / WSL 场景）
+- **固件模拟接入（qemu-user）**：动态调试页「固件模拟」面板自动检测本机 `qemu-arm` / `qemu-mipsel` / `qemu-aarch64` 等（`PATH` 或 `vendor/qemu/`），选择解包目录里的 ELF 后一键 `qemu-* -g <端口>` 启动并「连接并运行」，复用现有远程调试链路；不下载、不捆绑 qemu 二进制，ARM/MIPS 建议在 `vendor/gdb/` 放 `gdb-multiarch.exe`（会自动优先使用）
 
 **固件 / IoT**
 - 顶栏「固件扫描」：对 `.bin/.img/升级包` 一键扫描，识别 gzip / xz / bzip2 / zstd / lz4 / SquashFS / cramfs / JFFS2 / UBI / cpio / tar / ext / FAT / uImage / DTB / Android boot / TRX / ELF / PE，并给出偏移、大小、熵
@@ -160,6 +166,8 @@ vendor/
 - **退出即清理**：主进程启动时把自己挂进 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）。正常关闭窗口 / Ctrl+C 会先走限时收尾（并行停掉分析助手、本地模型、GDB 与被调目标、MCP、调试反编译、Ghidra worker，总上限约 9 秒）；即使进程崩溃或被任务管理器强杀，Job 句柄关闭时内核也会把全部子进程（Ghidra worker + JVM、gdb 与调试目标、llama-server、MCP 的 node 进程树、Edge 窗口、conhost）一并结束，不需要手动清进程。
 - **JVM 堆上限**：静态分析 worker 的 JVM 默认 `-Xmx2g`（与 Ghidra `analyzeHeadless` 默认一致）；未设置时 JPype 会按物理内存 25% 作为上限，32GB 机器上单个 worker 可达约 8GB。需要分析大样本时可用环境变量 `TAKEAPART_JVM_XMX`（如 `4g`）覆盖。
 - **临时文件与工程目录**：stdin 调试的临时输出文件、GDB 的临时副本在会话结束/退出时删除；`data/db/projects/p<pid>_*` 在关闭工程、worker 退出或服务退出时删除；上次异常退出遗留的 `takeapart_out_*` 和死进程工程目录会在下次启动/下次打开样本时自动清理。
+- **长时间运行的内存边界**：界面每 900ms 轮询状态，相关数据结构都有硬上限——会话消息 160 条（按用户消息整轮丢弃）、事件流 400 条、工具结果缓存 12MiB（单条超过 2MiB 不缓存）、对话区最多 300 个 DOM 节点；关闭静态目标会同时释放助手的函数/字符串中间缓存。API Key 的 DPAPI 调用只绑定一次，不会随轮询反复创建 DLL/结构体对象。
+- **内存回归**：`tests/smoke_memory.py` 先验证上述上限，再自起服务做 120 轮 × 9 个接口的轮询浸泡 + 反复固件扫描，RSS 增长超过阈值即失败；CI 会跑这项（Windows）。
 
 ## stdin 重定向是怎么做的（重要）
 
@@ -179,7 +187,7 @@ Windows 版 GDB 没有 `startup-with-shell`，`run < file` 的输入重定向不
 - **ELF / pwn**：在 WSL 或 Linux 里 `gdbserver :1234 ./pwn`，界面“远程 target”填 `127.0.0.1:1234`（WSL2 用其 IP），先“加载”再“运行”。
 - **中文路径**：gdb 不认非 ANSI 路径。工具会依次尝试 8.3 短路径 → 在 `%TEMP%` 建目录 junction → 复制到临时目录，调试目标的工作目录也会自动切到 ASCII 目录，保证工程放在中文路径下也能调。
 - **数值断点与参数显示**：在函数首字节（如经 DELTA 换算的地址）下断时，DWARF 参数位置尚未生效，`input` 可能先显示 `0x0`，单步一条指令后即可看到真实参数；直接按函数名下断点会自动跳过 prologue。
-- **固件调试**：内置 GDB 是 x86_64 构建，不支持 ARM/MIPS 目标；固件目前走**静态分析 + 提取**路线。需要动态跑固件时，可在外部 QEMU/OpenOCD 起 `gdbserver`，用远程模式接入。
+- **固件调试**：内置 GDB 是 x86_64 构建，不支持 ARM/MIPS 目标。动态调试页「固件模拟」可直接拉起本机已有的 `qemu-* -g`（需自行准备 qemu-user；ARM/MIPS 还需 `gdb-multiarch`，放进 `vendor/gdb/` 会自动优先使用），点「连接并运行」即可调试解包目录里的 ELF；也可在外部 QEMU/OpenOCD 起 `gdbserver` 后用“远程 target”接入。qemu 与 gdb-multiarch 都没有随包分发。
 
 ## 目录结构
 
@@ -192,24 +200,30 @@ TakeApart/
 ├─ vendor/                # 全部运行时（见上：ghidra / jdk / python / gdb / node / lib）
 ├─ takeapart/
 │  ├─ desktop.py          # 桌面入口：WebView2 原生窗口 + 后台服务生命周期
-│  ├─ server.py           # FastAPI 路由（静态 / 调试 / 固件 / 文件浏览 / 设置）
+│  ├─ server.py           # FastAPI 路由（静态/调试/固件/硬件/模型/助手/工程/模拟器/设置）
 │  ├─ ghidra_worker.py    # 子进程内用 PyGhidra 驱动 Ghidra，JSON-line TCP 协议；固件语言/入口/基址
 │  ├─ static_engine.py    # worker 生命周期、ASCII 联接引导、任务状态
 │  ├─ gdb_engine.py       # GDB/MI 客户端（解析、断点、快照、stdin-attach）
+│  ├─ emulator.py         # qemu-user 接入：ELF 架构映射、-g 启动、进程与输出管理
 │  ├─ agent.py            # 分析助手：工具循环、多后端大脑、写操作审批、快速剖析、PE/ELF 缓解解析
 │  ├─ local_llm.py        # 本地小模型：llama.cpp 下载/启动/推理 + 进度状态（纯标准库）
 │  ├─ pseudoc.py          # 反汇编→伪 C 启发式转换器（不依赖反编译器）
 │  ├─ hardware.py         # Altium 离线解析：SchDoc/PcbDoc/PcbLib/PrjPcb → 图层/网络/元件/SVG；调试接口识别与 BOM
 │  ├─ modelfmt.py         # AI 模型结构解析与安全审计（GGUF/safetensors/ONNX/pickle…）
 │  ├─ mcp_client.py       # MCP 客户端（REA 等外部逆向桥，路径全部相对化）
+│  ├─ projects.py         # 设备工程存储（板图/固件/解包目录/目标/笔记的 JSON，原子写入）
 │  ├─ firmware.py         # 固件特征扫描 / 提取 / 根文件系统版本对比（纯标准库）
 │  ├─ rootfs.py           # SquashFS 4.0 / cramfs / ext2-4 / FAT12-16-32 只读解包（含上限与元数据）
 │  ├─ fwhealth.py         # 固件解包目录体检（ELF 加固/凭据/账户/启动脚本/SUID/BusyBox 链接/版本 CVE 提示）
 │  ├─ session_auth.py     # 每次启动随机生成的本地会话 token（/api/* 鉴权）
 │  └─ secretstore.py      # Windows DPAPI 加解密（API Key 不落明文）
 ├─ web/                   # 原生 JS 单页 UI
-├─ samples/               # keygenme.exe（XOR 校验，正确输入 takeapart）、sleepy.exe（测试夹具）
-├─ tests/                 # 冒烟测试（静态 / 调试 / API / 固件+体检 / 根文件系统 / 硬件 / MCP / 助手 / 安全 / 评测集 / 浏览器 UI）
+│  ├─ index.html          # 页面结构（六个工作区 / 弹窗）
+│  ├─ css/style.css       # 主题、布局与各工作区样式
+│  └─ js/                 # app.js（静态/调试/固件/硬件/助手）、model.js（模型分析）
+├─ data/                  # 运行期数据（不入库）：config.json、projects/、db/、fw/、reports/、agent_sessions/、session.token
+├─ samples/               # keygenme.exe（XOR 校验，正确输入 takeapart）、sleepy.exe、injection_notice.bin（测试夹具）
+├─ tests/                 # 冒烟测试：静态/调试/API/固件/根文件系统/硬件/模拟器/工程/MCP/助手/安全/内存/评测集/浏览器 UI
 ├─ .github/workflows/ci.yml          # windows-latest：不依赖 Ghidra/GDB 的冒烟
 ├─ .github/workflows/core-nightly.yml # 自托管 runner：静态/调试/根文件系统/REA 核心冒烟
 ├─ .github/workflows/portable.yml    # 自托管 runner：构建并校验精简便携包
@@ -220,7 +234,7 @@ TakeApart/
 ├─ scripts/fetch-rea.ps1  # 可选：拉取并编译 REA（MCP 逆向桥）
 ├─ scripts/verify-portable.ps1 # 发布前校验：解压/运行时完整性/包内根文件系统冒烟
 ├─ THIRD-PARTY-NOTICES.md # 第三方组件与许可证说明
-└─ docs/                  # 截图
+└─ docs/                  # README 截图（由 webui 测试自动生成，路径已脱敏）
 ```
 
 ## 便携分发
@@ -278,6 +292,9 @@ vendor\python\python.exe tests\smoke_rootfs.py   :: 自建 SquashFS（LE/BE）+ 
 vendor\python\python.exe tests\fw_real_compare.py :: 可选：设 TAKEAPART_FW_SAMPLES 与 TAKEAPART_7Z，对 1-3 个真实固件解包并与 7-Zip 对比普通文件列表/大小
 vendor\python\python.exe tests\smoke_security.py :: 自起服务：token 策略/Host 校验、DPAPI 与解密失败提示、gdb_cmd 受信目录、confirm_writes 二次确认、argv 执行、防注入标签、dbg_eval 副作用审批、路径白名单与审批记忆、历史记录清理
 vendor\python\python.exe tests\smoke_hw.py       :: Altium SchDoc/PcbDoc/PcbLib 离线解析、SVG 渲染、BOM 导出与调试接口识别（需 Altium 样本，缺失时自动跳过）
+vendor\python\python.exe tests\smoke_emu.py      :: qemu-user 接入：ELF→qemu/gdb 架构映射、非 ELF/非法程序/特权端口/缺失根目录等安全错误路径（不需要本机装 qemu）
+vendor\python\python.exe tests\smoke_projects.py :: 设备工程存储：创建/更新/追加/删除、路径去重与数量上限、非法 ID/损坏文件容错
+vendor\python\python.exe tests\smoke_memory.py   :: 内存回归：会话/事件/工具缓存/DOM 上限 + 自起服务轮询浸泡与 RSS 阈值（Windows）
 vendor\python\python.exe tests\smoke_mcp.py      :: MCP 客户端：mock 服务启动/工具列举/调用/停止
 vendor\python\python.exe tests\smoke_rea.py      :: 可选：同级 rea 已构建时，启动 REA、列出 284 工具并调用 inspect_pe_imports
 vendor\python\python.exe tests\smoke_release.py  :: 退出自动释放：强杀/正常退出后子进程（Ghidra worker+JVM、gdb、调试目标）全部结束，临时文件与工程目录被清掉（需 Ghidra + GDB）
@@ -291,7 +308,7 @@ node tests\webui_hw_test.mjs                     :: 先启动服务；硬件工�
 node tests\webui_model_test.mjs                  :: 先启动服务；模型工作区 UI：自检 / 编辑另存 / 字节补丁 / 试跑开关（样例由脚本临时生成）
 ```
 
-GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上跑**不依赖 Ghidra / GDB** 的冒烟测试：安装锁定版本的 `requirements.txt` 并跑 `pip-audit` → Python/JS 语法检查 → 评测集自检 → 硬件 / MCP / 安全 / 固件（含体检）/ 根文件系统（SquashFS/cramfs/ext/FAT）冒烟；带 `concurrency` 取消重复运行、actions 固定 commit SHA、失败时上传 `data/*.log`。依赖更新由 Dependabot 每周提 PR，tag 发布见「发布与杀毒误报」。
+GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上跑**不依赖 Ghidra / GDB** 的冒烟测试：安装锁定版本的 `requirements.txt` 并跑 `pip-audit` → Python/JS 语法检查 → 评测集自检 → 硬件 / 模拟器接入 / 设备工程 / 内存回归 / MCP / 安全 / 固件（含体检）/ 根文件系统（SquashFS/cramfs/ext/FAT）冒烟；带 `concurrency` 取消重复运行、actions 固定 commit SHA、失败时上传 `data/*.log`。依赖更新由 Dependabot 每周提 PR，tag 发布见「发布与杀毒误报」。
 
 静态与调试主链路需要 `vendor/`（Ghidra/JDK/GDB），GitHub 托管 runner 没有这些二进制，因此放在 `.github/workflows/core-nightly.yml`：在带 `takeapart-vendor` 标签的自托管 Windows runner 上每日 03:00 或手动触发，依次跑 `smoke_static`（打开 / 反编译 / 改名 / 存库）、`smoke_debug`（stdin attach / 断点 / 单步 / 内存）、`smoke_rootfs`（全部根文件系统格式）和可选的 `smoke_rea`（同级 `../rea` 不存在时自动跳过）；如设置仓库变量 `TAKEAPART_FW_SAMPLES` / `TAKEAPART_7Z`，还会跑 `fw_real_compare.py` 做真实固件与 7-Zip 的文件列表/大小对比。精简便携包由 `.github/workflows/portable.yml` 在同类 runner 上构建：`build.ps1 -Clean -Smoke -Zip` → `verify-portable.ps1` 校验 → 上传 Actions artifact；tag 推送也会触发。
 

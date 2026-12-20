@@ -329,8 +329,18 @@ class Worker:
         from ghidra.program.util import DefaultLanguageService
         return DefaultLanguageService.getLanguageService().getLanguage(LanguageID(lang_id))
 
-    def _close_program(self, save=True):
+    def _drop_decomp(self):
+        """释放反编译器原生资源；改名/补丁后旧的缓存必须丢弃。"""
+        ifc = self._decomp
         self._decomp = None
+        if ifc is not None:
+            try:
+                ifc.dispose()
+            except Exception:
+                pass
+
+    def _close_program(self, save=True):
+        self._drop_decomp()
         self.entry_hint = 0
         if save and self.project is not None and self.program is not None:
             try:
@@ -1426,7 +1436,7 @@ class Worker:
                     program.getSymbolTable().createLabel(addr, name, SourceType.USER_DEFINED)
         except Exception as e:
             raise RuntimeError(f"重命名失败: {e}")
-        self._decomp = None
+        self._drop_decomp()
         return {"ea": ea, "name": self._name_at(ea) or name}
 
     def cmd_comment(self, args):
@@ -1520,7 +1530,7 @@ class Worker:
         applied = self._bytes(ea, len(data))
         if applied != data:
             raise RuntimeError("写入 Ghidra 数据库失败（读回校验不一致）")
-        self._decomp = None
+        self._drop_decomp()
         return result
 
     def cmd_ping(self, args):

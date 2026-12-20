@@ -6,6 +6,10 @@ __pycache__/
 *.pyc
 *.log
 
+# 本地临时产物（截图草稿、测试工作目录等）
+.screenshots/
+tests/_work/
+
 # 本地构建产物：启动器由 build.ps1 / gcc 从 launcher/TakeApart.c 编译，仓库不收录
 # （发布包走 GitHub Releases；samples/*.exe 是刻意保留的测试夹具）
 /TakeApart.exe
