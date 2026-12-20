@@ -384,4 +384,73 @@ if (SAMPLES / "via2.PcbDoc").is_file():
     print("    rejected:", "需要 .SchDoc / .PrjPcb")
 HW.reset()
 
+print("[11] PCB text rendering: special strings, rotation normalization, hidden annotations")
+from takeapart.hardware import _pcb_text_svg, _pcb_text_value, _render_pcb
+
+_comp = {"designator": "J11", "comment": "TF-CARD", "pattern": "P2P"}
+assert _pcb_text_value(".Designator", _comp) == "J11"
+assert _pcb_text_value(".Comment", _comp) == "TF-CARD"
+assert _pcb_text_value("  100nF  ", _comp) == "100nF"
+assert _pcb_text_value("   ", _comp) == ""
+
+
+def _X(x):
+    return x
+
+
+def _Y(y):
+    return -y
+
+
+# 导出文件常把同方向文字存成 180/270：统一成水平/垂直可读方向；非 90 倍数的角度保留
+assert "rotate(" not in _pcb_text_svg(
+    {"layer": 33, "x": 10, "y": 5, "height": 1.52, "rotation": 180.0, "text": "R203"}, "R203", _X, _Y)
+s270 = _pcb_text_svg(
+    {"layer": 33, "x": 10, "y": 5, "height": 1.52, "rotation": 270.0, "text": "J11"}, "J11", _X, _Y, "J11")
+assert 'rotate(-90.00' in s270 and 'text-anchor="middle"' in s270 and 'dominant-baseline="central"' in s270, s270
+assert 'data-comp="J11"' in s270
+assert "rotate(-45.00" in _pcb_text_svg(
+    {"layer": 33, "x": 0, "y": 0, "height": 1.0, "rotation": 45.0, "text": "A"}, "A", _X, _Y)
+smulti = _pcb_text_svg(
+    {"layer": 34, "x": 0, "y": 0, "height": 1.0, "rotation": 0, "text": "GND\r\nTX  RX"}, "GND\r\nTX  RX", _X, _Y)
+assert smulti.count("<tspan") == 2 and "TX  RX" in smulti, smulti
+assert "hwtext hwhidden" in _pcb_text_svg(
+    {"layer": 33, "x": 0, "y": 0, "height": 1.0, "rotation": 0, "text": "100nF"}, "100nF", _X, _Y, "C1", True)
+
+# 隐藏规则：COMMENTON=FALSE 隐藏注释；NAMEON=FALSE 隐藏位号；.Designator 特殊字符串解析为位号；
+# 没有任何标注文字的元件才在中心补画位号兜底
+_pcb_model = {
+    "extents": {"x1": 0, "y1": 0, "x2": 20, "y2": 20}, "outline": [], "contours": [],
+    "layers": [{"id": 33, "name": "Top Overlay", "kind": "overlay", "color": "#e8d96a"},
+               {"id": 72, "name": "Mechanical 16", "kind": "mechanical", "color": "#7d8b8f"}],
+    "tracks": [], "arcs": [], "polygons": [], "regions": [], "fills": [], "vias": [], "pads": [],
+    "components": [
+        {"index": 0, "designator": "U1", "comment": "MCU", "pattern": "QFN", "x": 5, "y": 5,
+         "layer": "TOP", "rotation": 0, "name_on": "TRUE", "comment_on": "FALSE"},
+        {"index": 1, "designator": "R1", "comment": "10k", "pattern": "0402", "x": 15, "y": 15,
+         "layer": "TOP", "rotation": 0, "name_on": "FALSE", "comment_on": "FALSE"},
+        {"index": 2, "designator": "C1", "comment": "", "pattern": "0402", "x": 18, "y": 5,
+         "layer": "TOP", "rotation": 0, "name_on": "TRUE", "comment_on": "TRUE"},
+    ],
+    "texts": [
+        {"layer": 33, "x": 5, "y": 8, "height": 1.5, "rotation": 180, "text": "U1", "component": 0, "is_comment": False},
+        {"layer": 33, "x": 5, "y": 2, "height": 1.5, "rotation": 0, "text": "MCU", "component": 0, "is_comment": True},
+        {"layer": 33, "x": 15, "y": 17, "height": 1.5, "rotation": 0, "text": "R1", "component": 1, "is_comment": False},
+        {"layer": 33, "x": 15, "y": 13, "height": 1.5, "rotation": 0, "text": "10k", "component": 1, "is_comment": True},
+        {"layer": 72, "x": 5, "y": 5, "height": 0.5, "rotation": 0, "text": ".Designator", "component": 0, "is_comment": False},
+    ],
+}
+_psvg = _render_pcb(_pcb_model)
+assert _psvg.count('class="hwtext hwhidden"') == 3, _psvg.count('class="hwtext hwhidden"')
+assert _psvg.count(">U1<") == 2, _psvg.count(">U1<")  # 位号 + .Designator 解析
+assert _psvg.count(">C1<") == 1 and 'data-comp="C1"' in _psvg  # 无标注文字元件的兜底位号
+assert ">MCU<" in _psvg and ">10k<" in _psvg  # 隐藏标注仍在 SVG 中，可由界面切换显示
+assert ".Designator<" not in _psvg
+if (SAMPLES / "via2.PcbDoc").is_file():
+    HW.open(str(SAMPLES / "via2.PcbDoc"))
+    _vsvg = HW.svg()
+    assert _vsvg.count(">Q1<") == 1, "real designator text should not be duplicated"
+    assert _vsvg.count(">2N3904<") == 1 and 'class="hwtext hwhidden"' in _vsvg, "hidden comment expected"
+    print("    via2: Q1 visible once, 2N3904 hidden (COMMENTON=FALSE), no duplicate synthetic designator")
+HW.reset()
 print("HW SMOKE: PASS")

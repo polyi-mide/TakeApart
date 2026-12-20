@@ -58,6 +58,7 @@ const S = {
   proj: { list: [], id: "", doc: null },
   hw: {
     state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null,
+    showHiddenText: false,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
     tool: "", pending: null, markers: [], measures: [], activeMark: null, annPath: null,
   },
@@ -2120,6 +2121,7 @@ async function openHardware(path) {
     S.hw.activeNet = null;
     S.hw.debug = null;
     S.hw.audit = null;
+    S.hw.showHiddenText = false;
     S.hw.mode = st.has_preview ? "preview" : "vector";
     $("#hwPath").value = st.path || path;
     await hwRenderAll(st);
@@ -2151,6 +2153,7 @@ async function hwRenderAll(st) {
   const canAnnotate = !!(st.has_svg && st.kind !== "project");
   $("#btnHwMark").disabled = !canAnnotate;
   $("#btnHwMeasure").disabled = !canAnnotate;
+  $("#btnHwHiddenText").classList.toggle("hidden", st.kind !== "pcb");
   $("#btnHwPreview").classList.toggle("hidden", !st.has_preview);
   $("#btnHwVector").classList.toggle("hidden", !st.has_svg);
   hwRenderLayers();
@@ -2203,6 +2206,7 @@ async function hwLoadSvg() {
   const vp = $("#hwViewport");
   vp.innerHTML = text;
   hwApplyLayerVisibility();
+  hwApplyTextVisibility();
   hwRenderOverlay();
 }
 
@@ -2242,6 +2246,16 @@ function hwApplyLayerVisibility() {
     const id = String(g.getAttribute("data-layer"));
     g.style.display = S.hw.hiddenLayers.has(id) ? "none" : "";
   });
+}
+
+function hwApplyTextVisibility() {
+  const svg = $("#hwViewport").querySelector("svg");
+  if (svg) svg.classList.toggle("hwshowhidden", !!S.hw.showHiddenText);
+  const btn = $("#btnHwHiddenText");
+  if (btn) {
+    btn.classList.toggle("on", !!S.hw.showHiddenText);
+    btn.setAttribute("aria-pressed", S.hw.showHiddenText ? "true" : "false");
+  }
 }
 
 function hwSetTab(name) {
@@ -2964,6 +2978,7 @@ async function hwSyncState() {
     S.hw.audit = null;
     S.hw.zoom = 1;
     S.hw.hiddenLayers = new Set();
+    S.hw.showHiddenText = false;
     S.hw.mode = hs.has_preview ? "preview" : "vector";
     $("#hwPath").value = hs.path || "";
     await hwRenderAll(hs);
@@ -2977,6 +2992,7 @@ async function hwClose() {
   S.hw.audit = null;
   S.hw.zoom = 1;
   S.hw.hiddenLayers = new Set();
+  S.hw.showHiddenText = false;
   S.hw.annPath = null;
   S.hw.markers = [];
   S.hw.measures = [];
@@ -2999,6 +3015,7 @@ async function hwClose() {
   $("#hwQuickStats").innerHTML = "";
   $("#hwStatusLine").textContent = "";
   $("#hwViewport").innerHTML = "";
+  hwApplyTextVisibility();
   hwResetPreviewSrc();
   $("#hwViewport").classList.add("hidden");
   $("#hwPreviewImg").classList.add("hidden");
@@ -3087,6 +3104,10 @@ function wireHardware() {
 
   $("#btnHwPreview").addEventListener("click", () => { S.hw.mode = "preview"; hwShowMode(); });
   $("#btnHwVector").addEventListener("click", () => { S.hw.mode = "vector"; hwShowMode(); });
+  $("#btnHwHiddenText").addEventListener("click", () => {
+    S.hw.showHiddenText = !S.hw.showHiddenText;
+    hwApplyTextVisibility();
+  });
   $("#btnHwMark").addEventListener("click", () => hwSetTool("mark"));
   $("#btnHwMeasure").addEventListener("click", () => hwSetTool("measure"));
   $("#btnHwFit").addEventListener("click", () => { S.hw.zoom = 1; hwApplyZoom(); });

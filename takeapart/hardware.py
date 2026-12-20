@@ -1231,6 +1231,9 @@ class HardwareEngine:
                 "rotation": _f64(data, body + 27),
                 "text": text,
                 "component": _i16(data, body + 7, -1),
+                # 记录标志：+40 为注释文字（受元件 COMMENTON 控制），+35 为镜像（底面向）
+                "is_comment": bool(_u8(data, body + 40, 0)),
+                "mirror": bool(_u8(data, body + 35, 0)),
             })
             pos = body + fontlen + 4 + textlen
         return out
@@ -1274,6 +1277,9 @@ class HardwareEngine:
                 "x": _num(props.get("X")), "y": _num(props.get("Y")),
                 "layer": props.get("LAYER") or "TOP",
                 "rotation": _safe_float(props.get("ROTATION")),
+                # 位号/注释文字的显示开关：Altium 中为 FALSE 时默认不显示在画布上
+                "name_on": props.get("NAMEON") or "",
+                "comment_on": props.get("COMMENTON") or "",
             })
         return out
 
@@ -1408,6 +1414,55 @@ def _layer_group(layer_id, layers):
     return info
 
 
+_PCB_TEXT_SCALE = 1.45  # Altium 字高是大写高度；Consolas 字宽 0.55em，放大后接近 Altium 笔画字体字宽（约 0.8×字高）
+
+
+def _pcb_text_value(raw, comp):
+    """解析 PCB 文字里的特殊字符串（.Designator/.Comment 等），返回最终显示文本。"""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if comp and s.startswith("."):
+        key = s.lstrip(".").strip().lower()
+        if key == "designator":
+            s = str(comp.get("designator") or "").strip()
+        elif key in ("comment", "value"):
+            s = str(comp.get("comment") or "").strip()
+        elif key in ("footprint", "pattern"):
+            s = str(comp.get("pattern") or "").strip()
+    return s
+
+
+def _pcb_text_svg(t, text, X, Y, comp_name="", hidden=False):
+    """渲染一条 PCB 文字：以坐标为中心、统一成可读方向（0/180 水平，90/270 垂直），多行拆成 tspan。"""
+    lines = [ln.strip() for ln in re.split(r"\r\n|\r|\n", text) if ln.strip()]
+    if not lines:
+        return ""
+    lines = [ln[:120] for ln in lines[:8]]
+    fs = max(0.25, float(t.get("height") or 1.0) * _PCB_TEXT_SCALE)
+    col = _layer_color(t["layer"])
+    rot = float(t.get("rotation") or 0) % 360.0
+    # 部分导出工具把同方向文字存成 0/180 或 90/270：统一成水平/垂直可读方向，避免倒置
+    if rot <= 1.0 or abs(rot - 180.0) <= 1.0 or rot >= 359.0:
+        rot = 0.0
+    elif abs(rot - 90.0) <= 1.0 or abs(rot - 270.0) <= 1.0:
+        rot = 90.0
+    cx, cy = X(t["x"]), Y(t["y"])
+    line_h = fs * 1.18
+    y0 = cy - (len(lines) - 1) * line_h / 2.0
+    attrs = ('class="%s" fill="%s" font-size="%.3f" text-anchor="middle" '
+             'dominant-baseline="central"' % ("hwtext hwhidden" if hidden else "hwtext", col, fs))
+    if comp_name:
+        attrs += ' data-comp="%s"' % _esc(comp_name)
+    if rot:
+        attrs += ' transform="rotate(%.2f %.3f %.3f)"' % (-rot, cx, cy)
+    if len(lines) == 1:
+        return '<text x="%.3f" y="%.3f" %s>%s</text>' % (cx, y0, attrs, _esc(lines[0]))
+    spans = "".join('<tspan x="%.3f" y="%.3f">%s</tspan>' % (cx, y0 + i * line_h, _esc(ln))
+                    for i, ln in enumerate(lines))
+    return '<text %s>%s</text>' % (attrs, spans)
+
+
 def _render_pcb(m):
     ext = m["extents"]
     minx, maxx = ext["x1"], ext["x2"]
@@ -1436,7 +1491,10 @@ def _render_pcb(m):
                _poly_path(m.get("contours") or [m.get("outline") or []], X, Y))
     out.append('<style>'
                '.hwsvg{background:#0b1013}'
-               '.hwsvg text{font-family:Consolas,monospace;dominant-baseline:middle}'
+               '.hwsvg text{font-family:Consolas,monospace}'
+               '.hwsvg .hwtext{paint-order:stroke;stroke:#0b1013;stroke-width:.16em;stroke-opacity:.78;stroke-linejoin:round}'
+               '.hwsvg .hwhidden{display:none}'
+               '.hwsvg.hwshowhidden .hwhidden{display:inline}'
                '.hwsvg .board{fill:#101a1e;stroke:#8fd3a6;stroke-width:.18}'
                '.hwsvg .hwLayer{transition:opacity .12s}'
                '</style>')
@@ -1450,8 +1508,8 @@ def _render_pcb(m):
                     m["extents"]["x2"] - m["extents"]["x1"], m["extents"]["y2"] - m["extents"]["y1"]))
     # 先画铜/丝印/机械，再画孔和元件文字
     groups = {}
-    comp_des = {c["index"]: c.get("designator") or ""
-                for c in m["components"] if c.get("index") is not None}
+    comp_by_idx = {c["index"]: c for c in m["components"] if c.get("index") is not None}
+    comp_des = {i: (c.get("designator") or "") for i, c in comp_by_idx.items()}
     def add(lid, body):
         groups.setdefault(int(lid or 1), []).append(body)
 
@@ -1506,20 +1564,40 @@ def _render_pcb(m):
         if cname:
             body = '<g data-comp="%s">%s</g>' % (_esc(cname), body)
         add(lid, body)
+    # Texts6 已包含真实丝印/装配文字（含位号、型号、引脚号与 .Designator 等特殊字符串）：
+    # 解析后按真实位置渲染；受元件 NAMEON/COMMENTON 控制而隐藏的标注默认不显示（可在界面切换查看）
+    annotated, resolved_all = set(), set()
     for t in m["texts"]:
-        if not t["text"]:
+        ci = t.get("component")
+        comp = comp_by_idx.get(ci) if isinstance(ci, int) and ci >= 0 else None
+        raw = str(t.get("text") or "").strip()
+        hidden = False
+        if comp is not None:
+            des = str(comp.get("designator") or "").strip()
+            com = str(comp.get("comment") or "").strip()
+            name_off = str(comp.get("name_on") or "").upper() == "FALSE"
+            comment_off = str(comp.get("comment_on") or "").upper() == "FALSE"
+            if (t.get("is_comment") or (com and raw == com)) and comment_off:
+                hidden = True
+            elif des and raw == des and name_off:
+                hidden = True
+        text = _pcb_text_value(t.get("text"), comp)
+        if not text:
             continue
-        fs = max(0.25, t["height"] or 1.0)
-        col = _layer_color(t["layer"])
-        rot = -float(t.get("rotation") or 0)
-        add(t["layer"], '<text x="%.3f" y="%.3f" font-size="%.3f" fill="%s" text-anchor="middle" '
-                        'transform="rotate(%.2f %.3f %.3f)">%s</text>' %
-            (X(t["x"]), Y(t["y"]), fs, col, rot, X(t["x"]), Y(t["y"]), _esc(t["text"][:200])))
+        resolved_all.add(text)
+        if comp is not None:
+            annotated.add(ci)
+        cname = comp_des.get(ci, "") if isinstance(ci, int) and ci >= 0 else ""
+        node = _pcb_text_svg(t, text, X, Y, cname, hidden)
+        if node:
+            add(t["layer"], node)
     for c in m["components"]:
-        if not c.get("designator"):
+        des = str(c.get("designator") or "").strip()
+        if not des or c.get("index") in annotated or des in resolved_all:
             continue
-        add(33, '<text data-comp="%s" x="%.3f" y="%.3f" font-size="%.3f" fill="#f3e8b0" text-anchor="middle">%s</text>' %
-            (_esc(c["designator"]), X(c["x"]), Y(c["y"]), 0.9, _esc(c["designator"])))
+        add(33, '<text class="hwtext" data-comp="%s" x="%.3f" y="%.3f" font-size="0.9" fill="#f3e8b0" '
+                'text-anchor="middle" dominant-baseline="central">%s</text>' %
+            (_esc(des), X(c["x"]), Y(c["y"]), _esc(des)))
     # 图层顺序：底层先画，顶层最后
     order = sorted(groups.keys(), key=lambda x: (x not in (32, 2, 39), x))
     for lid in order:

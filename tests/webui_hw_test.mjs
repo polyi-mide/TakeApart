@@ -231,6 +231,24 @@ async function main() {
   await waitFor(`document.querySelector('#hwPaneAudit').classList.contains('active') && document.querySelector('#hwAudit').textContent.includes('需要打开')`, 8000, "pcb audit hint");
   console.log("    pcb audit hint ok");
 
+  console.log("[4c] hidden annotation toggle on PCB");
+  const hiddenText = await evaluate(`(() => {
+    const btn = document.querySelector('#btnHwHiddenText');
+    const svg = document.querySelector('#hwViewport svg');
+    if (!btn || !svg) return { ok: false, reason: 'missing btn/svg' };
+    const hidden = [...svg.querySelectorAll('text.hwhidden')];
+    const before = hidden.length ? getComputedStyle(hidden[0]).display : '';
+    btn.click();
+    const on = svg.classList.contains('hwshowhidden') && btn.classList.contains('on');
+    const after = hidden.length ? getComputedStyle(hidden[0]).display : '';
+    btn.click();
+    const off = !svg.classList.contains('hwshowhidden');
+    return { ok: !btn.classList.contains('hidden') && hidden.length > 0 && before === 'none'
+             && after !== 'none' && on && off, hidden: hidden.length, before, after, on, off };
+  })()`);
+  console.log("    hidden-text toggle:", JSON.stringify(hiddenText));
+  if (!hiddenText.ok) throw new Error("hidden annotation toggle failed: " + JSON.stringify(hiddenText));
+
   console.log("[5] open SchDoc via hardware workspace");
   await evaluate(`(() => {
     document.querySelector('#hwPath').value = ${JSON.stringify(SCH)};
