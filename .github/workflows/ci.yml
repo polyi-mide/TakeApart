@@ -38,13 +38,13 @@ jobs:
 
       - name: Syntax check (Python + JS)
         run: |
-          python -m py_compile takeapart/server.py takeapart/agent.py takeapart/emulator.py takeapart/projects.py takeapart/hwaudit.py takeapart/fwhealth.py takeapart/session_auth.py takeapart/secretstore.py takeapart/desktop.py run.py
+          python -m py_compile takeapart/server.py takeapart/agent.py takeapart/emulator.py takeapart/emu_install.py takeapart/projects.py takeapart/hwaudit.py takeapart/chipdb.py takeapart/cross.py takeapart/fwhealth.py takeapart/session_auth.py takeapart/secretstore.py takeapart/desktop.py run.py
           node --check web/js/app.js
 
       - name: PowerShell syntax check (init.ps1 / build.ps1 / scripts)
         shell: pwsh
         run: |
-          foreach ($f in @("init.ps1", "build.ps1", "scripts/fetch-ghidra.ps1", "scripts/fetch-llm.ps1", "scripts/fetch-rea.ps1")) {
+          foreach ($f in @("init.ps1", "build.ps1", "scripts/fetch-ghidra.ps1", "scripts/fetch-llm.ps1", "scripts/fetch-rea.ps1", "scripts/fetch-emu.ps1")) {
             $tokens = $null
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile("$PWD/$f", [ref]$tokens, [ref]$errors) | Out-Null
@@ -56,7 +56,8 @@ jobs:
         shell: pwsh
         run: |
           $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          & $csc /nologo /target:winexe /optimize+ /codepage:65001 /r:System.dll /out:TakeApart.exe launcher/TakeApart.cs
+          # 注意：.NET Framework 自带的 csc.exe 不认正斜杠路径（launcher/TakeApart.cs 会报 CS1504），必须用反斜杠
+          & $csc /nologo /target:winexe /optimize+ /codepage:65001 /r:System.dll /out:TakeApart.exe launcher\TakeApart.cs
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path TakeApart.exe)) { Write-Error "launcher build failed"; exit 1 }
           Write-Host "launcher build OK"
 
