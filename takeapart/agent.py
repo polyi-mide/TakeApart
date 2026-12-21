@@ -11,6 +11,7 @@
 - mock    : 测试用
 """
 
+import copy
 import json
 import os
 import re
@@ -56,12 +57,14 @@ _CACHEABLE_TOOLS = frozenset({
     "read_hex", "search_bytes", "find_gadgets",
     "fw_scan", "fw_deep", "fw_health", "fw_diff",
     "hw_info", "hw_components", "hw_nets", "hw_layers", "hw_query", "hw_debug", "hw_audit",
+    "cross_analyze",
     "model_info", "model_tensors", "model_security", "model_strings", "model_hex",
 })
 # 纯本地、互不共享会话状态的只读工具：模型同一轮里给出多个调用时可以并行。
 _PARALLEL_TOOLS = frozenset({
     "fw_scan", "fw_deep", "fw_health", "fw_diff",
     "hw_info", "hw_components", "hw_nets", "hw_layers", "hw_query", "hw_debug", "hw_audit",
+    "cross_analyze",
     "model_info", "model_tensors", "model_security", "model_strings", "model_hex",
 })
 # 会改变目标/工程状态的工具：执行后清空只读缓存。
@@ -205,6 +208,7 @@ LOCAL_TOOLS = [
     ("search_bytes", "pattern,max", "按十六进制字节模式搜索"),
     ("hw_info", "", "硬件文件概况"),
     ("hw_audit", "", "原理图安全审查"),
+    ("cross_analyze", "firmware,rootfs", "软硬联动分析（板卡+固件+解包目录）"),
     ("model_info", "", "AI 模型文件概况"),
 ]
 
@@ -563,6 +567,16 @@ TOOL_SPECS = [
         },
     },
     {
+        "name": "cross_analyze",
+        "desc": "软硬联动分析：把当前打开的硬件文件（原理图/PCB）与固件文件、解包根目录联合分析。返回 MCU/Flash 芯片档案与建议的静态载入参数（Ghidra proc / 基址 / 调试口）、固件大小与板上 Flash 容量拟合、固件前 4 MB 中匹配到的芯片型号字符串（偏移+上下文，板上无型号时给出芯片家族/框架线索）、原理图审查与固件体检发现合并，以及跨域联合风险（调试口暴露+固件弱登录、硬编码凭据+调试口、固件超出 Flash 容量、Flash 总线暴露等）。只读；需先用 hw_open 打开硬件文件。",
+        "fn": "tool_cross_analyze",
+        "write": False,
+        "params": {
+            "firmware": {"type": "string", "description": "固件文件绝对路径，可空（默认用当前静态分析目标）"},
+            "rootfs": {"type": "string", "description": "解包后的根文件系统目录绝对路径，可空"},
+        },
+    },
+    {
         "name": "model_open",
         "desc": "打开 AI 模型文件并做只读结构解析：GGUF/GGML、safetensors、ONNX、PyTorch/pickle、TFLite、RKNN、ncnn、HDF5、NPY/NPZ、Paddle、CoreML。返回格式、张量数、参数量与安全审计摘要。",
         "fn": "tool_model_open",
@@ -816,6 +830,7 @@ class AgentManager:
         self._approved_roots = set()  # 用户在确认卡里允许过的路径（仅本次会话，精确到该文件/目录）
         self._key_error = ""          # DPAPI 解密失败原因（非空时界面提示重新填写）
         self._stored_key_raw = ""     # 无法解密的旧密文，未重新填写前不覆盖
+        self._cfg_cache = {"key": None, "cfg": None, "err": "", "raw": ""}
         self.local = LocalLLM(self.base_dir, Path(settings_path).parent)
         self._tool_map = {t["name"]: t for t in TOOL_SPECS}
 
@@ -828,6 +843,18 @@ class AgentManager:
             return {}
 
     def load_config(self):
+        # 按 config.json 的 mtime + 大小缓存：/api/agent/state 每 900ms 轮询会调用
+        # masked_config() 与 brain_status()，避免每次重复读盘并做 DPAPI 解密
+        try:
+            st = self.settings_path.stat()
+            key = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            key = None
+        cached = self._cfg_cache
+        if cached["key"] == key and cached["cfg"] is not None:
+            self._key_error = cached["err"]
+            self._stored_key_raw = cached["raw"]
+            return copy.deepcopy(cached["cfg"])
         raw = self._read_cfg_file()
         a = raw.get("agent")
         cfg = dict(AGENT_DEFAULTS)
@@ -842,6 +869,10 @@ class AgentManager:
             err = str(e)
         self._key_error = err
         self._stored_key_raw = stored if err else ""
+        cached["key"] = key
+        cached["cfg"] = copy.deepcopy(cfg)
+        cached["err"] = err
+        cached["raw"] = self._stored_key_raw
         return cfg
 
     def save_config(self, patch):
@@ -854,8 +885,21 @@ class AgentManager:
             stored = {k: cfg[k] for k in AGENT_DEFAULTS}
             stored["api_key"] = keep_blob or secretstore.protect(str(cfg.get("api_key") or ""))
             raw["agent"] = stored
-            self.settings_path.write_text(
-                json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+            # 原子写入，避免异常退出留下半截配置（密钥密文）
+            tmp = self.settings_path.with_name(
+                f"{self.settings_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                tmp.write_text(
+                    json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, self.settings_path)
+            finally:
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+            self._cfg_cache["key"] = None
+            self._cfg_cache["cfg"] = None
             if "api_key" in patch:
                 self._key_error = ""
                 self._stored_key_raw = ""
@@ -1105,6 +1149,32 @@ class AgentManager:
                     f"板框 {summ.get('board') or summ.get('size') or '?'} | "
                     f"元件 {len(hst.get('components') or [])} 网络 {len(hst.get('nets') or [])}"
                     f" 层 {len(hst.get('layers') or [])}")
+                try:
+                    hd = self.hw.debug()
+                    clues = []
+                    for c in (hd.get("mcu") or []):
+                        pr = c.get("profile") or {}
+                        if not pr:
+                            continue
+                        bits = [x for x in (pr.get("core"), pr.get("proc"),
+                                            ("基址 " + pr["base"]) if pr.get("base") else "") if x]
+                        clues.append("%s %s(%s)" % (c.get("designator") or "?",
+                                                    c.get("comment") or c.get("matched") or "?",
+                                                    ", ".join(bits) or pr.get("arch_label") or "?"))
+                        if len(clues) >= 2:
+                            break
+                    for c in (hd.get("flash") or []):
+                        if c.get("capacity_label"):
+                            clues.append("%s %s(%s)" % (c.get("designator") or "?",
+                                                        c.get("comment") or c.get("matched") or "?",
+                                                        c["capacity_label"]))
+                        if len(clues) >= 4:
+                            break
+                    if clues:
+                        parts.append("硬件线索: " + " ; ".join(clues))
+                except Exception:
+                    pass
+                parts.append("软硬联动: 可用 cross_analyze 结合固件/解包目录分析（型号匹配、容量拟合、联合风险）")
             except Exception:
                 parts.append(f"硬件: 已打开 {getattr(self.hw, 'path', '')}")
         model = self._model_data
@@ -2194,6 +2264,51 @@ class AgentManager:
             "findings": items,
             "truncated": bool(raw.get("truncated")) or len(items) < len(all_items),
             "notes": raw.get("notes") or [],
+        }
+
+    def tool_cross_analyze(self, args):
+        self._require_hw()
+        fw = str(args.get("firmware") or "").strip()
+        if not fw:
+            meta = self.static.meta or {}
+            fw = str(meta.get("path") or "")
+        root = str(args.get("rootfs") or "").strip()
+        raw = self.hw.cross(fw, root)
+        board = raw.get("board") or {}
+        fwinfo = raw.get("firmware") or None
+        rootfs = raw.get("rootfs") or None
+        audit = raw.get("audit") or None
+        return {
+            "path": raw.get("path"), "name": raw.get("name"),
+            "suggested": raw.get("suggested") or {},
+            "fit": raw.get("fit"),
+            "summary": raw.get("summary") or {},
+            "mcu": list(board.get("mcu") or [])[:8],
+            "flash": list(board.get("flash") or [])[:8],
+            "buses": list(board.get("buses") or [])[:12],
+            "firmware": ({
+                "path": fwinfo.get("path"), "name": fwinfo.get("name"),
+                "size": fwinfo.get("size"), "size_label": fwinfo.get("size_label"),
+                "truncated": fwinfo.get("truncated"), "magic": fwinfo.get("magic"),
+                "markers": fwinfo.get("markers"),
+                "matches": list(fwinfo.get("matches") or [])[:24],
+                "hints": list(fwinfo.get("hints") or [])[:10],
+            } if fwinfo else None),
+            "rootfs": ({
+                "root": rootfs.get("root"), "files": rootfs.get("files"),
+                "bytes": rootfs.get("bytes"), "summary": rootfs.get("summary"),
+                "total_findings": rootfs.get("total_findings"),
+                "findings": list(rootfs.get("findings") or [])[:12],
+                "accounts": rootfs.get("accounts"),
+                "credentials": rootfs.get("credentials"),
+                "credentials_masked": rootfs.get("credentials_masked"),
+            } if rootfs else None),
+            "audit": ({
+                "summary": audit.get("summary"), "stats": audit.get("stats"),
+                "total": audit.get("total"), "top": list(audit.get("top") or [])[:10],
+            } if audit else None),
+            "risks": list(raw.get("risks") or [])[:30],
+            "notes": list(raw.get("notes") or [])[:12],
         }
 
     # ---------------- tools: model files ----------------

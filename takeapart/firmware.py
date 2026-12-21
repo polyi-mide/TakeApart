@@ -31,6 +31,10 @@ MAX_FILES = 10000
 _DEEP_CACHE = {}
 _DEEP_CACHE_MAX = 8
 _DEEP_LOCK = threading.Lock()
+# 快速扫描结果缓存（按路径 + mtime + 大小 + 偏移）：重复扫描同一固件直接复用，文件变化自动失效
+_SCAN_CACHE = {}
+_SCAN_CACHE_MAX = 8
+_SCAN_LOCK = threading.Lock()
 
 _WIN_RESERVED = {"CON", "PRN", "AUX", "NUL",
                  "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
@@ -147,10 +151,18 @@ def scan_firmware(path: str, offset: int = 0):
     p = Path(path)
     if not p.is_file():
         raise RuntimeError(f"文件不存在: {p}")
-    size = p.stat().st_size
+    st = p.stat()
+    size = st.st_size
     offset = max(0, int(offset or 0))
     if size and offset >= size:
         raise RuntimeError("偏移超出文件范围")
+    key = (str(p.resolve()), st.st_mtime_ns, size, offset)
+    with _SCAN_LOCK:
+        cached = _SCAN_CACHE.get(key)
+    if cached is not None:
+        out = dict(cached)
+        out["hits"] = [dict(h) for h in cached.get("hits") or []]
+        return out
     with p.open("rb") as f:
         if offset:
             f.seek(offset)
@@ -184,10 +196,10 @@ def scan_firmware(path: str, offset: int = 0):
                 continue
             if kind == "elf":
                 label = _elf_label(data, pos)
-            key = (base + off, kind)
-            if key in seen:
+            hit_key = (base + off, kind)
+            if hit_key in seen:
                 continue
-            seen.add(key)
+            seen.add(hit_key)
             hits.append({
                 "offset": base + off,
                 "kind": kind,
@@ -202,7 +214,7 @@ def scan_firmware(path: str, offset: int = 0):
         from . import fwmagic
         hits = fwmagic.dedupe_containers(hits, data, base)
 
-    return {
+    result = {
         "path": str(p),
         "file_size": size,
         "scanned": base + len(data),
@@ -211,6 +223,11 @@ def scan_firmware(path: str, offset: int = 0):
         "hits": hits[:MAX_HITS],
         "hit_truncated": capped or len(hits) > MAX_HITS,
     }
+    with _SCAN_LOCK:
+        if len(_SCAN_CACHE) >= _SCAN_CACHE_MAX:
+            _SCAN_CACHE.pop(next(iter(_SCAN_CACHE)))
+        _SCAN_CACHE[key] = result
+    return result
 
 
 def deep_scan_firmware(path: str, offset: int = 0, size: int = DEFAULT_DEEP,

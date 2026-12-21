@@ -198,7 +198,7 @@ class Worker:
             raise RuntimeError(f"无法把 org.jpype.jar 复制到 ASCII 目录: {e}")
         core.__file__ = str(dst_dir / "jpype" / "_core.py")
 
-    def _ensure_jvm(self):
+    def _ensure_jvm(self, xmx_hint=""):
         if self._jvm_ready:
             return
         if self._jvm_error:
@@ -217,9 +217,9 @@ class Worker:
             from pyghidra.launcher import HeadlessPyGhidraLauncher
             self._ascii_support_jar()
             launcher = HeadlessPyGhidraLauncher(install_dir=ghidra_dir)
-            # JPype 不设 -Xmx 时默认上限是物理内存的 25%（32G 机器上可达 8G），
-            # 这里按 Ghidra analyzeHeadless 的默认 2G 封顶，可用环境变量覆盖
-            xmx = str(os.environ.get("TAKEAPART_JVM_XMX") or "2g").strip()
+            # 堆上限优先级：父进程按物理内存/文件大小算出的提示（OOM 重试时会放大）
+            # > 环境变量 TAKEAPART_JVM_XMX > 2g 兜底；JPype 未设置时默认只给物理内存 25%
+            xmx = str(xmx_hint or os.environ.get("TAKEAPART_JVM_XMX") or "2g").strip()
             if xmx and not any(str(a).lower().startswith("-xmx") for a in launcher.vm_args):
                 launcher.add_vmargs(f"-Xmx{xmx}")
             launcher.start()
@@ -365,7 +365,7 @@ class Worker:
             raise RuntimeError(f"文件不存在: {path}")
         if path.lower().endswith((".gzf", ".gpr", ".rep")):
             raise RuntimeError("Ghidra 工程包不能直接当作输入；请打开原始二进制文件")
-        self._ensure_jvm()
+        self._ensure_jvm(str(args.get("xmx") or ""))
         from java.io import File
         from ghidra.base.project import GhidraProject
         self._close_program()
@@ -444,7 +444,16 @@ class Worker:
         try:
             analyze(program)
         except Exception as e:
-            raise RuntimeError(f"Ghidra 自动分析失败: {e}")
+            msg = str(e)
+            # 失败后释放半成品工程，避免把已损坏的分析状态留在内存里
+            try:
+                self._close_program(save=False)
+            except Exception:
+                pass
+            if ("OutOfMemoryError" in msg or "Java heap space" in msg
+                    or "GC overhead limit exceeded" in msg):
+                raise RuntimeError(f"Ghidra 自动分析失败（内存不足）: {msg}")
+            raise RuntimeError(f"Ghidra 自动分析失败: {msg}")
 
         if want_entry:
             self._mark_entry(want_entry)

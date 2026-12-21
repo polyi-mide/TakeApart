@@ -258,8 +258,12 @@ def _is_temp_copy(path):
 
 class GdbSession:
     def __init__(self):
-        self._lock = threading.RLock()
-        self._cv = threading.Condition(self._lock)
+        self._lock = threading.RLock()          # 会话状态锁（可重入）
+        # MI 命令必须严格串行：同一时刻只允许一条命令在途。等待响应时会释放 _lock，
+        # 若不额外加 _send_lock，并发请求（如断点 + 观察点同时提交、轮询与操作重叠）
+        # 会覆盖 _awaiting 并把先发命令的响应当迟到响应丢弃，导致 15s 超时。
+        self._send_lock = threading.Lock()
+        self._io_cv = threading.Condition(threading.Lock())  # 保护 _results / _awaiting，独立于状态锁
         self.proc = None
         self._reader = None
         self._tok = 1
@@ -289,6 +293,7 @@ class GdbSession:
         self.entry_stopped = False
         self.thread_id = ""
         self.frame_level = 0
+        self._py_dump = False  # 正在丢弃 gdb 内嵌 Python 初始化失败的多行转储
 
     # ---------- plumbing ----------
     _NOISE = (
@@ -307,10 +312,24 @@ class GdbSession:
             return
         if "_execute_unwinders function is missing" in text:
             return
-        # 内置 GDB 的 Python 模块只影响 pretty-printer，本项目不使用；过滤相关噪声
+        # 内置 GDB / gdb-multiarch 的 Python 模块只影响 pretty-printer，本项目不使用；过滤相关噪声
         if any(part in text for part in self._NOISE):
             return
-        if text.strip().lower().endswith("gdb.exe: warning:"):
+        stripped = text.strip()
+        if self._py_dump:
+            # Python 初始化失败时的多行转储（"  PYTHONHOME = ..." / "  sys.path = [" … "  ]"）
+            if text.startswith("  ") or stripped in ("]", ")"):
+                return
+            self._py_dump = False
+            if stripped.startswith(("Python initialization failed", "Fatal Python error")):
+                return
+        if stripped.startswith("Python path configuration:"):
+            self._py_dump = True
+            return
+        if stripped.startswith(("Python initialization failed", "Fatal Python error")):
+            return
+        low = stripped.lower()
+        if low.endswith("gdb.exe: warning:") or low.endswith("gdb-multiarch.exe: warning:"):
             return
         self.console.append(text)
         self.console_seq += 1
@@ -337,12 +356,12 @@ class GdbSession:
                     tok = int(token)
                 except ValueError:
                     return
-                with self._cv:
+                with self._io_cv:
                     # 命令超时后迟到的响应没人接收了，直接丢弃，避免 _results 越积越多
                     if tok != self._awaiting:
                         return
                     self._results[tok] = (klass, payload)
-                    self._cv.notify_all()
+                    self._io_cv.notify_all()
             elif klass == "error":
                 self._log(f"[gdb] error: {payload.get('msg', '')}")
             return
@@ -428,43 +447,45 @@ class GdbSession:
         except Exception as e:
             self._log(f"[gdb] reader error: {e}")
         finally:
-            with self._cv:
+            with self._io_cv:
                 self.running = False
                 if self.active:
                     self._log("[gdb] 调试器进程已退出")
-                self._cv.notify_all()
+                self._io_cv.notify_all()
 
     def _require(self):
         if not self.proc or self.proc.poll() is not None:
             raise RuntimeError("GDB 未运行（请先点“加载”）")
 
     def send(self, cmd, timeout=15.0):
-        with self._lock:
+        # _send_lock 串行化所有 MI 命令；等待响应只释放 _io_cv 的锁，_send_lock 始终持有，
+        # 避免并发请求互相覆盖 _awaiting（_lock 只用于保护会话状态，可能在 wait 时被释放）
+        with self._send_lock:
             self._require()
             token = self._tok
             self._tok += 1
             cmd_name = cmd[1:] if cmd.startswith("-") else cmd
-            with self._cv:
+            with self._io_cv:
                 self._awaiting = token
             try:
                 self.proc.stdin.write(f"{token}-{cmd_name}\n")
                 self.proc.stdin.flush()
             except Exception as e:
-                with self._cv:
+                with self._io_cv:
                     self._awaiting = None
                 raise RuntimeError(f"向 GDB 发送命令失败: {e}")
             deadline = time.time() + timeout
-            while token not in self._results:
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    with self._cv:
+            with self._io_cv:
+                while token not in self._results:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
                         self._results.pop(token, None)
                         self._awaiting = None
-                    raise RuntimeError(f"GDB 命令超时: {cmd}")
-                if not self.proc or self.proc.poll() is not None:
-                    raise RuntimeError("GDB 进程已退出")
-                self._cv.wait(min(remaining, 0.5))
-            with self._cv:
+                        raise RuntimeError(f"GDB 命令超时: {cmd}")
+                    if not self.proc or self.proc.poll() is not None:
+                        self._awaiting = None
+                        raise RuntimeError("GDB 进程已退出")
+                    self._io_cv.wait(min(remaining, 0.5))
                 klass, payload = self._results.pop(token)
                 self._awaiting = None
         if klass == "error":
@@ -511,8 +532,9 @@ class GdbSession:
             self._reg_names = None
             self._snap = None
             self._snap_seq = -1
-            self._results.clear()
-            self._awaiting = None
+            with self._io_cv:
+                self._results.clear()
+                self._awaiting = None
             self.console.clear()
             self.console_seq = 0
             self._reader = threading.Thread(target=self._reader_loop, name="gdb-reader", daemon=True)
@@ -968,8 +990,9 @@ class GdbSession:
         self.stopped = False
         self.exited = False
         self.pid = None
-        self._results.clear()
-        self._awaiting = None
+        with self._io_cv:
+            self._results.clear()
+            self._awaiting = None
         self.breakpoints = {}
         self.modules = []
         self.thread_id = ""
@@ -1016,8 +1039,9 @@ class GdbSession:
         self.stopped = False
         self.exited = False
         self.pid = None
-        self._results.clear()
-        self._awaiting = None
+        with self._io_cv:
+            self._results.clear()
+            self._awaiting = None
         self.breakpoints = {}
         self.modules = []
         self.thread_id = ""

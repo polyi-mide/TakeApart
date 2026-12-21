@@ -37,6 +37,7 @@ if (!fs.existsSync(PCB) || !fs.existsSync(SCH)) {
   process.exit(0);
 }
 const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), "takeapart_hw_edge_"));
+const CROSS_TMP = fs.mkdtempSync(path.join(os.tmpdir(), "takeapart_hw_cross_"));
 // 截图会进入公开的 README：拍之前把本机路径换成相对写法（见 ui_mask.mjs）
 const SHOT_MASKS = [[ROOT, "TakeApart"], [path.dirname(ROOT), ".."], [HW_DIR, "samples\\hw"]];
 
@@ -298,6 +299,48 @@ async function main() {
   if (!mdRes.ok || !mdText.includes("原理图安全审查报告")) throw new Error("audit markdown export failed: " + mdRes.status);
   console.log("    audit report chars:", mdText.length);
 
+  console.log("[5b] cross tab: board + firmware link analysis");
+  const crossFw = path.join(CROSS_TMP, "demo_fw.bin");
+  fs.writeFileSync(crossFw, Buffer.concat([
+    Buffer.alloc(128),
+    Buffer.from("STM32F103C8T6 boot\0W25Q64JVSSIQ\0U-Boot 2023.10\0", "latin1"),
+    Buffer.alloc(256, 0xff),
+  ]));
+  await evaluate(`document.querySelector('#hwTabs button[data-hwtab="cross"]').click()`);
+  await waitFor(`document.querySelector('#hwPaneCross').classList.contains('active')`, 5000, "cross pane");
+  await evaluate(`(() => {
+    document.querySelector('#hwCrossFw').value = ${JSON.stringify(crossFw)};
+    document.querySelector('#hwCrossRoot').value = "";
+    document.querySelector('#btnHwCrossRun').click();
+    return true;
+  })()`);
+  await waitFor(`(document.querySelector('#hwCrossSummary').textContent || '').includes('高危')`, 20000, "cross summary");
+  const cross = await evaluate(`({
+    summary: document.querySelector('#hwCrossSummary').textContent.trim(),
+    text: document.querySelector('#hwCross').textContent.replace(/\\s+/g, ' ').trim().slice(0, 400),
+    hasExport: !!document.querySelector('#btnHwCrossExport'),
+    hasRun: !!document.querySelector('#btnHwCrossRun')
+  })`);
+  console.log("    cross:", JSON.stringify(cross));
+  if (!cross.hasExport || !cross.hasRun) throw new Error("cross controls missing");
+  if (!cross.text.includes("STM32F1")) throw new Error("cross result missing firmware chip hint: " + cross.text.slice(0, 200));
+  if (!cross.text.includes("U-Boot")) throw new Error("cross result missing firmware marker: " + cross.text.slice(0, 200));
+  const crossApi = await fetch("http://127.0.0.1:8721/api/hw/cross", {
+    method: "POST",
+    headers: { "X-TakeApart-Token": TOKEN, "Content-Type": "application/json" },
+    body: JSON.stringify({ firmware: crossFw, rootfs: "" }),
+  });
+  const crossJson = await crossApi.json();
+  if (!crossApi.ok || !crossJson.firmware || !(crossJson.hints || []).length) {
+    throw new Error("cross API failed: " + crossApi.status + " " + JSON.stringify(crossJson).slice(0, 200));
+  }
+  const crossMd = await fetch(`http://127.0.0.1:8721/api/hw/cross.md?firmware=${encodeURIComponent(crossFw)}`, {
+    headers: { "X-TakeApart-Token": TOKEN },
+  });
+  const crossMdText = await crossMd.text();
+  if (!crossMd.ok || !crossMdText.includes("软硬联动分析报告")) throw new Error("cross markdown export failed: " + crossMd.status);
+  console.log("    cross hints:", crossJson.hints.map((h) => h.kind + ":" + h.model).join(", "), "| md chars:", crossMdText.length);
+
   console.log("[6] stats tab + MCP/REA card");
   await evaluate(`document.querySelector('#hwTabs button[data-hwtab="stats"]').click()`);
   await waitFor(`document.querySelector('#hwPaneStats').classList.contains('active') && document.querySelectorAll('#hwStats .hsrow').length > 3`, 5000, "stats rows");
@@ -358,4 +401,5 @@ main().catch((e) => { console.error("HARDWARE WEBUI TEST FAILED:", e.message); p
     }
     await sleep(500);
     try { fs.rmSync(PROFILE, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* 留给系统清理 */ }
+    try { fs.rmSync(CROSS_TMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 }); } catch { /* 留给系统清理 */ }
   });

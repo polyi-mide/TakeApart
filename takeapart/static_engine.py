@@ -31,6 +31,91 @@ def engine_hint() -> str:
             "（自动下载 Ghidra 与 JDK 到 vendor\\ghidra、vendor\\jdk，约 600 MB）")
 
 
+# ---------------- JVM 堆策略 ----------------
+# 按物理内存与文件大小自动选 -Xmx（上限 min(物理内存 50%, 8 GB)）；
+# 自动分析仍 OOM 时由父进程重启 worker、放大堆后重试。
+MIN_HEAP_BYTES = 2 * 1024 ** 3
+MAX_HEAP_BYTES = 8 * 1024 ** 3
+MAX_OOM_RETRIES = 2
+_HEAP_ALIGN = 256 * 1024 ** 2
+
+
+def total_ram_bytes():
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            st = _MemStatus()
+            st.dwLength = ctypes.sizeof(_MemStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return int(st.ullTotalPhys)
+        else:
+            return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    except Exception:
+        pass
+    return 8 * 1024 ** 3
+
+
+def parse_heap(text):
+    """把 2g / 4096m / 1.5g 解析成字节数；非法返回 0。"""
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?)b?\s*$", str(text or ""), re.I)
+    if not m:
+        return 0
+    unit = (m.group(2) or "").lower()
+    mult = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4}[unit]
+    return int(float(m.group(1)) * mult)
+
+
+def fmt_heap(n):
+    n = int(n)
+    if n >= 1024 ** 3 and n % (1024 ** 3) == 0:
+        return "%dg" % (n // (1024 ** 3))
+    if n % (1024 ** 2) == 0:
+        return "%dm" % (n // (1024 ** 2))
+    return "%dg" % max(1, n // (1024 ** 3))
+
+
+def heap_cap(ram=None):
+    ram = int(ram or total_ram_bytes())
+    return max(1024 ** 3, min(int(ram * 0.5), MAX_HEAP_BYTES))
+
+
+def pick_heap(file_size=0, boost=0, ram=None, env_value=None):
+    """选 JVM 最大堆：默认 max(2 GB, 25% 物理内存)，>16 MB 的大文件放宽到 40%；
+    上限 min(50% 物理内存, 8 GB)。boost 为 OOM 重试次数，每次 ×1.5。"""
+    ram = int(ram or total_ram_bytes())
+    cap = heap_cap(ram)
+    start = parse_heap(env_value) if env_value else 0
+    if start <= 0:
+        start = max(MIN_HEAP_BYTES, int(ram * 0.25))
+        if file_size and int(file_size) > 16 * 1024 ** 2:
+            start = max(start, int(ram * 0.4))
+    heap = min(start, cap)
+    for _ in range(max(0, int(boost))):
+        heap = min(cap, int(heap * 1.5))
+    heap = max(1024 ** 2, (heap // _HEAP_ALIGN) * _HEAP_ALIGN)
+    return fmt_heap(heap)
+
+
+def _is_oom_error(message):
+    text = str(message or "")
+    return ("OutOfMemoryError" in text or "Java heap space" in text
+            or "GC overhead limit exceeded" in text)
+
+
 _ASCII_ROOT = None
 
 
@@ -94,6 +179,7 @@ class StaticEngine:
         self.file_path = None
         self.job = {"state": "idle"}
         self._job_thread = None
+        self._heap_boost = 0  # 自动分析 OOM 后的放大堆次数
         self.rev = 0  # 改名/注释/补丁/存库后自增，供上层缓存判断数据是否已变化
 
     # ---------------- worker lifecycle ----------------
@@ -216,7 +302,7 @@ class StaticEngine:
                 line = self._file.readline()
             except Exception as e:
                 self._kill()
-                raise RuntimeError(f"与静态分析 worker 通信中断: {e}")
+                raise RuntimeError(f"与静态分析 worker 通信中断: {e}。日志: {self.log_path}")
             if not line:
                 rc = self._proc.poll() if self._proc else None
                 self._kill()
@@ -235,6 +321,42 @@ class StaticEngine:
             return resp.get("data")
 
     # ---------------- open job ----------------
+    def _heap_for(self, path, boost=None):
+        size = 0
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            pass
+        env_value = os.environ.get("TAKEAPART_JVM_XMX") or ""
+        b = self._heap_boost if boost is None else boost
+        return pick_heap(size, b, env_value=env_value)
+
+    def _open_with_retry(self, path, proc="", base=0, entry=0, on_retry=None):
+        """打开并自动分析；遇到 Java 堆 OOM 时重启 worker、放大 -Xmx 后重试。"""
+        while True:
+            heap = self._heap_for(path)
+            try:
+                return self.request("open", {"path": path, "proc": proc, "base": base,
+                                             "entry": entry, "xmx": heap}, timeout=None)
+            except RuntimeError as e:
+                if not _is_oom_error(e):
+                    raise
+                nxt = self._heap_for(path, self._heap_boost + 1)
+                if (parse_heap(nxt) <= parse_heap(heap)
+                        or self._heap_boost >= MAX_OOM_RETRIES):
+                    raise RuntimeError(
+                        "Ghidra 自动分析内存不足（%s）。JVM 堆上限已为 %s；"
+                        "请关闭占用内存的程序后重试，或设置环境变量 TAKEAPART_JVM_XMX（如 8g）再启动 TakeApart。"
+                        % (e, heap))
+                self._heap_boost += 1
+                # 结束当前 worker（释放堆与半成品工程），下一次请求会用更大的堆重启
+                self._kill()
+                if on_retry:
+                    try:
+                        on_retry(self._heap_boost, heap, nxt)
+                    except Exception:
+                        pass
+
     def start_open(self, path: str, proc: str = "", base: int = 0, entry: int = 0):
         path = os.path.abspath(path)
         if not os.path.exists(path):
@@ -247,9 +369,13 @@ class StaticEngine:
             self.job = {"state": "running", "path": path,
                         "started": time.time(), "meta": None, "error": None}
         def work():
+            def note_retry(attempt, old, new):
+                with self._lock:
+                    if self.job.get("state") == "running":
+                        self.job["note"] = "内存不足，已放大堆到 %s 重试（%d/%d）" % (
+                            new, attempt, MAX_OOM_RETRIES)
             try:
-                meta = self.request("open", {"path": path, "proc": proc,
-                                             "base": base, "entry": entry}, timeout=None)
+                meta = self._open_with_retry(path, proc, base, entry, on_retry=note_retry)
                 with self._lock:
                     self.meta = meta
                     self.file_path = path
@@ -274,7 +400,7 @@ class StaticEngine:
         if not os.path.exists(path):
             raise RuntimeError(f"文件不存在: {path}")
         started = time.time()
-        meta = self.request("open", {"path": path}, timeout=None)
+        meta = self._open_with_retry(path)
         with self._lock:
             self.meta = meta
             self.file_path = path

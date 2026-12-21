@@ -106,16 +106,22 @@ def detect():
     for name in ("gdb-multiarch", "gdb-multiarch.exe"):
         multi = shutil.which(name) or ""
         if not multi:
-            p = ROOT / "vendor" / "gdb" / name
-            if p.is_file():
-                multi = str(p)
+            for cand in (ROOT / "vendor" / "gdb" / "multiarch" / name,
+                         ROOT / "vendor" / "gdb" / name):
+                if cand.is_file():
+                    multi = str(cand)
+                    break
         if multi:
             break
     return {
         "qemu": items, "count": len(items),
         "vendor_dir": str(VENDOR_QEMU),
         "gdb_multiarch": multi,
-        "hint": "" if items else "未找到 qemu-user：可把 qemu-arm.exe / qemu-mipsel.exe 等放进 vendor/qemu，或加入 PATH",
+        "gdb_installable": (not multi) and os.name == "nt",
+        "hint": "" if items else (
+            "未检测到 qemu-user（可选）：Windows 没有官方 qemu-user 构建；"
+            "可把第三方 qemu-arm.exe / qemu-mipsel.exe 等放进 vendor/qemu 或加入 PATH，"
+            "或在 WSL/Linux 里运行 qemu-*-static -g <端口> 后用「远程目标」接入"),
     }
 
 
@@ -203,7 +209,9 @@ class EmulatorManager:
                 return det[name]
         cand = " / ".join(info["qemu"]) or "（无）"
         raise RuntimeError(
-            f"未找到可用的 qemu-user（需要 {cand}）。把对应 qemu-*.exe 放进 vendor/qemu 或加入 PATH 后重试")
+            f"未找到可用的 qemu-user（需要 {cand}）。Windows 没有官方 qemu-user 构建："
+            "可把第三方 qemu-*.exe 放进 vendor/qemu 或加入 PATH，"
+            "或在 WSL/Linux 里运行 qemu-*-static -g <端口> 后用「远程目标」接入")
 
     def start(self, elf, qemu="", port=1234, sysroot=""):
         with self._lock:

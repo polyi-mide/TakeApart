@@ -53,6 +53,7 @@
         <button data-tab="funcs" class="active">函数</button>
         <button data-tab="names">名称</button>
         <button data-tab="strings">字符串</button>
+        <button data-tab="search">搜索</button>
         <button data-tab="imports">导入</button>
         <button data-tab="segments">段</button>
         <button data-tab="bookmarks">书签</button>
@@ -69,8 +70,18 @@
           <div id="nameCount" class="listfoot"></div>
         </div>
         <div id="paneStrings" class="pane">
-          <div class="panehint">按地址排序，点击跳转十六进制视图</div>
+          <input id="strFilter" class="filter" spellcheck="false" placeholder="过滤字符串内容 / 地址…">
           <div id="strList" class="list"></div>
+          <div id="strCount" class="listfoot"></div>
+        </div>
+        <div id="paneSearch" class="pane">
+          <div class="row" style="padding:8px 8px 0;gap:6px;align-items:center;">
+            <input id="searchPattern" class="filter" style="margin:0;flex:1;" spellcheck="false" placeholder="字节 48 8b ?? 90，或直接输入文本…">
+            <button id="btnSearchGo" class="ghost small">搜索</button>
+          </div>
+          <div id="searchHint" class="panehint">在已初始化段中搜索；?? 为通配字节，文本会自动转十六进制，点击结果跳转十六进制视图</div>
+          <div id="searchList" class="list"></div>
+          <div id="searchCount" class="listfoot"></div>
         </div>
         <div id="paneImports" class="pane"><div id="impList" class="list"></div></div>
         <div id="paneSegments" class="pane"><div id="segList" class="list"></div></div>
@@ -253,6 +264,10 @@
             <button id="btnEmuConnect" class="ghost">连接并运行</button>
             <button id="btnEmuStop" class="ghost danger">停止</button>
           </div>
+          <div class="row cardrow hidden" id="emuInstallRow">
+            <button id="btnEmuInstallGdb" class="ghost small" title="下载 gdb-multiarch 到 vendor/gdb/multiarch（只写项目目录，不改系统环境）">安装 gdb-multiarch</button>
+            <span id="emuInstallInfo" class="dim small grow"></span>
+          </div>
           <div id="emuHint" class="panehint emuhint"></div>
         </div>
       </aside>
@@ -386,6 +401,7 @@
           <button data-hwtab="nets">网络</button>
           <button data-hwtab="debug">接口</button>
           <button data-hwtab="audit">审查</button>
+          <button data-hwtab="cross" title="软硬联动：结合板卡、固件与解包目录">联动</button>
           <button data-hwtab="marks">标记</button>
           <button data-hwtab="stats">概况</button>
         </div>
@@ -422,6 +438,18 @@
               <button id="btnHwAuditExport" class="ghost small" title="把审查发现导出为 Markdown 报告">导出报告</button>
             </div>
             <div id="hwAudit" class="list"></div>
+          </div>
+          <div id="hwPaneCross" class="pane">
+            <div class="hwtools hwcrossform">
+              <input id="hwCrossFw" class="filter" spellcheck="false" placeholder="固件文件（.bin/.img/.elf，可空）">
+              <input id="hwCrossRoot" class="filter" spellcheck="false" placeholder="解包根目录（可空）">
+            </div>
+            <div class="row hwtools">
+              <span id="hwCrossSummary" class="dim small grow"></span>
+              <button id="btnHwCrossRun" class="ghost small" title="结合当前板卡、固件与解包目录做联动分析">分析</button>
+              <button id="btnHwCrossExport" class="ghost small" title="导出联动分析报告（Markdown）">导出</button>
+            </div>
+            <div id="hwCross" class="list"></div>
           </div>
           <div id="hwPaneMarks" class="pane">
             <div class="row hwtools">

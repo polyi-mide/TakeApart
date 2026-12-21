@@ -33,6 +33,10 @@ const S = {
   debug: { active: false },
   delta: null,
   settings: {},
+  strings: [],
+  stringsTruncated: false,
+  searchResults: [],
+  searchBusy: false,
   stringsLoaded: false,
   importsLoaded: false,
   segmentsLoaded: false,
@@ -57,7 +61,7 @@ const S = {
   fwDirSrc: "",
   proj: { list: [], id: "", doc: null },
   hw: {
-    state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null,
+    state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null, cross: null,
     showHiddenText: false,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
     tool: "", pending: null, markers: [], measures: [], activeMark: null, annPath: null,
@@ -68,7 +72,7 @@ const S = {
   lastDebugStop: -1,
   agent: {
     since: 0, running: false, pending: null, polling: false,
-    cfg: null, brain: null, toolSig: "",
+    cfg: null, brain: null, local: null, toolSig: "",
     approving: false, quickBusy: false, mcp: null, mcpBusy: false,
   },
 };
@@ -264,6 +268,8 @@ async function openFile(path) {
   }
   setOpenBusy(true);
   S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
+  S.strings = [];
+  S.searchResults = [];
   try {
     const body = { path };
     const proc = ($("#fwArch") && $("#fwArch").value || "").trim();
@@ -398,7 +404,8 @@ async function pollOpenJob() {
     const job = st.job || {};
     if (job.state === "running") {
       chip.className = "chip busy";
-      chip.textContent = `Ghidra 分析中… ${job.elapsed || 0}s`;
+      chip.textContent = `Ghidra 分析中… ${job.elapsed || 0}s` + (job.note ? ` · ${job.note}` : "");
+      chip.title = job.note || "";
       await sleep(500);
       continue;
     }
@@ -444,6 +451,9 @@ async function onOpened(meta) {
   S.funcs = [];
   S.imports = [];
   S.names = [];
+  S.strings = [];
+  S.searchResults = [];
+  S.stringsTruncated = false;
   S.funcMap = new Map();
   S.symMap = new Map();
   S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
@@ -451,6 +461,12 @@ async function onOpened(meta) {
   S.dbgCur = 0;
   $("#nameList").innerHTML = "";
   $("#nameCount").textContent = "";
+  $("#strList").innerHTML = "";
+  $("#strCount").textContent = "";
+  if ($("#strFilter")) $("#strFilter").value = "";
+  $("#searchList").innerHTML = "";
+  $("#searchCount").textContent = "";
+  if ($("#searchHint")) $("#searchHint").textContent = "在已初始化段中搜索；?? 为通配字节，文本会自动转十六进制，点击结果跳转十六进制视图";
   S.curEA = 0; S.curFuncEA = 0; S.curFuncName = "";
   loadBookmarks();
   await loadFunctions();
@@ -846,6 +862,7 @@ function wireTabs() {
     $("#pane" + id[0].toUpperCase() + id.slice(1)).classList.add("active");
     if (id === "names") loadNames();
     if (id === "strings") loadStrings();
+    if (id === "search") setTimeout(() => { const el = $("#searchPattern"); if (el) el.focus(); }, 20);
     if (id === "imports") loadImports();
     if (id === "segments") loadSegments();
     if (id === "bookmarks") renderBookmarks();
@@ -891,21 +908,92 @@ function setWorkspace(name) {
 }
 
 /* ============================ left data panes ============================ */
+const STR_CAP = 4000;
+
 async function loadStrings() {
   if (S.stringsLoaded || !S.meta) return;
   S.stringsLoaded = true;
+  const path = S.meta.path;
   $("#strList").innerHTML = `<div class="panehint">读取中…</div>`;
   try {
     const data = await api("/api/static/strings?min_len=4&max=20000");
-    const items = data.strings || [];
-    $("#strList").innerHTML = items.slice(0, 8000).map((s) =>
-      `<div class="sitem" data-ea="${s.ea}" title="${esc(s.text)}">
-        <span class="sa">${hx(s.ea)}</span>${esc(s.text).replace(/\n/g, "\\n").replace(/\r/g, "\\r")}
-      </div>`).join("") || `<div class="panehint">没有字符串</div>`;
-    if (data.truncated) toast("字符串列表已截断", "");
+    if (!S.meta || S.meta.path !== path) return;
+    S.strings = data.strings || [];
+    S.stringsTruncated = !!data.truncated;
+    if (S.stringsTruncated) toast("字符串列表已截断", "");
+    renderStrings($("#strFilter").value);
   } catch (e) {
     S.stringsLoaded = false;
     toast(e.message, "error");
+  }
+}
+
+function renderStrings(filter) {
+  filter = (filter || "").toLowerCase().trim();
+  let arr = S.strings;
+  if (filter) {
+    arr = arr.filter((s) =>
+      String(s.text || "").toLowerCase().includes(filter) || hx(s.ea).includes(filter));
+  }
+  const shown = arr.slice(0, STR_CAP);
+  $("#strList").innerHTML = shown.map((s) =>
+    `<div class="sitem" data-ea="${s.ea}" title="${esc(s.text)}">
+      <span class="sa">${hx(s.ea)}</span>${esc(s.text).replace(/\n/g, "\\n").replace(/\r/g, "\\r")}
+    </div>`).join("") || `<div class="panehint">${S.meta ? "没有匹配的字符串" : "先打开一个文件"}</div>`;
+  $("#strCount").textContent = S.meta
+    ? `共 ${S.strings.length} 条${S.stringsTruncated ? "（已截断）" : ""}${arr.length > STR_CAP ? `，显示前 ${STR_CAP}` : filter ? `，匹配 ${arr.length}` : ""}`
+    : "";
+}
+
+/* 字节 / 文本搜索：复用后端 /api/static/search（十六进制 token + ?? 通配） */
+const SEARCH_HINT = "在已初始化段中搜索；?? 为通配字节，文本会自动转十六进制，点击结果跳转十六进制视图";
+
+function searchToPattern(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  // 1) 显式十六进制 token：48 8b ?? 90 / 0x48,0x8b / 48 ?? 90
+  if (/^(?:0x[0-9a-f]{1,2}|[0-9a-f]{2}|[?*]{1,2})(?:[\s,]+(?:0x[0-9a-f]{1,2}|[0-9a-f]{2}|[?*]{1,2}))*$/i.test(s)) {
+    return s.replace(/\*/g, "?").replace(/0x/gi, "");
+  }
+  // 2) 带通配符或 0x 前缀的连续写法：488b??90 / 0x488b90 → 48 8b ?? 90
+  const compact = s.replace(/^0x/i, "").replace(/\*/g, "?");
+  if (/^[0-9a-f?]+$/i.test(compact) && compact.length % 2 === 0 &&
+      (compact.includes("?") || /^0x/i.test(s))) {
+    const out = [];
+    for (let i = 0; i < compact.length; i += 2) out.push(compact.slice(i, i + 2));
+    return out.join(" ");
+  }
+  // 3) 普通文本 → UTF-8 十六进制
+  const bytes = new TextEncoder().encode(s);
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join(" ");
+}
+
+async function runSearch() {
+  if (!S.meta) { toast("先打开文件", "error"); return; }
+  if (S.searchBusy) return;
+  const pattern = searchToPattern($("#searchPattern").value);
+  if (!pattern) { toast("请输入要搜索的字节或文本", "error"); return; }
+  S.searchBusy = true;
+  const path = S.meta.path;
+  $("#searchHint").textContent = "搜索中…";
+  $("#searchList").innerHTML = "";
+  $("#searchCount").textContent = "";
+  try {
+    const r = await api(`/api/static/search?pattern=${encodeURIComponent(pattern)}&max=500`);
+    if (!S.meta || S.meta.path !== path) return;
+    S.searchResults = r.results || [];
+    const rows = S.searchResults.map((ea) =>
+      `<div class="sitem" data-ea="${ea}" title="点击跳转十六进制 ${hx(ea)}">
+        <span class="sa">${hx(ea)}</span>匹配
+      </div>`);
+    $("#searchList").innerHTML = rows.join("") || `<div class="panehint">没有匹配</div>`;
+    $("#searchCount").textContent = `模式 ${pattern} · 命中 ${S.searchResults.length} 处${r.truncated ? "（已达上限）" : ""}`;
+    $("#searchHint").textContent = SEARCH_HINT;
+  } catch (e) {
+    $("#searchHint").textContent = "搜索失败：" + e.message;
+    toast(e.message, "error", 5000);
+  } finally {
+    S.searchBusy = false;
   }
 }
 
@@ -1455,43 +1543,100 @@ async function dbgAction(fn, okMsg) {
 }
 
 /* ============================ emulator ============================ */
+function emuRenderStatus(st) {
+  const chip = $("#emuChip");
+  const hint = $("#emuHint");
+  if (!chip || !hint) return;
+  const det = st.detected || {};
+  const sel = $("#emuQemu");
+  const cur = sel.value;
+  sel.innerHTML = (det.qemu || []).map((q) =>
+    `<option value="${esc(q.path)}">${esc(q.name)}</option>`).join("")
+    || `<option value="">未检测到 qemu-*</option>`;
+  if (cur) sel.value = cur;
+  const lines = [];
+  if (st.running) {
+    chip.className = "chip ok";
+    chip.textContent = `运行中 :${st.port}`;
+    lines.push(`已启动 ${basename(st.qemu)} · ${st.arch} · 端口 ${st.port} · PID ${st.pid}`);
+    if ((st.output || []).length) lines.push(st.output.slice(-6).join("\n"));
+  } else {
+    // 缺少可选组件不是错误：用中性灰色状态，只有真正的启动/退出错误才标红
+    chip.className = "chip gray";
+    chip.textContent = det.count ? `已检测 ${det.count} 个` : "可选组件未安装";
+    if (det.hint) lines.push(det.hint);
+    if (st.error) lines.push(st.error);
+    else if (st.exit_code) lines.push(`上次退出码 ${st.exit_code}`);
+    lines.push(det.gdb_multiarch
+      ? `gdb-multiarch: ${det.gdb_multiarch}`
+      : "未安装 gdb-multiarch（ARM/MIPS/ARM64 远程调试需要；可点上方按钮一键安装到 vendor/gdb/multiarch）");
+  }
+  hint.textContent = lines.filter(Boolean).join("\n");
+  hint.classList.toggle("err", !!st.error);
+  const inst = st.install || {};
+  const row = $("#emuInstallRow");
+  if (row) {
+    const show = (!st.running && !det.gdb_multiarch && det.gdb_installable !== false) || !!inst.running;
+    row.classList.toggle("hidden", !show);
+    const btn = $("#btnEmuInstallGdb");
+    if (btn) {
+      btn.disabled = !!inst.running;
+      btn.textContent = inst.running ? "安装中…" : "安装 gdb-multiarch";
+    }
+    const info = $("#emuInstallInfo");
+    if (info) {
+      if (inst.running) info.textContent = inst.message || "正在下载…";
+      else if (inst.error) info.textContent = "安装失败：" + inst.error;
+      else if (inst.done) info.textContent = "已安装";
+      else info.textContent = "";
+    }
+  }
+  if (inst.running && !emuInstallPoll._busy) emuInstallPoll();
+}
+
 async function emuRefresh() {
   const chip = $("#emuChip");
   const hint = $("#emuHint");
   if (!chip || !hint) return;
   try {
-    const st = await api("/api/emu/status");
-    const det = st.detected || {};
-    const sel = $("#emuQemu");
-    const cur = sel.value;
-    sel.innerHTML = (det.qemu || []).map((q) =>
-      `<option value="${esc(q.path)}">${esc(q.name)}</option>`).join("")
-      || `<option value="">未检测到 qemu-*</option>`;
-    if (cur) sel.value = cur;
-    const lines = [];
-    if (st.running) {
-      chip.className = "chip ok";
-      chip.textContent = `运行中 :${st.port}`;
-      lines.push(`已启动 ${basename(st.qemu)} · ${st.arch} · 端口 ${st.port} · PID ${st.pid}`);
-      if ((st.output || []).length) lines.push(st.output.slice(-6).join("\n"));
-    } else {
-      chip.className = det.count ? "chip gray" : "chip err";
-      chip.textContent = det.count ? `已检测 ${det.count} 个` : "未检测到";
-      if (det.hint) lines.push(det.hint);
-      if (st.error) lines.push(st.error);
-      else if (st.exit_code) lines.push(`上次退出码 ${st.exit_code}`);
-      lines.push(det.gdb_multiarch
-        ? `gdb-multiarch: ${det.gdb_multiarch}`
-        : "未找到 gdb-multiarch（ARM/MIPS 远程调试需要；也可用 WSL/Linux 的 gdb）");
-    }
-    hint.textContent = lines.filter(Boolean).join("\n");
-    hint.classList.toggle("err", !det.count && !st.running);
+    emuRenderStatus(await api("/api/emu/status"));
   } catch (e) {
-    chip.className = "chip err";
+    chip.className = "chip gray";
     chip.textContent = "状态读取失败";
     hint.textContent = e.message;
     hint.classList.add("err");
   }
+}
+
+async function emuInstallPoll() {
+  if (emuInstallPoll._busy) return;
+  emuInstallPoll._busy = true;
+  try {
+    for (let i = 0; i < 900; i++) {
+      await sleep(1000);
+      let st = null;
+      try { st = await api("/api/emu/status"); } catch (e) { break; }
+      emuRenderStatus(st);
+      const inst = st.install || {};
+      if (inst.running) continue;
+      if (inst.error) toast("gdb-multiarch 安装失败：" + inst.error, "error", 9000);
+      else if (inst.done) toast("gdb-multiarch 已安装（vendor/gdb/multiarch）", "ok", 5000);
+      break;
+    }
+  } finally {
+    emuInstallPoll._busy = false;
+  }
+  await emuRefresh();
+}
+
+async function emuInstallGdb() {
+  try {
+    await api("/api/emu/install-gdb", { method: "POST", body: {} });
+    toast("开始下载 gdb-multiarch（只写入 vendor/gdb/multiarch，不改系统环境）", "ok", 4000);
+  } catch (e) {
+    toast(e.message, "error", 8000);
+  }
+  await emuRefresh();
 }
 
 async function emuStart() {
@@ -1604,6 +1749,17 @@ function wireEvents() {
     $("#hexAddr").value = hx(ea);
     showView("hex");
   });
+  $("#strFilter").addEventListener("input", debounce((e) => renderStrings(e.target.value)));
+  $("#btnSearchGo").addEventListener("click", runSearch);
+  $("#searchPattern").addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });
+  $("#searchList").addEventListener("click", (e) => {
+    const it = e.target.closest(".sitem"); if (!it) return;
+    const ea = Number(it.dataset.ea);
+    S.curEA = ea;
+    $("#hexAddr").value = hx(ea);
+    $("#hexLen").value = "64";
+    showView("hex");
+  });
   $("#impList").addEventListener("click", (e) => {
     const it = e.target.closest(".sitem"); if (!it) return;
     gotoEA(Number(it.dataset.ea));
@@ -1645,6 +1801,7 @@ function wireEvents() {
   $("#btnEmuStart").addEventListener("click", emuStart);
   $("#btnEmuConnect").addEventListener("click", emuConnect);
   $("#btnEmuStop").addEventListener("click", emuStop);
+  $("#btnEmuInstallGdb").addEventListener("click", emuInstallGdb);
   $("#emuPort").addEventListener("keydown", (e) => { if (e.key === "Enter") emuStart(); });
   $("#btnFwScan").addEventListener("click", openFwScan);
   $("#btnFwGo").addEventListener("click", runFwScan);
@@ -1904,8 +2061,21 @@ function wireEvents() {
   document.addEventListener("keydown", (e) => {
     const tag = (document.activeElement && document.activeElement.tagName) || "";
     const typing = tag === "INPUT" || tag === "TEXTAREA";
+    if (e.key === "Escape") {
+      // 先关最上层弹窗（输入框聚焦时也生效），没有弹窗再交给硬件标记 / 测量模式
+      const open = $$(".modal").filter((m) => !m.classList.contains("hidden"));
+      if (open.length) {
+        e.preventDefault();
+        closeModal(open[open.length - 1].id);
+        return;
+      }
+    }
     if (e.ctrlKey && e.key.toLowerCase() === "g") {
       e.preventDefault(); $("#gotoAddr").focus(); $("#gotoAddr").select();
+      return;
+    }
+    if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "f") {
+      if (focusCurrentFilter()) e.preventDefault();
       return;
     }
     if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "m" && S.ws === "hardware" && S.hw.state) {
@@ -1925,6 +2095,24 @@ function wireEvents() {
     if (e.key === "F10") { e.preventDefault(); $("#btnDbgStepOver").click(); }
     if (e.key === "F11") { e.preventDefault(); $("#btnDbgStepIn").click(); }
   });
+}
+
+function focusCurrentFilter() {
+  let sel = "";
+  if (S.ws === "static") {
+    const tab = document.querySelector("#leftTabs button.active");
+    const map = { funcs: "#funcFilter", names: "#nameFilter", strings: "#strFilter", search: "#searchPattern" };
+    sel = map[tab && tab.dataset.tab] || "";
+  } else if (S.ws === "hardware") {
+    const tab = document.querySelector("#hwTabs button.active");
+    const map = { layers: "#hwLayerFilter", comps: "#hwCompFilter", nets: "#hwNetFilter" };
+    sel = map[tab && tab.dataset.hwtab] || "";
+  }
+  const el = sel ? $(sel) : null;
+  if (!el) return false;
+  el.focus();
+  if (el.select) el.select();
+  return true;
 }
 
 async function setBreakpointAtSelection() {
@@ -2121,6 +2309,7 @@ async function openHardware(path) {
     S.hw.activeNet = null;
     S.hw.debug = null;
     S.hw.audit = null;
+    S.hw.cross = null;
     S.hw.showHiddenText = false;
     S.hw.mode = st.has_preview ? "preview" : "vector";
     $("#hwPath").value = st.path || path;
@@ -2161,6 +2350,7 @@ async function hwRenderAll(st) {
   hwRenderNets();
   hwRenderDebug();
   hwRenderAudit();
+  hwRenderCross();
   hwRenderMarks();
   hwRenderStats("#hwStats");
   hwRenderStats("#hwQuickStats");
@@ -2261,7 +2451,8 @@ function hwApplyTextVisibility() {
 function hwSetTab(name) {
   $$("#hwTabs button").forEach((b) => b.classList.toggle("active", b.dataset.hwtab === name));
   const map = { layers: "hwPaneLayers", comps: "hwPaneComps", nets: "hwPaneNets",
-    debug: "hwPaneDebug", audit: "hwPaneAudit", marks: "hwPaneMarks", stats: "hwPaneStats" };
+    debug: "hwPaneDebug", audit: "hwPaneAudit", cross: "hwPaneCross",
+    marks: "hwPaneMarks", stats: "hwPaneStats" };
   $$("#wsHardware .pane").forEach((p) => p.classList.remove("active"));
   const el = $("#" + (map[name] || "hwPaneLayers"));
   if (el) el.classList.add("active");
@@ -2373,10 +2564,20 @@ async function hwRenderDebug() {
         ${nets}
       </div>`);
     }
-    const compRow = (c, role) => `<div class="hwitem hwdebugitem" data-hw-comp="${esc(c.designator || "")}">
-      <div class="hwname">${esc(c.designator || "?")} <span class="dim small">${esc(role)}</span></div>
-      <div class="hwmeta">${esc(c.comment || "")}${c.pattern ? " · " + esc(c.pattern) : ""}${c.arch ? " · 固件架构 " + esc(c.arch) : ""}</div>
-    </div>`;
+    const compRow = (c, role) => {
+      const pr = c.profile || {};
+      const bits = [c.comment || "", c.pattern || ""].filter(Boolean);
+      if (c.arch) bits.push("架构 " + c.arch);
+      if (pr.core) bits.push(pr.core);
+      if (pr.proc) bits.push(pr.proc);
+      if (pr.base) bits.push("基址 " + pr.base);
+      if (pr.debug) bits.push("调试口 " + pr.debug);
+      if (c.capacity_label) bits.push("容量 " + c.capacity_label);
+      return `<div class="hwitem hwdebugitem" data-hw-comp="${esc(c.designator || "")}">
+        <div class="hwname">${esc(c.designator || "?")} <span class="dim small">${esc(role)}</span></div>
+        <div class="hwmeta">${esc(bits.join(" · "))}</div>
+      </div>`;
+    };
     if (mcu.length) {
       parts.push(`<div class="panehint">MCU / SoC 候选</div>` + mcu.map((c) => compRow(c, "MCU")).join(""));
     }
@@ -2525,6 +2726,208 @@ async function hwDownloadBom() {
   } catch (e) {
     toast(e.message, "error", 6000);
   }
+}
+
+const HW_SRC_LABEL = { joint: "软硬联合", hw: "硬件审查", fw: "固件体检" };
+
+function hwCrossPrefill() {
+  const fw = $("#hwCrossFw");
+  const root = $("#hwCrossRoot");
+  if (!fw || !root) return;
+  if (!fw.value.trim()) fw.value = S.fwPath || ($("#fwPath") && $("#fwPath").value.trim()) || "";
+  if (!root.value.trim()) root.value = S.fwLastDir || (S.proj.doc && (S.proj.doc.rootfs || [])[0]) || "";
+}
+
+function hwRenderCross() {
+  const box = $("#hwCross");
+  const sum = $("#hwCrossSummary");
+  if (!box || !sum) return;
+  if (!S.hw.state) { box.innerHTML = ""; sum.textContent = ""; return; }
+  hwCrossPrefill();
+  const r = S.hw.cross;
+  if (!r || r.path !== S.hw.state.path) {
+    sum.textContent = "";
+    box.innerHTML = `<div class="panehint">把板卡和固件 / 解包目录放在一起分析：MCU 档案给出静态载入参数，固件里找芯片型号，核对 Flash 容量，合并硬件审查与固件体检风险。</div>`;
+    return;
+  }
+  const sm = r.summary || {};
+  sum.textContent = `高危 ${sm.high || 0} · 中危 ${sm.medium || 0} · 低危 ${sm.low || 0} · 提示 ${sm.info || 0}`;
+  const parts = [];
+  const sug = r.suggested || {};
+  const fwInfo = r.firmware || null;
+  const fwPath = (fwInfo && fwInfo.path) || sug.firmware || "";
+  if (sug.proc || sug.base || sug.model || sug.firmware || sug.note) {
+    const kv = [];
+    if (sug.designator || sug.model) kv.push(`<div><span class="k">MCU</span> <span class="v">${esc(sug.designator || "")} ${esc(sug.model || "")}</span></div>`);
+    if (sug.core) kv.push(`<div><span class="k">内核</span> <span class="v">${esc(sug.core)}</span></div>`);
+    if (sug.proc) kv.push(`<div><span class="k">Ghidra</span> <span class="v">${esc(sug.proc)}</span></div>`);
+    if (sug.base) kv.push(`<div><span class="k">基址</span> <span class="v">${esc(sug.base)}</span></div>`);
+    if (sug.debug) kv.push(`<div><span class="k">调试口</span> <span class="v">${esc(sug.debug)}</span></div>`);
+    if (sug.qemu) kv.push(`<div><span class="k">qemu</span> <span class="v">qemu-${esc(sug.qemu)}</span></div>`);
+    if (sug.note) kv.push(`<div class="dim">${esc(sug.note)}</div>`);
+    const loadPath = sug.firmware || fwPath;
+    const btn = (sug.loadable && loadPath)
+      ? `<div class="row" style="margin-top:6px"><button class="ghost small" data-cross-load="${esc(loadPath)}" data-cross-proc="${esc(sug.proc || "")}" data-cross-base="${esc(sug.base || "")}">按此参数载入固件到静态分析</button></div>`
+      : "";
+    parts.push(`<div class="hwcrossblock"><div class="hwname">建议载入参数</div>${kv.join("")}${btn}</div>`);
+  }
+  const mcu = ((r.board || {}).mcu || []);
+  const flash = ((r.board || {}).flash || []);
+  for (const c of mcu) {
+    const pr = c.profile || {};
+    const bits = [c.comment || "", pr.core || "", pr.proc || "", pr.base ? "基址 " + pr.base : "", pr.debug || ""].filter(Boolean);
+    parts.push(`<div class="hwcrossblock" data-hw-comp="${esc(c.designator || "")}">
+      <div class="hwname">${esc(c.designator || "?")} <span class="dim small">MCU</span></div>
+      <div class="v">${esc(bits.join(" · "))}</div>
+      ${pr.note ? `<div class="dim small">${esc(pr.note)}</div>` : ""}
+    </div>`);
+  }
+  for (const c of flash) {
+    const bits = [c.comment || "", c.capacity_label ? "容量 " + c.capacity_label : "", c.flash_vendor || ""].filter(Boolean);
+    parts.push(`<div class="hwcrossblock" data-hw-comp="${esc(c.designator || "")}">
+      <div class="hwname">${esc(c.designator || "?")} <span class="dim small">Flash</span></div>
+      <div class="v">${esc(bits.join(" · "))}</div>
+    </div>`);
+  }
+  if (fwInfo) {
+    const magic = fwInfo.magic || {};
+    const head = [`${fwInfo.name || ""} · ${fwInfo.size_label || ""}`, "头部 " + (magic.type || "未知")];
+    if ((fwInfo.markers || []).length) head.push("标记 " + fwInfo.markers.join(" / "));
+    const rows = [];
+    for (const m of (r.matches || [])) {
+      rows.push(`<div class="hwcrossblock" data-hw-comp="${esc(m.designator || "")}">
+        <div class="hwname">${esc(m.kind === "mcu" ? "MCU" : "Flash")} · ${esc(m.designator || "")} ${esc(m.model || "")}
+          <span class="chip gray">${esc(m.strength === "exact" ? "精确" : "家族")}</span>
+          <span class="dim small">@ ${esc(m.offset_hex || "")} · ${esc(m.encoding || "")}</span></div>
+        <div class="ctx">${esc(m.context || "")}</div>
+      </div>`);
+    }
+    for (const h of (r.hints || [])) {
+      const label = h.capacity_label ? `Flash 线索（${h.capacity_label}）` : "芯片线索";
+      const sub = [h.core || h.arch || "", h.proc || "", h.base ? "基址 " + h.base : ""].filter(Boolean).join(" · ");
+      rows.push(`<div class="hwcrossblock">
+        <div class="hwname">${esc(label)} · ${esc(h.model || "")}${sub ? ` <span class="dim small">${esc(sub)}</span>` : ""}
+          <span class="dim small">@ ${esc(h.offset_hex || "")}</span></div>
+        <div class="ctx">${esc(h.context || "")}</div>
+      </div>`);
+    }
+    if (!rows.length) rows.push(`<div class="panehint">固件扫描窗口内没有发现与板上器件相关的型号字符串</div>`);
+    parts.push(`<div class="hwcrossblock"><div class="hwname">固件线索</div><div class="v">${esc(head.join(" · "))}</div></div>` + rows.join(""));
+  }
+  const fit = r.fit;
+  if (fit) {
+    const pct = Math.round((fit.ratio || 0) * 1000) / 10;
+    parts.push(`<div class="hwcrossblock">
+      <div class="hwname">Flash 容量拟合 <span class="chip ${fit.fits ? "ok" : "err"}">${fit.fits ? "可放入" : "超出容量"}</span></div>
+      <div class="v">固件 ${esc(fit.firmware_label || "")} / ${esc(fit.designator || "")} ${esc(fit.model || "")} 容量 ${esc(fit.capacity_label || "")}（占比 ${pct}%）</div>
+      <div class="dim small">${fit.fits ? "剩余 " + esc(fit.spare_label || "") : "超出 " + esc(fit.spare_label || "")}</div>
+    </div>`);
+  }
+  const risks = r.risks || [];
+  if (risks.length) {
+    parts.push(`<div class="panehint hwaudithead">联合风险（${risks.length}）</div>`);
+    for (const f of risks.slice(0, 60)) {
+      const ev = f.evidence || {};
+      const chips = [];
+      for (const c of (ev.components || []).slice(0, 8)) chips.push(hwAuditChip("comp", c, c));
+      for (const n of (ev.nets || []).slice(0, 8)) chips.push(hwAuditChip("net", n, n));
+      const sev = f.severity || "info";
+      parts.push(`<div class="hwaudititem sev-${esc(sev)}">
+        <div class="hwauditrow">
+          <span class="hwsev ${esc(sev)}">${esc(HW_SEV_LABEL[sev] || sev)}</span>
+          <span class="hwaudittitle">${esc(f.title || "")}</span>
+          <span class="hwauditconf">${esc(HW_SRC_LABEL[f.source] || f.source || "")}</span>
+        </div>
+        ${f.detail ? `<div class="hwauditdetail">${esc(f.detail)}</div>` : ""}
+        ${chips.length ? `<div class="hwauditlinks">${chips.join("")}</div>` : ""}
+        ${f.suggestion ? `<div class="hwauditsug">建议：${esc(f.suggestion)}</div>` : ""}
+      </div>`);
+    }
+  }
+  if ((r.notes || []).length) {
+    parts.push(`<details class="hwauditnotes"><summary>分析说明（${(r.notes || []).length}）</summary>` +
+      (r.notes || []).map((n) => `<div class="hwauditnote">${esc(n)}</div>`).join("") + `</details>`);
+  }
+  box.innerHTML = parts.join("") || `<div class="panehint">没有可显示的联动结果</div>`;
+}
+
+async function hwCrossRun() {
+  if (!S.hw.state) { toast("请先打开硬件文件", "error"); return; }
+  const btn = $("#btnHwCrossRun");
+  const box = $("#hwCross");
+  const fw = ($("#hwCrossFw").value || "").trim();
+  const root = ($("#hwCrossRoot").value || "").trim();
+  btn.disabled = true;
+  box.innerHTML = `<div class="panehint">正在联合分析板卡、固件与解包目录…</div>`;
+  try {
+    const r = await api("/api/hw/cross", { method: "POST", body: { firmware: fw, rootfs: root } });
+    if (!S.hw.state) return;
+    S.hw.cross = r;
+    hwRenderCross();
+    toast("软硬联动分析完成", "ok", 2000);
+  } catch (e) {
+    S.hw.cross = null;
+    box.innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
+    toast(e.message, "error", 6000);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function hwDownloadCross() {
+  if (!S.hw.state) { toast("请先打开硬件文件", "error"); return; }
+  const fw = ($("#hwCrossFw").value || "").trim();
+  const root = ($("#hwCrossRoot").value || "").trim();
+  const qs = new URLSearchParams({ firmware: fw, rootfs: root }).toString();
+  try {
+    const r = await fetch(`/api/hw/cross.md?${qs}`, {
+      cache: "no-store",
+      headers: API_TOKEN ? { "X-TakeApart-Token": API_TOKEN } : {},
+    });
+    if (!r.ok) {
+      let detail = `HTTP ${r.status}`;
+      try { const d = await r.json(); detail = d.detail || detail; } catch (e) { /* ignore */ }
+      throw new Error(detail);
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = String(S.hw.state.name || "board").replace(/\.[^.]+$/, "") + "_cross.md";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    toast("已导出联动分析报告", "ok");
+  } catch (e) {
+    toast(e.message, "error", 6000);
+  }
+}
+
+async function hwCrossLoadFirmware(btn) {
+  const path = (btn.dataset.crossLoad || "").trim();
+  const proc = (btn.dataset.crossProc || "").trim();
+  const base = (btn.dataset.crossBase || "").trim();
+  if (!path) { toast("没有可载入的固件路径", "error"); return; }
+  const arch = $("#fwArch");
+  if (arch) {
+    if (proc) {
+      if (!Array.from(arch.options).some((o) => o.value === proc)) {
+        const opt = document.createElement("option");
+        opt.value = proc;
+        opt.textContent = proc;
+        arch.appendChild(opt);
+      }
+      arch.value = proc;
+    } else {
+      arch.value = "";
+    }
+  }
+  if ($("#fwBase")) $("#fwBase").value = base || "";
+  if ($("#fwEntry")) $("#fwEntry").value = "";
+  $("#filePath").value = path;
+  toast("已按硬件档案填入架构 / 基址，正在载入固件…", "ok", 2600);
+  await openFile(path);
 }
 
 function hwRenderStats(sel) {
@@ -2976,6 +3379,7 @@ async function hwSyncState() {
     S.hw.state = hs;
     S.hw.debug = null;
     S.hw.audit = null;
+    S.hw.cross = null;
     S.hw.zoom = 1;
     S.hw.hiddenLayers = new Set();
     S.hw.showHiddenText = false;
@@ -2990,6 +3394,7 @@ async function hwClose() {
   S.hw.state = null;
   S.hw.debug = null;
   S.hw.audit = null;
+  S.hw.cross = null;
   S.hw.zoom = 1;
   S.hw.hiddenLayers = new Set();
   S.hw.showHiddenText = false;
@@ -3007,6 +3412,8 @@ async function hwClose() {
   $("#hwNets").innerHTML = "";
   $("#hwAudit").innerHTML = "";
   $("#hwAuditSummary").textContent = "";
+  $("#hwCross").innerHTML = "";
+  $("#hwCrossSummary").textContent = "";
   $("#hwMarks").innerHTML = "";
   $("#hwMarkCount").textContent = "";
   $("#hwCompCount").textContent = "";
@@ -3048,6 +3455,24 @@ function wireHardware() {
   $("#hwDebug").addEventListener("click", (e) => {
     const row = e.target.closest("[data-hw-comp]");
     if (row && row.dataset.hwComp) hwSelectComp(row.dataset.hwComp);
+  });
+  $("#btnHwCrossRun").addEventListener("click", hwCrossRun);
+  $("#btnHwCrossExport").addEventListener("click", hwDownloadCross);
+  ["#hwCrossFw", "#hwCrossRoot"].forEach((sel) => {
+    const el = $(sel);
+    if (el) el.addEventListener("keydown", (e) => { if (e.key === "Enter") hwCrossRun(); });
+  });
+  $("#hwCross").addEventListener("click", (e) => {
+    const load = e.target.closest("[data-cross-load]");
+    if (load) { hwCrossLoadFirmware(load); return; }
+    const comp = e.target.closest("[data-audit-comp]") || e.target.closest("[data-hw-comp]");
+    if (comp) {
+      const name = comp.dataset.auditComp || comp.dataset.hwComp;
+      if (name) hwSelectComp(name);
+      return;
+    }
+    const net = e.target.closest("[data-audit-net]");
+    if (net) hwSelectNet(net.dataset.auditNet);
   });
   $("#hwTabs").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-hwtab]");
@@ -3713,7 +4138,7 @@ function applyAgentState(st) {
   S.agent.pending = st.pending || null;
   if (st.config) S.agent.cfg = st.config;
   renderAgentBrain(st.brain);
-  if (st.local) agRenderLocal(st.local);
+  if (st.local) { S.agent.local = st.local; agRenderLocal(st.local); }
   renderAgentInfo(st);
   renderAgentPending();
   renderAgentTools(st.tools);
@@ -4306,11 +4731,17 @@ async function projDelete() {
 function projApplyToWorkspace(doc) {
   let n = 0;
   if (doc.board) { $("#hwPath").value = doc.board; n++; }
-  if (doc.firmware) { $("#fwPath").value = doc.firmware; S.fwPath = doc.firmware; n++; }
+  if (doc.firmware) {
+    $("#fwPath").value = doc.firmware;
+    S.fwPath = doc.firmware;
+    if ($("#hwCrossFw")) $("#hwCrossFw").value = doc.firmware;
+    n++;
+  }
   const root = (doc.rootfs || [])[0];
   if (root) {
     S.fwLastDir = root;
     $("#fwDiffA").value = root;
+    if ($("#hwCrossRoot")) $("#hwCrossRoot").value = root;
     n++;
   }
   const target = (doc.targets || [])[0];
@@ -4408,15 +4839,36 @@ function closeModal(id) { $("#" + id).classList.add("hidden"); }
   } catch (e) { /* ignore */ }
   await refreshDebug(true);
   agentLoadConfig();
+  // 轮询节流：窗口不可见（最小化/被遮挡）且空闲时暂停；后台仍在执行的任务降频到每 4 拍（≈3.6s）；
+  // 前台空闲时也降频，调试会话活跃 / 助手执行中 / 等待确认 / 本地模型下载时保持 900ms。
+  let dbgTick = 0, agTick = 0;
   setInterval(() => {
+    dbgTick++;
+    const wsActive = $("#wsDebug").classList.contains("active");
+    if (!S.debug.active) {
+      if (document.hidden || !wsActive || dbgTick % 4 !== 0) return;
+    } else if (document.hidden && dbgTick % 4 !== 0) {
+      return;
+    }
     if (S.polling) return;
-    if (!S.debug.active && !$("#wsDebug").classList.contains("active")) return;
     S.polling = true;
     refreshDebug(false).finally(() => { S.polling = false; });
   }, 900);
   setInterval(() => {
-    const active = $("#wsAgent").classList.contains("active");
-    if (!active && !S.agent.running && !S.agent.pending) return;
+    agTick++;
+    const wsActive = $("#wsAgent").classList.contains("active");
+    const localBusy = !!(S.agent.local && S.agent.local.download && S.agent.local.download.active);
+    const busy = S.agent.running || S.agent.pending || localBusy;
+    if (!busy) {
+      if (document.hidden || !wsActive || agTick % 4 !== 0) return;
+    } else if (document.hidden && agTick % 4 !== 0) {
+      return;
+    }
     agentPoll();
   }, 900);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    if (S.debug.active || $("#wsDebug").classList.contains("active")) refreshDebug(false);
+    if ($("#wsAgent").classList.contains("active") || S.agent.running || S.agent.pending) agentPoll();
+  });
 })();

@@ -129,6 +129,35 @@ def main():
         print("    input =", arg)
         assert "takeapart" in str(arg), "stdin not consumed as expected"
 
+        print("[7b] concurrent break + watch (MI commands serialized)")
+        import threading
+        out = {}
+
+        def _do(name, fn):
+            try:
+                out[name] = ("ok", fn())
+            except Exception as e:
+                out[name] = ("err", str(e))
+
+        t1 = threading.Thread(target=_do, args=("bp", lambda: s.break_insert("verify")))
+        t2 = threading.Thread(target=_do, args=("watch", lambda: s.break_watch("*(int*)$rsp", "write")))
+        t0 = time.time()
+        t1.start()
+        t2.start()
+        t1.join(20)
+        t2.join(20)
+        summary = {k: (v[0], (v[1] or {}).get("number") if isinstance(v[1], dict) else v[1]) for k, v in out.items()}
+        print("    results:", summary, "elapsed:", round(time.time() - t0, 2))
+        assert len(out) == 2 and all(v[0] == "ok" for v in out.values()), out
+        # 清掉新增的断点 / 观察点，避免影响后续 continue
+        for v in out.values():
+            num = v[1].get("number") if isinstance(v[1], dict) else None
+            if num:
+                try:
+                    s.break_delete(int(num))
+                except Exception:
+                    pass
+
         print("[8] mem read/write")
         r = s.mem_read(hex(snap["sp"]), 32)
         print("    stack head:", r["lines"][0][:70])

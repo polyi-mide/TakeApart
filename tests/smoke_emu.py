@@ -68,7 +68,11 @@ with tempfile.TemporaryDirectory() as td:
     print("[3] detection + start safety (no qemu required)")
     det = detect()
     assert isinstance(det["qemu"], list) and "vendor_dir" in det and "gdb_multiarch" in det
-    print("    detected qemu:", [q["name"] for q in det["qemu"]] or "none")
+    assert "gdb_installable" in det
+    if not det["qemu"]:
+        assert "可选" in det["hint"] and "qemu" in det["hint"], det["hint"]
+    print("    detected qemu:", [q["name"] for q in det["qemu"]] or "none",
+          "| gdb-multiarch:", det["gdb_multiarch"] or "not installed")
 
     mgr = EmulatorManager()
     st = mgr.status()
@@ -116,5 +120,21 @@ with tempfile.TemporaryDirectory() as td:
         assert st["running"] is True
         print("    qemu installed locally: launch stage reached")
         mgr.stop()
+
+print("[4] gdb-multiarch installer metadata")
+from takeapart import emu_install
+
+st = emu_install.status()
+assert {"running", "done", "error", "message"}.issubset(st.keys()), st
+pkgs = emu_install.PACKAGES
+assert any(p["filename"].startswith("mingw-w64-x86_64-gdb-multiarch-") for p in pkgs), pkgs
+for p in pkgs:
+    assert len(p["sha256"]) == 64 and all(c in "0123456789abcdef" for c in p["sha256"]), p
+    assert p["files"] and all(f.startswith("mingw64/bin/") for f in p["files"]), p
+files = [f for p in pkgs for f in p["files"]]
+assert "mingw64/bin/gdb-multiarch.exe" in files and len(files) == len(set(files))
+assert len(emu_install.ZSTD_WHEEL["sha256"]) == 64
+print("    packages:", len(pkgs), "| files:", len(files),
+      "| installed:", bool(emu_install.installed_path()))
 
 print("EMULATOR SMOKE: PASS")

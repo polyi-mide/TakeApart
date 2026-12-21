@@ -2,6 +2,7 @@
 
 import asyncio
 import atexit
+import copy
 import json
 import os
 import re
@@ -31,6 +32,7 @@ from .agent import AgentManager
 from .hardware import HardwareEngine
 from .mcp_client import McpManager
 from .emulator import EmulatorManager, elf_info
+from . import emu_install
 from .projects import ProjectStore
 from .fwhealth import analyze_rootfs
 from . import lifecycle
@@ -134,7 +136,19 @@ def _store_rel(value):
     return text
 
 
+_settings_cache = {"key": None, "cfg": None}
+
+
 def _load_settings():
+    # 按文件 mtime + 大小 + gdb-multiarch 是否就绪缓存，避免每次 /api/health、/api/debug/load 都读盘解析
+    multi = _find_gdb_multiarch()
+    try:
+        st = SETTINGS_PATH.stat()
+        key = (st.st_mtime_ns, st.st_size, multi)
+    except OSError:
+        key = (None, None, multi)
+    if _settings_cache["key"] == key and _settings_cache["cfg"] is not None:
+        return copy.deepcopy(_settings_cache["cfg"])
     defaults = {"gdb_cmd": _detect_gdb(), "remote": "", "last_path": "", "agent": {}}
     try:
         cfg = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
@@ -150,7 +164,17 @@ def _load_settings():
     if (not cmd) or (("\\" in cmd or "/" in cmd) and not os.path.exists(cmd)):
         defaults["gdb_cmd"] = _detect_gdb()
     else:
-        defaults["gdb_cmd"] = cmd
+        # 配置里存的还是内置 x86_64 版 gdb.exe 时，若已安装 gdb-multiarch 则自动升级
+        multi = _find_gdb_multiarch()
+        bundled = str(BASE / "vendor" / "gdb" / "gdb.exe")
+        try:
+            same_bundled = (multi and os.path.normcase(os.path.realpath(cmd))
+                            == os.path.normcase(os.path.realpath(bundled)))
+        except OSError:
+            same_bundled = False
+        defaults["gdb_cmd"] = multi if same_bundled else cmd
+    _settings_cache["key"] = key
+    _settings_cache["cfg"] = copy.deepcopy(defaults)
     return defaults
 
 
@@ -199,12 +223,26 @@ def _check_gdb_cmd(value):
     return text
 
 
-def _detect_gdb():
-    # 用户把 gdb-multiarch 放进 vendor/gdb 时优先用它（可调 ARM/MIPS/PPC 等固件 ELF）
-    for name in ("gdb-multiarch.exe", "gdb-multiarch"):
-        p = BASE / "vendor" / "gdb" / name
+def _find_gdb_multiarch():
+    """已安装的 gdb-multiarch：优先项目内（含一键安装的 vendor/gdb/multiarch），其次 PATH。"""
+    for rel in ("multiarch/gdb-multiarch.exe", "gdb-multiarch.exe",
+                "multiarch/gdb-multiarch", "gdb-multiarch"):
+        p = BASE / "vendor" / "gdb" / rel
         if p.is_file():
             return str(p)
+    for name in ("gdb-multiarch", "gdb-multiarch.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return ""
+
+
+def _detect_gdb():
+    # 用户把 gdb-multiarch 放进 vendor/gdb（或一键安装到 vendor/gdb/multiarch）时优先用它
+    # （可调 ARM/MIPS/PPC 等固件 ELF）
+    multi = _find_gdb_multiarch()
+    if multi:
+        return multi
     vendor = BASE / "vendor" / "gdb" / "gdb.exe"
     if vendor.is_file():
         return str(vendor)
@@ -218,7 +256,19 @@ def _save_settings(cfg):
         data["gdb_cmd"] = _store_rel(data["gdb_cmd"])
     if data.get("last_path"):
         data["last_path"] = _store_rel(data["last_path"])
-    SETTINGS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 原子写入：先写临时文件再替换，避免异常退出留下半截 config.json（内含助手密钥密文）
+    tmp = SETTINGS_PATH.with_name(f"{SETTINGS_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, SETTINGS_PATH)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    _settings_cache["key"] = None
+    _settings_cache["cfg"] = None
 
 
 def _arch_from_meta(meta):
@@ -1514,7 +1564,17 @@ def debug_stop():
 
 @app.get("/api/emu/status")
 def emu_status():
-    return emu.status()
+    out = emu.status()
+    out["install"] = emu_install.status()
+    return out
+
+
+@app.post("/api/emu/install-gdb")
+def emu_install_gdb():
+    try:
+        return {"install": emu_install.start_install()}
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.get("/api/emu/elf")
@@ -1542,6 +1602,11 @@ def emu_stop():
 
 class HwOpenReq(BaseModel):
     path: str
+
+
+class HwCrossReq(BaseModel):
+    firmware: str = ""
+    rootfs: str = ""
 
 
 @app.post("/api/hw/open")
@@ -1598,6 +1663,25 @@ def hw_audit_md():
     return Response(
         content=text, media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="takeapart-sch-audit.md"'})
+
+
+@app.post("/api/hw/cross")
+def hw_cross(req: HwCrossReq):
+    try:
+        return hw.cross(req.firmware, req.rootfs)
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/hw/cross.md")
+def hw_cross_md(firmware: str = "", rootfs: str = ""):
+    try:
+        text = hw.cross_markdown(firmware, rootfs)
+    except RuntimeError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return Response(
+        content=text, media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="takeapart-hw-cross.md"'})
 
 
 @app.get("/api/hw/bom.csv")

@@ -362,7 +362,7 @@ aside, section { background: var(--bg); min-width: 0; min-height: 0; }
 .dbgcol > .emucard { flex: 0 0 auto; }
 .emucard .emupo { width: 72px; flex: none; font-family: var(--mono); }
 .emucard #emuQemu { flex: 1; min-width: 0; }
-.emuhint { border-bottom: none; }
+.emuhint { border-bottom: none; white-space: pre-line; }
 .emuhint.err { color: var(--red); }
 .dbgcol > .disasmcard { flex: 1 1 56%; }
 .dbgcol > .stackcard { flex: 0 0 200px; }
@@ -578,6 +578,14 @@ aside, section { background: var(--bg); min-width: 0; min-height: 0; }
 .fwdiffbar { padding-top: 6px; align-items: center; }
 .hwtools { margin: 8px 8px 0; align-items: center; }
 .hwtools .filter { margin: 0; flex: 1; }
+.hwcrossform { flex-direction: column; align-items: stretch; }
+.hwcrossform .filter { width: 100%; flex: none; }
+.hwcrossform .filter + .filter { margin-top: 4px; }
+.hwcrossblock { padding: 7px 10px; border-bottom: 1px solid var(--line); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.hwcrossblock .k { color: var(--dim); }
+.hwcrossblock .v { font-family: var(--mono); color: #c4d3e6; }
+.hwcrossblock .ctx { font-family: var(--mono); font-size: 10.4px; color: var(--dim); }
+.hwcrossblock .hwname { display: block; margin-bottom: 3px; }
 .hwstagecol { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
 .hwstagecard { flex: 1; min-height: 0; }
 .hwstage { position: relative; flex: 1; min-height: 0; overflow: auto; display: flex; align-items: flex-start; justify-content: flex-start; background: #0b1013; }

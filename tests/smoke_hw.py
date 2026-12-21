@@ -453,4 +453,113 @@ if (SAMPLES / "via2.PcbDoc").is_file():
     assert _vsvg.count(">2N3904<") == 1 and 'class="hwtext hwhidden"' in _vsvg, "hidden comment expected"
     print("    via2: Q1 visible once, 2N3904 hidden (COMMENTON=FALSE), no duplicate synthetic designator")
 HW.reset()
+
+print("[12] chipdb: MCU profiles + flash capacity decoding")
+from takeapart import chipdb
+
+p = chipdb.lookup_mcu("STM32F103C8T6")
+assert p and p["proc"] == "ARM:ARMv7-M" and p["base"] == "0x08000000" and "Cortex-M3" in p["core"], p
+assert chipdb.lookup_mcu("ESP32-C3")["proc"] == "riscv" and "RISC-V" in chipdb.lookup_mcu("ESP32-C3")["arch_label"]
+assert chipdb.lookup_mcu("ESP32-WROOM-32")["proc"] == "XTENSA"
+assert chipdb.lookup_mcu("RP2040")["base"] == "0x10000000"
+assert chipdb.lookup_mcu("NRF52832")["base"] == "0x00000000"
+assert chipdb.lookup_mcu("NotARealChip123") is None
+f = chipdb.decode_flash("W25Q64JVSSIQ")
+assert f and f["capacity_bytes"] == 8 * 1024 * 1024 and f["capacity_label"] == "8 MB", f
+assert chipdb.decode_flash("GD25Q128E")["capacity_bytes"] == 16 * 1024 * 1024
+assert chipdb.decode_flash("MX25L25635F")["capacity_bytes"] == 32 * 1024 * 1024
+assert chipdb.decode_flash("W25Q80DV")["capacity_bytes"] == 1 * 1024 * 1024
+assert chipdb.decode_flash("W25Q16")["capacity_bytes"] == 2 * 1024 * 1024
+assert chipdb.decode_flash("SST25VF016B")["capacity_bytes"] == 2 * 1024 * 1024
+assert chipdb.decode_flash("AT25SF081")["capacity_bytes"] == 1 * 1024 * 1024
+assert chipdb.decode_flash("MT29F4G08ABADA")["capacity_bytes"] == 512 * 1024 * 1024
+assert chipdb.decode_flash("UNKNOWN") is None
+dbg2 = analyze_debug(model)
+assert dbg2["mcu"][0]["profile"]["proc"] == "ARM:ARMv7-M", dbg2["mcu"][0]
+assert dbg2["flash"][0]["capacity_bytes"] == 8 * 1024 * 1024 and dbg2["flash"][0]["capacity_label"] == "8 MB"
+assert any("MCU 档案" in n for n in dbg2["notes"]) and any("Flash 容量" in n for n in dbg2["notes"]), dbg2["notes"]
+print("    STM32F103C8T6 ->", p["core"], p["proc"], p["base"], "| W25Q64 ->", f["capacity_label"])
+
+print("[13] hardware-software cross analysis")
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    fw = td / "fw.bin"
+    payload = (b"\x00" * 128 + b"STM32F103C8T6 bootloader\x00" + b"W25Q64JVSSIQ\x00"
+               + b"U-Boot 2023.10\x00" + b"\xff" * 512)
+    fw.write_bytes(payload)
+    root = td / "rootfs"
+    (root / "etc" / "init.d").mkdir(parents=True)
+    (root / "etc" / "shadow").write_text("root::19000:0:99999:7:::\n", encoding="utf-8")
+    (root / "etc" / "init.d" / "rcS").write_text("telnetd -l /bin/sh\n", encoding="utf-8")
+    (root / "etc" / "app.conf").write_text("password=SuperSecret123\n", encoding="utf-8")
+    HW.path = str(td / "synthetic.PcbDoc")
+    HW.kind = "pcb"
+    HW.model = model
+    HW._debug_cache = None
+    HW._audit_cache = None
+    HW._cross_cache = {}
+    res = HW.cross(str(fw), str(root))
+    sug = res["suggested"]
+    assert sug["proc"] == "ARM:ARMv7-M" and sug["base"] == "0x08000000" and sug["designator"] == "U1", sug
+    assert sug["loadable"] is True and sug["firmware"] == str(fw), sug
+    pairs = {(m["kind"], m["model"]) for m in res["matches"]}
+    assert ("mcu", "STM32F103C8T6") in pairs and ("flash", "W25Q64JVSSIQ") in pairs, pairs
+    m0 = next(m for m in res["matches"] if m["model"] == "STM32F103C8T6")
+    assert m0["offset"] == payload.index(b"STM32F103C8T6") and m0["offset_hex"].startswith("0x"), m0
+    assert m0["strength"] == "exact" and "STM32F103C8T6" in m0["context"], m0
+    assert res["fit"]["fits"] is True and res["fit"]["capacity_bytes"] == 8 * 1024 * 1024, res["fit"]
+    assert "U-Boot" in res["firmware"]["markers"], res["firmware"]["markers"]
+    assert res["rootfs"]["summary"]["high"] >= 1 and res["rootfs"]["findings"], res["rootfs"]["summary"]
+    assert res["rootfs"]["credentials"] >= 1 and res["rootfs"]["credentials_masked"] is True
+    assert "SuperSecret123" not in json.dumps(res, ensure_ascii=False), "凭据明文不应进入联动结果"
+    joint = [r for r in res["risks"] if r["source"] == "joint"]
+    assert joint and joint[0]["severity"] == "high" and "调试" in joint[0]["title"], [r["title"] for r in joint]
+    assert any("硬编码凭据" in r["title"] for r in joint), [r["title"] for r in joint]
+    assert res["summary"]["high"] >= 1 and res["summary"]["total"] == len(res["risks"]), res["summary"]
+    md = HW.cross_markdown(str(fw), str(root))
+    assert "# TakeApart 软硬联动分析报告" in md and "STM32F103C8T6" in md and "联合风险" in md, md[:300]
+    # 同一参数命中缓存（返回同一对象副本）；改参数后重新分析
+    res_again = HW.cross(str(fw), str(root))
+    assert res_again["summary"] == res["summary"]
+    # 固件超过板上 Flash 容量
+    model_big = dict(model)
+    model_big["components"] = [dict(c) for c in model["components"]]
+    model_big["components"][1]["comment"] = "W25Q16JVSSIQ"  # 2 MB
+    big = td / "big.bin"
+    big.write_bytes(b"\x00" * (3 * 1024 * 1024))
+    HW.model = model_big
+    HW._debug_cache = None
+    HW._cross_cache = {}
+    res2 = HW.cross(str(big), "")
+    assert res2["fit"]["fits"] is False and res2["fit"]["capacity_bytes"] == 2 * 1024 * 1024, res2["fit"]
+    assert any(r["severity"] == "high" and "容量" in r["title"] for r in res2["risks"]), [r["title"] for r in res2["risks"]]
+    assert res2["rootfs"] is None and any("未提供解包目录" in n for n in res2["notes"]), res2["notes"]
+    # 板上无型号：固件线索 + ELF 自动载入
+    model_none = {"kind": "pcb", "nets": [], "pads": [], "texts": [], "components": [], "layers": []}
+    hint_fw = td / "hint.bin"
+    hint_fw.write_bytes(b"\x00" * 64 + b"ESP-IDF v5.1 esp32c3\x00")
+    HW.model = model_none
+    HW._debug_cache = None
+    HW._cross_cache = {}
+    res3 = HW.cross(str(hint_fw), "")
+    assert any(h["kind"] == "hint" and "ESP32" in h["model"].upper() for h in res3["hints"]), res3["hints"]
+    assert not res3["suggested"].get("proc") and res3["suggested"].get("loadable") is False, res3["suggested"]
+    assert any("没有识别到 MCU" in n for n in res3["notes"]), res3["notes"]
+    elf_fw = td / "app.elf"
+    elf_fw.write_bytes(b"\x7fELF" + b"\x00" * 60)
+    HW._cross_cache = {}
+    res4 = HW.cross(str(elf_fw), "")
+    assert res4["firmware"]["magic"]["type"] == "ELF" and res4["suggested"]["loadable"] is True, res4["suggested"]
+    assert any("ELF" in n for n in res4["notes"]), res4["notes"]
+    try:
+        HW.cross(str(td / "missing.bin"), "")
+    except RuntimeError as e:
+        assert "不存在" in str(e), e
+    else:
+        raise AssertionError("missing firmware should raise")
+    print("    suggested:", sug["proc"], sug["base"], "| matches:", sorted(pairs),
+          "| fit:", res["fit"]["firmware_label"], "/", res["fit"]["capacity_label"],
+          "| risks:", res["summary"])
+HW.reset()
+
 print("HW SMOKE: PASS")

@@ -280,6 +280,68 @@ async function main() {
   await waitFor(`document.querySelectorAll('#bmList .item').length > 0`, 10000, "bookmark saved");
   console.log("    bookmarks:", await evaluate("document.querySelectorAll('#bmList .item').length"));
 
+  console.log("[4c] strings filter + byte/text search + Esc modal");
+  await evaluate("document.querySelector('#leftTabs button[data-tab=\"strings\"]').click()");
+  await waitFor(`document.querySelectorAll('#strList .sitem').length > 10`, 30000, "strings pane");
+  const strAll = await evaluate(`({
+    total: S.strings.length,
+    shown: document.querySelectorAll('#strList .sitem').length,
+    count: document.querySelector('#strCount').textContent.trim(),
+    hasFilter: !!document.querySelector('#strFilter'),
+  })`);
+  if (!strAll.hasFilter || strAll.total < 10 || !strAll.count.includes("共")) {
+    throw new Error("strings pane unexpected: " + JSON.stringify(strAll));
+  }
+  await evaluate(`(() => {
+    const el = document.querySelector('#strFilter');
+    el.value = 'license';
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await waitFor(`[...document.querySelectorAll('#strList .sitem')].length > 0 && [...document.querySelectorAll('#strList .sitem')].every((e) => e.textContent.toLowerCase().includes('license')) && document.querySelectorAll('#strList .sitem').length < ${strAll.shown}`, 10000, "string filter");
+  const strFiltered = await evaluate(`({
+    n: document.querySelectorAll('#strList .sitem').length,
+    count: document.querySelector('#strCount').textContent.trim(),
+  })`);
+  console.log("    strings:", JSON.stringify(strAll), "-> filtered:", JSON.stringify(strFiltered));
+
+  await evaluate("document.querySelector('#leftTabs button[data-tab=\"search\"]').click()");
+  await waitFor(`document.querySelector('#paneSearch').classList.contains('active')`, 5000, "search pane");
+  await evaluate(`(() => {
+    const el = document.querySelector('#searchPattern');
+    el.value = 'license';
+    document.querySelector('#btnSearchGo').click();
+    return true;
+  })()`);
+  await waitFor(`document.querySelectorAll('#searchList .sitem').length > 0`, 30000, "text search results");
+  await evaluate(`(() => {
+    const el = document.querySelector('#searchPattern');
+    el.value = '54 41 4b 45 41 50 41 52 54';
+    document.querySelector('#btnSearchGo').click();
+    return true;
+  })()`);
+  await waitFor(`(document.querySelector('#searchCount').textContent || '').includes('54 41 4b 45') && document.querySelectorAll('#searchList .sitem').length > 0`, 30000, "hex search results");
+  const searchInfo = await evaluate(`({
+    n: document.querySelectorAll('#searchList .sitem').length,
+    count: document.querySelector('#searchCount').textContent.trim(),
+    first: document.querySelector('#searchList .sitem')?.dataset.ea || '',
+  })`);
+  if (!searchInfo.n) throw new Error("search results empty");
+  await evaluate("document.querySelector('#searchList .sitem').click()");
+  await waitFor(`document.querySelector('#paneHex').classList.contains('active') && document.querySelectorAll('#hex .hexline').length > 0`, 15000, "search result hex jump");
+  const hexJump = await evaluate(`({ ea: S.curEA, view: S.view, hexAddr: document.querySelector('#hexAddr').value })`);
+  if (Number(hexJump.ea) !== Number(searchInfo.first)) {
+    throw new Error("search jump mismatch: " + JSON.stringify({ searchInfo, hexJump }));
+  }
+  console.log("    search:", JSON.stringify(searchInfo), "jump:", JSON.stringify(hexJump));
+  await evaluate("showView('disasm')");
+
+  await evaluate("document.querySelector('#btnSettings').click()");
+  await waitFor(`!document.querySelector('#settingsModal').classList.contains('hidden')`, 5000, "settings modal");
+  await evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+  await waitFor(`document.querySelector('#settingsModal').classList.contains('hidden')`, 5000, "Esc closes modal");
+  console.log("    Esc closes modal ok");
+
   console.log("[5] debug workspace + run with stdin");
   await evaluate("document.querySelector('#wsbar button[data-ws=\"debug\"]').click()");
   await waitFor(`document.querySelector('#wsDebug').classList.contains('active')`, 5000, "debug workspace");

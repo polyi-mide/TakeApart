@@ -14,6 +14,7 @@ import zlib
 from pathlib import Path
 
 from ._vendor.olefile import OleFileIO
+from . import chipdb
 
 MIL_MM = 0.0254
 BMIL_MM = MIL_MM / 10000.0
@@ -718,8 +719,17 @@ def analyze_debug(model):
 
     mcu = find_components(_MCU_HINTS)
     for item in mcu:
-        item["arch"] = _arch_hint(item.get("matched"))
+        prof = chipdb.lookup_mcu(item.get("comment")) or chipdb.lookup_mcu(item.get("pattern"))
+        item["profile"] = prof
+        item["arch"] = (prof or {}).get("arch_label") or _arch_hint(item.get("matched"))
     flash = find_components(_FLASH_HINTS)
+    for item in flash:
+        cap = chipdb.decode_flash(item.get("comment")) or chipdb.decode_flash(item.get("pattern"))
+        if cap:
+            item["capacity_bytes"] = cap["capacity_bytes"]
+            item["capacity_label"] = cap["capacity_label"]
+            item["flash_vendor"] = cap.get("vendor") or ""
+            item["flash_series"] = cap.get("series") or ""
 
     notes = []
     if not pads:
@@ -729,6 +739,22 @@ def analyze_debug(model):
     archs = sorted({c["arch"] for c in mcu if c.get("arch")})
     if archs:
         notes.append("固件载入参考架构：" + " / ".join(archs) + "（以固件扫描/载入的实际识别结果为准）")
+    profs = [c for c in mcu if c.get("profile")]
+    if profs:
+        c0 = profs[0]
+        pr = c0["profile"]
+        bits = [pr.get("core") or "", ("载入参数 " + pr["proc"]) if pr.get("proc") else "",
+                ("基址 " + pr["base"]) if pr.get("base") else "",
+                ("调试口 " + pr["debug"]) if pr.get("debug") else ""]
+        extra = " / ".join(x for x in bits if x)
+        if extra:
+            notes.append("MCU 档案：%s %s → %s" % (
+                c0.get("designator") or "?", c0.get("comment") or c0.get("matched") or "", extra))
+    caps = [c for c in flash if c.get("capacity_bytes")]
+    if caps:
+        notes.append("Flash 容量：" + "、".join(
+            "%s %s → %s" % (c.get("designator") or "?", c.get("comment") or c.get("matched") or "",
+                            c["capacity_label"]) for c in caps[:4]))
 
     return {
         "kind": model.get("kind") or "",
@@ -752,6 +778,7 @@ class HardwareEngine:
         self._lock = None
         self._debug_cache = None
         self._audit_cache = None
+        self._cross_cache = {}
 
     def reset(self):
         self.path = None
@@ -762,6 +789,7 @@ class HardwareEngine:
         self.error = ""
         self._debug_cache = None
         self._audit_cache = None
+        self._cross_cache = {}
 
     def open(self, path):
         p = Path(str(path or "")).expanduser()
@@ -891,6 +919,38 @@ class HardwareEngine:
     def audit_markdown(self):
         from . import hwaudit
         return hwaudit.render_report(self.audit())
+
+    def cross(self, firmware="", rootfs=""):
+        """软硬联动：当前板卡 + 固件文件 + 解包目录联合分析（按参数与文件时间戳缓存）。"""
+        path = self.path
+        if not path:
+            raise RuntimeError("尚未打开硬件文件")
+        fw = str(firmware or "").strip().strip('"')
+        root = str(rootfs or "").strip().strip('"')
+
+        def stamp(p):
+            try:
+                st = os.stat(p)
+                return (int(getattr(st, "st_mtime_ns", 0)), int(st.st_size))
+            except OSError:
+                return (0, 0)
+
+        key = (path, fw, stamp(fw) if fw else (0, 0), root, stamp(root) if root else (0, 0))
+        hit = self._cross_cache.get(key)
+        if hit is None:
+            from . import cross as crossmod
+            hit = crossmod.analyze_cross(self.model, firmware=fw, rootfs=root, debug=self.debug())
+            if len(self._cross_cache) >= 8:
+                self._cross_cache.clear()
+            self._cross_cache[key] = hit
+        out = dict(hit)
+        out["path"] = path
+        out["name"] = os.path.basename(path)
+        return out
+
+    def cross_markdown(self, firmware="", rootfs=""):
+        from . import cross as crossmod
+        return crossmod.render_report(self.cross(firmware, rootfs))
 
     def bom_csv(self):
         """把已解析的元件导出为 CSV（UTF-8 BOM，Excel 可直接打开）。"""

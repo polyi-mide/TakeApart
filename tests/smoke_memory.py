@@ -103,6 +103,65 @@ def test_gdb_stale_results():
     print("[4] late/unknown gdb responses dropped; matching token kept")
 
 
+def test_jvm_heap_policy(td):
+    """JVM 堆按物理内存/文件大小选择，上限 8 GB；自动分析 OOM 时重启 worker 放大堆重试。"""
+    from takeapart.static_engine import (StaticEngine, pick_heap, parse_heap, fmt_heap,
+                                         MAX_OOM_RETRIES)
+    g = 1024 ** 3
+    assert parse_heap("2g") == 2 * g and parse_heap("4096m") == 4 * g and parse_heap("bad") == 0
+    assert fmt_heap(4 * g) == "4g"
+    assert pick_heap(0, 0, ram=16 * g) == "4g"
+    assert pick_heap(64 * 1024 ** 2, 0, ram=16 * g) == "6400m"   # >16 MB 大文件放宽到 40%
+    assert pick_heap(0, 0, ram=32 * g) == "8g"                    # 上限 8 GB
+    assert pick_heap(0, 5, ram=16 * g) == "8g"
+    assert pick_heap(0, 0, ram=16 * g, env_value="3g") == "3g"    # 环境变量覆盖
+    assert pick_heap(0, 1, ram=16 * g, env_value="3g") == "4608m"
+
+    class Fake(StaticEngine):
+        def __init__(self, script):
+            super().__init__(Path(td))
+            self.script, self.calls, self.kills = list(script), [], 0
+
+        def _heap_for(self, path, boost=None):
+            b = self._heap_boost if boost is None else boost
+            return pick_heap(0, b, ram=16 * g)
+
+        def request(self, cmd, args=None, timeout=None):
+            self.calls.append(dict(args or {}))
+            nxt = self.script.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+        def _kill(self):
+            self.kills += 1
+
+    oom = RuntimeError("Ghidra 自动分析失败（内存不足）: java.lang.OutOfMemoryError: Java heap space")
+    notes = []
+    ok = Fake([oom, {"ok": True}])
+    res = ok._open_with_retry("x.bin", on_retry=lambda a, o, n: notes.append((a, o, n)))
+    assert res == {"ok": True} and ok.kills == 1, (res, ok.kills)
+    assert [c["xmx"] for c in ok.calls] == ["4g", "6g"], ok.calls
+    assert notes == [(1, "4g", "6g")], notes
+
+    bad = Fake([oom, oom, oom])
+    try:
+        bad._open_with_retry("x.bin")
+    except RuntimeError as e:
+        assert "内存不足" in str(e) and "TAKEAPART_JVM_XMX" in str(e), str(e)
+    else:
+        raise AssertionError("OOM retry should eventually fail with a hint")
+    assert MAX_OOM_RETRIES == 2
+    assert bad.kills == 2 and [c["xmx"] for c in bad.calls] == ["4g", "6g", "8g"], bad.calls
+
+    other = Fake([RuntimeError("Ghidra 无法识别该文件格式")])
+    try:
+        other._open_with_retry("x.bin")
+    except RuntimeError:
+        assert other.kills == 0
+    print("[4b] JVM heap policy + OOM retry: 4g -> 6g -> 8g cap, hint on exhaustion")
+
+
 # ----------------------------- 2. 服务浸泡 -----------------------------
 class _PMC(ctypes.Structure):
     _fields_ = [
@@ -248,6 +307,7 @@ def main():
         test_tool_cache(td)
         test_events(td)
         test_gdb_stale_results()
+        test_jvm_heap_policy(td)
     test_server_soak()
     print("MEMORY SMOKE: PASS")
 
