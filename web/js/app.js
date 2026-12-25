@@ -252,6 +252,8 @@ function setOpenBusy(busy) {
   const btn = $("#btnOpen");
   btn.disabled = busy;
   btn.textContent = busy ? "分析中…" : "打开";
+  const closeBtn = $("#btnStaticClose");
+  if (closeBtn && busy) closeBtn.classList.remove("hidden");
   if (!busy) { $("#jobChip").classList.add("hidden"); }
 }
 
@@ -448,18 +450,20 @@ function cnFormat(f) {
 }
 
 async function staticClose(silent = false) {
-  if (S.meta) {
+  const had = !!(S.meta || S.openBusy);
+  if (had) {
     try { await api("/api/static/close", { method: "POST" }); }
     catch (e) { if (!silent) toast(e.message, "error", 5000); }
   }
-  const had = !!S.meta;
   S.meta = null;
   S.curEA = 0; S.curFuncEA = 0; S.curFuncName = "";
   S.disasmCtx = null;
+  S.lastDisasmLines = [];
   S.funcs = []; S.imports = []; S.names = []; S.strings = []; S.searchResults = [];
   S.funcMap = new Map(); S.symMap = new Map();
   S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
   S.namesLoaded = false;
+  if (window.taNavClear) window.taNavClear();
   const chip = $("#fileChip");
   chip.className = "chip gray";
   chip.textContent = "未打开文件";
@@ -473,6 +477,8 @@ async function staticClose(silent = false) {
   $("#searchList").innerHTML = ""; $("#searchCount").textContent = "";
   $("#impList").innerHTML = ""; $("#segList").innerHTML = "";
   $("#disasm").innerHTML = ""; $("#disasm").classList.add("hidden");
+  const cfgBox = $("#cfgGraph");
+  if (cfgBox) cfgBox.innerHTML = "";
   $("#decomp").innerHTML = ""; $("#pseudo").innerHTML = ""; $("#hex").innerHTML = "";
   $("#welcome").classList.remove("hidden");
   $("#editbar").classList.add("hidden");

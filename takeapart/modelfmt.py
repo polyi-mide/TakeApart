@@ -948,6 +948,8 @@ def _audit_pickle(fp, max_ops=2_000_000):
     def note_global(name, pos):
         if not name:
             return
+        if name not in global_hits and len(global_hits) >= 20000:
+            return
         global_hits[name] += 1
         global_pos.setdefault(name, pos)
         if len(events) < MAX_EVENTS:
@@ -1027,10 +1029,11 @@ def _audit_pickle(fp, max_ops=2_000_000):
                 elif n in ("BINPERSID", "PERSID"):
                     pid = pop() if n == "BINPERSID" else arg
                     if isinstance(pid, tuple) and pid and pid[0] == "storage" and len(pid) >= 5:
-                        ptype = pid[1].desc if isinstance(pid[1], _Obj) else str(pid[1])
-                        pids.append({"key": str(pid[2]), "dtype": ptype,
-                                     "numel": int(pid[4]) if isinstance(pid[4], int) else 0})
-                        if len(pids) <= 300:
+                        if len(pids) < MAX_STORAGES * 2:
+                            ptype = pid[1].desc if isinstance(pid[1], _Obj) else str(pid[1])
+                            pids.append({"key": str(pid[2]), "dtype": ptype,
+                                         "numel": int(pid[4]) if isinstance(pid[4], int) else 0})
+                        if len(events) < MAX_EVENTS:
                             events.append({"pos": pos, "op": n,
                                            "detail": f"storage {pid[2]} {pid[1]} numel={pid[4]}"})
                     push(_Obj("persid"))
@@ -1056,6 +1059,8 @@ def _audit_pickle(fp, max_ops=2_000_000):
                     if n == "MEMOIZE":
                         idx = len(memo)
                     if stack:
+                        if len(memo) >= 50000:
+                            memo.clear()
                         memo[idx] = stack[-1]
                 elif n in ("BINGET", "LONG_BINGET", "GET"):
                     push(memo.get(arg))

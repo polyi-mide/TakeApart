@@ -29,12 +29,20 @@ MAX_UNPACK = 512 * 1024 * 1024
 MAX_FILES = 10000
 
 _DEEP_CACHE = {}
-_DEEP_CACHE_MAX = 8
+_DEEP_CACHE_MAX = 4
 _DEEP_LOCK = threading.Lock()
 # 快速扫描结果缓存（按路径 + mtime + 大小 + 偏移）：重复扫描同一固件直接复用，文件变化自动失效
 _SCAN_CACHE = {}
-_SCAN_CACHE_MAX = 8
+_SCAN_CACHE_MAX = 4
 _SCAN_LOCK = threading.Lock()
+
+
+def clear_caches():
+    """释放固件快速扫描与深度扫描的内存缓存。"""
+    with _SCAN_LOCK:
+        _SCAN_CACHE.clear()
+    with _DEEP_LOCK:
+        _DEEP_CACHE.clear()
 
 _WIN_RESERVED = {"CON", "PRN", "AUX", "NUL",
                  "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",

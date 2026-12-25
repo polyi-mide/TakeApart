@@ -266,6 +266,91 @@ def case_graceful(tmpdir, token, stale):
     print(f"    graceful exit in {elapsed:.1f}s: worker/gdb/debuggee gone, temp file + project dir removed")
 
 
+def case_worker_parent_watchdog(tmpdir):
+    """即使没有 Job Object 且 TCP 连接未断开，只要父进程 PID 已消亡，Ghidra worker 必须在数秒内自毁退出。"""
+    dummy_parent = subprocess.Popen(
+        [str(PY), "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(30)
+    port = listener.getsockname()[1]
+    log_path = tmpdir / "watchdog_worker.log"
+    worker_py = ROOT / "takeapart" / "ghidra_worker.py"
+    worker = subprocess.Popen(
+        [str(PY), str(worker_py), str(port), "wd-tok", str(log_path), str(dummy_parent.pid)],
+        cwd=str(ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    conn = None
+    try:
+        conn, _ = listener.accept()
+        f = conn.makefile("rwb")
+        hello = json.loads(f.readline().decode("utf-8"))
+        assert hello.get("token") == "wd-tok", hello
+        # 故意保持 conn 不关闭（模拟半开套接字），仅杀死父进程 dummy_parent
+        dummy_parent.kill()
+        dummy_parent.wait(timeout=5)
+        assert wait_dead([worker.pid], timeout=6.0), "ghidra_worker survived dead parent PID"
+        print("    worker self-terminated within watchdog window after parent PID died")
+    finally:
+        listener.close()
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if dummy_parent.poll() is None:
+            dummy_parent.kill()
+        if worker.poll() is None:
+            worker.kill()
+
+
+def case_abort_during_analysis(tmpdir, token):
+    """在 Ghidra 刚开始自动分析（busy）期间立即调用 /api/static/close 与退出服务：
+    必须能立刻中断并杀掉 worker/JVM，不报 409、不挂死、不误拉起新 worker。"""
+    proc, port, stop_file = start_wrapper(tmpdir, token, "abort")
+    try:
+        api(port, token, "POST", "/api/static/open", {"path": str(SAMPLE)})
+        # 等待 worker 子进程出现或进入 running
+        worker_pids = []
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            kids = descendants(proc.pid)
+            py_kids = [k["pid"] for k in kids if k["name"].lower().startswith("python")]
+            if py_kids:
+                worker_pids = py_kids
+                break
+            st = api(port, token, "GET", "/api/static/status")
+            if st["job"]["state"] == "done":
+                break
+            time.sleep(0.1)
+        res = api(port, token, "POST", "/api/static/close")
+        assert res.get("closed") is True, res
+        if worker_pids:
+            assert wait_dead(worker_pids, timeout=5.0), "worker survived /api/static/close mid-analysis"
+        # 紧接着再发起一次打开并立刻触发服务退出，验证关机竞态不残留任何子进程
+        api(port, token, "POST", "/api/static/open", {"path": str(SAMPLE)})
+        time.sleep(0.25)
+        all_kids_before = [k["pid"] for k in descendants(proc.pid)]
+        stop_file.write_text("stop", encoding="utf-8")
+        rc = proc.wait(timeout=20)
+        assert rc == 0, f"wrapper exit code {rc}"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc._logf.close()
+        except Exception:
+            pass
+    if all_kids_before:
+        assert wait_dead(all_kids_before, timeout=6.0), "descendants survived mid-analysis shutdown"
+    print("    mid-analysis /api/static/close + immediate shutdown released all children cleanly")
+
+
 def main():
     if os.name != "nt":
         print("RELEASE SMOKE: SKIP (windows-only Job Object assertions)")
@@ -273,11 +358,17 @@ def main():
     tmpdir = Path(tempfile.mkdtemp(prefix="takeapart_release_"))
     token = "release-smoke-token"
     try:
+        print("[0] parent-death watchdog -> worker self-exits even with open socket and no Job Object")
+        case_worker_parent_watchdog(tmpdir)
+
         print("[1] force-kill main process -> children must die via Job Object")
         stale = case_hard_kill(tmpdir, token)
 
         print("[2] graceful exit -> cleanup_all releases everything and removes temp artifacts")
         case_graceful(tmpdir, token, stale)
+
+        print("[3] mid-analysis cancel & shutdown race -> zero surviving JVM/MCP children")
+        case_abort_during_analysis(tmpdir, token)
 
         print("RELEASE SMOKE: PASS")
     finally:

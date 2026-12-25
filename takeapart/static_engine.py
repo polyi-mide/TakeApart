@@ -186,6 +186,8 @@ class StaticEngine:
         self.log_path = self.data_dir / "static_worker.log"
         self._lock = threading.RLock()
         self._proc = None
+        self._listener = None
+        self._conn = None
         self._file = None
         self._token = None
         self._next_id = 1
@@ -194,6 +196,8 @@ class StaticEngine:
         self.job = {"state": "idle"}
         self._job_thread = None
         self._heap_boost = 0  # 自动分析 OOM 后的放大堆次数
+        self._shutting_down = False
+        self._abort_open = False
         self.rev = 0  # 改名/注释/补丁/存库后自增，供上层缓存判断数据是否已变化
 
     # ---------------- worker lifecycle ----------------
@@ -225,6 +229,8 @@ class StaticEngine:
             shutil.rmtree(p, ignore_errors=True)
 
     def _spawn(self):
+        if self._shutting_down or self._abort_open:
+            raise RuntimeError("静态分析已取消")
         if not engine_ready():
             raise RuntimeError(engine_hint())
         self._cleanup_stale_projects()
@@ -246,51 +252,101 @@ class StaticEngine:
         listener.settimeout(180)
         port = listener.getsockname()[1]
         token = uuid.uuid4().hex
+        self._listener = listener
         proc = subprocess.Popen(
-            [str(python), str(worker), str(port), token, str(self.log_path)],
+            [str(python), str(worker), str(port), token, str(self.log_path), str(os.getpid())],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             cwd=str(root), env=self._env(root),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        # 立即登记 self._proc：若在握手期间用户点了“关闭”或退出程序，force_kill 能直接杀掉刚派生的子进程并打断 accept
+        self._proc = proc
+        if self._shutting_down or self._abort_open:
+            try:
+                listener.close()
+            except Exception:
+                pass
+            self._listener = None
+            self.force_kill()
+            raise RuntimeError("静态分析已取消")
         try:
             conn, _ = listener.accept()
-        except socket.timeout:
-            proc.kill()
+        except (socket.timeout, OSError):
+            if self._proc is proc:
+                self._proc = None
+            lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+            if self._shutting_down or self._abort_open:
+                raise RuntimeError("静态分析已取消")
             raise RuntimeError(
                 "静态分析 worker 启动超时（180 秒）。请检查 vendor\\ghidra 与 "
                 "vendor\\jdk 是否完整，日志: " + str(self.log_path))
         finally:
-            listener.close()
+            self._listener = None
+            try:
+                listener.close()
+            except Exception:
+                pass
         f = conn.makefile("rwb")
+        self._conn = conn
+        self._file = f
+        if self._shutting_down or self._abort_open:
+            self.force_kill()
+            raise RuntimeError("静态分析已取消")
         hello = f.readline()
         try:
             info = json.loads(hello.decode("utf-8"))
         except Exception:
-            proc.kill()
+            self.force_kill()
+            if self._shutting_down or self._abort_open:
+                raise RuntimeError("静态分析已取消")
             raise RuntimeError("静态分析 worker 握手失败，日志: " + str(self.log_path))
         if info.get("token") != token:
-            proc.kill()
+            self.force_kill()
             raise RuntimeError("静态分析 worker 握手校验失败")
-        self._proc = proc
-        self._file = f
+        if self._shutting_down or self._abort_open:
+            self.force_kill()
+            raise RuntimeError("静态分析已取消")
         self._token = token
         return info
 
     def _ensure(self):
+        if self._shutting_down or self._abort_open:
+            raise RuntimeError("静态分析已取消")
         if self._proc is not None and self._proc.poll() is None and self._file is not None:
             return
         self._kill()
         self._spawn()
 
-    def _kill(self):
-        f, proc = self._file, self._proc
-        self._file = None
-        self._proc = None
+    @staticmethod
+    def _close_ipc(f, conn):
+        if conn is not None:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
         if f is not None:
             try:
                 f.close()
             except Exception:
                 pass
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _kill(self):
+        lst, f, conn, proc = self._listener, self._file, self._conn, self._proc
+        self._listener = None
+        self._file = None
+        self._conn = None
+        self._proc = None
+        if lst is not None:
+            try:
+                lst.close()
+            except Exception:
+                pass
+        self._close_ipc(f, conn)
         if proc is not None:
             lifecycle.kill_tree(proc, timeout=4.0, wait=1.5)
         self.meta = None
@@ -348,6 +404,8 @@ class StaticEngine:
     def _open_with_retry(self, path, proc="", base=0, entry=0, on_retry=None):
         """打开并自动分析；遇到 Java 堆 OOM 时重启 worker、放大 -Xmx 后重试。"""
         while True:
+            if self._shutting_down or self._abort_open:
+                raise RuntimeError("静态分析已取消")
             heap = self._heap_for(path)
             try:
                 res = self.request("open", {"path": path, "proc": proc, "base": base,
@@ -355,6 +413,8 @@ class StaticEngine:
                 self._heap_boost = 0  # 本次成功后恢复默认堆，避免一次 OOM 让后续所有文件都吃大堆
                 return res
             except RuntimeError as e:
+                if self._shutting_down or self._abort_open:
+                    raise RuntimeError("静态分析已取消")
                 if not _is_oom_error(e):
                     raise
                 nxt = self._heap_for(path, self._heap_boost + 1)
@@ -397,6 +457,8 @@ class StaticEngine:
         with self._lock:
             if self.job.get("state") == "running":
                 raise RuntimeError("已有一个打开/分析任务在进行")
+            self._shutting_down = False
+            self._abort_open = False
             reset_worker = self._should_reset_worker(path)
             self.job = {"state": "running", "path": path,
                         "started": time.time(), "meta": None, "error": None}
@@ -414,19 +476,27 @@ class StaticEngine:
                     self._heap_boost = 0
                 meta = self._open_with_retry(path, proc, base, entry, on_retry=note_retry)
                 with self._lock:
-                    self.meta = meta
-                    self.file_path = path
-                    self.job = {"state": "done", "path": path,
-                                "started": self.job.get("started", time.time()),
-                                "finished": time.time(), "meta": meta, "error": None}
+                    if self._abort_open or self._shutting_down:
+                        self.meta = None
+                        self.file_path = None
+                        self.job = {"state": "idle"}
+                    else:
+                        self.meta = meta
+                        self.file_path = path
+                        self.job = {"state": "done", "path": path,
+                                    "started": self.job.get("started", time.time()),
+                                    "finished": time.time(), "meta": meta, "error": None}
             except Exception as e:
                 with self._lock:
                     self.meta = None
                     self.file_path = None
-                    self.job = {"state": "error", "path": path,
-                                "started": self.job.get("started", time.time()),
-                                "finished": time.time(), "meta": None,
-                                "error": str(e)}
+                    if self._abort_open or self._shutting_down:
+                        self.job = {"state": "idle"}
+                    else:
+                        self.job = {"state": "error", "path": path,
+                                    "started": self.job.get("started", time.time()),
+                                    "finished": time.time(), "meta": None,
+                                    "error": str(e)}
         t = threading.Thread(target=work, name="static-open", daemon=True)
         self._job_thread = t
         t.start()
@@ -436,6 +506,8 @@ class StaticEngine:
         path = os.path.abspath(path)
         if not os.path.exists(path):
             raise RuntimeError(f"文件不存在: {path}")
+        self._shutting_down = False
+        self._abort_open = False
         started = time.time()
         meta = self._open_with_retry(path)
         with self._lock:
@@ -472,21 +544,42 @@ class StaticEngine:
 
     def force_kill(self):
         """不拿锁、不等 worker 回应，直接整棵结束（退出收尾/卡死兜底用）。"""
-        f, proc = self._file, self._proc
+        lst, f, conn, proc = self._listener, self._file, self._conn, self._proc
+        self._listener = None
         self._file = None
+        self._conn = None
         self._proc = None
         self.meta = None
         self.file_path = None
-        if proc is not None:
-            lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
-        if f is not None:
+        if lst is not None:
             try:
-                f.close()
+                lst.close()
             except Exception:
                 pass
+        self._close_ipc(f, conn)
+        if proc is not None:
+            lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+        self._cleanup_stale_projects()
 
-    def shutdown(self, timeout=2.0):
+    def cancel_and_close(self, timeout=1.5):
+        """用户主动关闭静态目标（即使正在自动分析中也能立即中断并释放数 GB JVM 内存）。"""
+        self._abort_open = True
+        if self.busy():
+            self.force_kill()
+            jt = self._job_thread
+            if jt is not None and jt.is_alive():
+                jt.join(timeout=1.5)
+        else:
+            self.shutdown(timeout=timeout, permanent=False)
+        self.meta = None
+        self.file_path = None
+        self.job = {"state": "idle"}
+
+    def shutdown(self, timeout=2.0, permanent=True):
         """退出时释放 Ghidra worker。先短暂尝试优雅退出，拿不到锁或超时就强杀。"""
+        if permanent:
+            self._shutting_down = True
+        self._abort_open = True
         acquired = False
         try:
             acquired = self._lock.acquire(timeout=0.2)

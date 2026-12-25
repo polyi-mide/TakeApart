@@ -281,6 +281,68 @@ def run_bounded(fn, timeout, name="cleanup"):
     return done.wait(max(0.0, timeout))
 
 
+def child_pids(parent_pid=None, names=None):
+    """枚举指定父进程（默认当前进程）的直接子进程 PID；可选按进程名过滤（不区分大小写）。"""
+    if os.name != "nt":
+        return []
+    target_ppid = int(parent_pid if parent_pid is not None else os.getpid())
+    want = {n.lower() for n in names} if names else None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return []
+        out = []
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        try:
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                pid = int(entry.th32ProcessID)
+                ppid = int(entry.th32ParentProcessID)
+                if ppid == target_ppid and pid != os.getpid():
+                    if want is None or str(entry.szExeFile or "").lower() in want:
+                        out.append(pid)
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+        return out
+    except Exception:
+        return []
+
+
+def kill_children(parent_pid=None, names=None, timeout=2.5):
+    """结束指定父进程下的全部（或指定名称的）直接子进程树。"""
+    killed = 0
+    for pid in child_pids(parent_pid=parent_pid, names=names):
+        if kill_pid_tree(pid, timeout=timeout):
+            killed += 1
+    return killed
+
+
 def cleanup_stale_temp():
     """删除已退出进程遗留的 stdin 重定向输出文件（按 pid 判断是否仍存活）。"""
     removed = 0
@@ -307,3 +369,43 @@ def cleanup_stale_temp():
     except OSError:
         pass
     return removed
+
+
+def trim_process_memory():
+    """触发 Python GC，并在 Windows 上收缩 CRT 堆与进程工作集空闲页，使已释放的大对象尽快归还系统。"""
+    import gc
+    gc.collect()
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.cdll.msvcrt._heapmin()
+    except Exception:
+        pass
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = _kernel32()
+        if k32 is not None:
+            if not hasattr(k32, "_empty_ws_bound"):
+                k32.GetCurrentProcess.restype = wintypes.HANDLE
+                k32.GetCurrentProcess.argtypes = []
+                psapi = ctypes.WinDLL("psapi", use_last_error=True)
+                psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+                psapi.EmptyWorkingSet.restype = wintypes.BOOL
+                k32._psapi = psapi
+                k32._empty_ws_bound = True
+            k32._psapi.EmptyWorkingSet(k32.GetCurrentProcess())
+    except Exception:
+        pass
+
+
+def start_exit_watchdog(timeout_sec=12.0, exit_code=0):
+    """启动不可逆的硬退出看门狗：一旦进入关窗收尾流程，超时仍卡在 CLR/线程终结器中则强制 os._exit。"""
+    def _boom():
+        time.sleep(max(1.0, float(timeout_sec)))
+        os._exit(int(exit_code))
+
+    t = threading.Thread(target=_boom, name="takeapart-exit-watchdog", daemon=True)
+    t.start()
+    return t

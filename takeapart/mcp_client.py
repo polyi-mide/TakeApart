@@ -74,6 +74,7 @@ class McpServer:
         self._reader = None
         self._err_reader = None
         self._provider_env = None
+        self._shutting_down = False
 
     # ---------------- lifecycle ----------------
     def availability(self):
@@ -144,6 +145,8 @@ class McpServer:
 
     def start(self):
         with self._lock:
+            if self._shutting_down:
+                raise McpError("程序正在退出，跳过启动 MCP 服务")
             if self.proc and self.status in ("starting", "ready"):
                 return self.payload()
             if self.proc:
@@ -172,6 +175,10 @@ class McpServer:
                 self.status = "error"
                 self.error = "%s 启动失败：%s" % (self.name, e)
                 raise McpError(self.error)
+            if self._shutting_down:
+                self._kill_locked()
+                self.status = "stopped"
+                raise McpError("程序正在退出，已终止 MCP 服务")
             self._reader = threading.Thread(target=self._read_stdout, daemon=True)
             self._err_reader = threading.Thread(target=self._read_stderr, daemon=True)
             self._reader.start()
@@ -194,8 +201,13 @@ class McpServer:
                 self.error = "MCP 初始化失败：%s" % e
             raise McpError(self.error)
 
-    def stop(self):
+    def stop(self, permanent=False):
+        if permanent:
+            self._shutting_down = True
+        self._fail_pending("MCP 已停止")
         with self._lock:
+            if permanent:
+                self._shutting_down = True
             self._kill_locked()
             self.status = "stopped"
             self.tools = []
@@ -207,8 +219,14 @@ class McpServer:
         self.proc = None
         if not p:
             return
-        # npx 会派生 node 子进程，必须整棵进程树结束，避免残留 MCP 服务
+        # npx 会派生 node 子进程，必须整棵进程树结束，避免残留 MCP 服务；同时关闭标准流句柄释放管道
         lifecycle.kill_tree(p, timeout=4.0, wait=2.0)
+        for pipe in (p.stdin, p.stdout, p.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
 
     def _fail_pending(self, msg):
         for ev, box in list(self._pending.values()):
@@ -386,6 +404,7 @@ class McpManager:
         self.config_path = self.data_dir / "mcp.json"
         self.servers = {}
         self._lock = threading.RLock()
+        self._shutting_down = False
         self.load()
 
     def _bundled_node(self):
@@ -504,6 +523,8 @@ class McpManager:
         return srv
 
     def start(self, name):
+        if self._shutting_down:
+            raise McpError("程序正在退出")
         return self.get(name).start()
 
     def stop(self, name):
@@ -515,15 +536,19 @@ class McpManager:
     def tool_info(self, name, tool):
         return self.get(name).tool_info(tool)
 
-    def stop_all(self):
+    def stop_all(self, permanent=False):
+        if permanent:
+            self._shutting_down = True
         # 各服务并行结束，避免某个卡死的服务拖住整轮退出
         def one(srv):
             try:
-                srv.stop()
+                srv.stop(permanent=permanent)
             except Exception:
                 pass
         threads = []
         for srv in list(self.servers.values()):
+            if permanent:
+                srv._shutting_down = True
             t = threading.Thread(target=one, args=(srv,), name="mcp-stop", daemon=True)
             t.start()
             threads.append(t)

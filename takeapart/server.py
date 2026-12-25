@@ -27,6 +27,7 @@ from .debug_decomp import DebugDecompiler
 from .firmware import (
     scan_firmware, deep_scan_firmware, extract_firmware,
     uimage_info, dtb_text, firmware_strings, diff_rootfs, DEFAULT_DEEP,
+    clear_caches as clear_firmware_caches,
 )
 from .agent import AgentManager
 from .hardware import HardwareEngine
@@ -63,6 +64,29 @@ lifecycle.install_job_object()
 _shutdown_lock = threading.Lock()
 
 
+def release_memory_all():
+    """清空所有驻留内存的大对象缓存并收缩进程堆。"""
+    try:
+        _model_cache.clear()
+    except Exception:
+        pass
+    try:
+        clear_firmware_caches()
+    except Exception:
+        pass
+    try:
+        hw.reset()
+    except Exception:
+        pass
+    try:
+        agent.forget_static()
+        agent.forget_model()
+    except Exception:
+        pass
+    _reset_delta()
+    lifecycle.trim_process_memory()
+
+
 def shutdown_all(deadline=9.0):
     """退出时统一释放所有外部进程与临时文件。
 
@@ -79,7 +103,7 @@ def shutdown_all(deadline=9.0):
             ("local-llm", agent.local.shutdown),
             ("emulator", emu.stop),
             ("gdb", gdb.shutdown),
-            ("mcp", mcp.stop_all),
+            ("mcp", lambda: mcp.stop_all(permanent=True)),
             ("debug-decomp", dbg_decomp.shutdown),
             ("static", static.shutdown),
         ]
@@ -97,6 +121,7 @@ def shutdown_all(deadline=9.0):
             t.join(timeout=max(0.0, started + deadline - time.time()))
         lifecycle.kill_tracked()
         lifecycle.cleanup_stale_temp()
+        release_memory_all()
         return True
     finally:
         try:
@@ -905,8 +930,11 @@ def model_open(req: ModelOpenReq):
 
 @app.post("/api/model/close")
 def model_close():
+    had = bool(_model_cache or getattr(agent, "_model_data", None))
     _model_cache.clear()
     agent.forget_model()
+    if had:
+        lifecycle.trim_process_memory()
     return {"closed": True}
 
 
@@ -1182,20 +1210,23 @@ def model_run(req: ModelRunReq):
 
 @app.post("/api/static/close")
 def static_close():
-    if static.busy():
-        raise HTTPException(status_code=409, detail="静态引擎正在分析，请稍候")
     try:
-        # 直接结束 Ghidra worker：JVM 堆一旦提交不会很快归还系统，
-        # 关闭目标后整棵 worker 退出可立即释放数百 MB~数 GB 内存。
-        static.shutdown(timeout=1.5)
+        # 直接结束 Ghidra worker（即使正在分析大文件也能立即中断）：
+        # JVM 堆与原生元空间一旦提交不会很快归还系统，整棵 worker 退出可立即释放数百 MB~数 GB 内存。
+        static.cancel_and_close(timeout=1.5)
     except Exception:
         static.force_kill()
     finally:
         static.meta = None
         static.file_path = None
         static.job = {"state": "idle"}
+        try:
+            dbg_decomp.shutdown()
+        except Exception:
+            pass
         agent.forget_static()
         _reset_delta()
+        lifecycle.trim_process_memory()
     return {"closed": True}
 
 

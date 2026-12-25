@@ -183,7 +183,37 @@ def test_jvm_heap_policy(td):
     sw.meta = None
     sw.file_path = "a.bin"
     assert sw._should_reset_worker("b.bin") is True
-    print("[4c] static target switch resets Ghidra worker (same file reuses warm JVM)")
+
+    # 收尾或主动取消期间，遇到 OOM 绝不能误拉起新的 JVM
+    abort_eng = Fake([oom, {"ok": True}])
+    abort_eng._shutting_down = True
+    try:
+        abort_eng._open_with_retry("x.bin")
+    except RuntimeError as e:
+        assert "取消" in str(e), str(e)
+    else:
+        raise AssertionError("shutting_down engine must not spawn or retry")
+    assert len(abort_eng.calls) == 0 and abort_eng.kills == 0
+    print("[4c] static target switch resets Ghidra worker; shutdown blocks OOM respawn")
+
+
+def test_cache_and_heap_trim(td):
+    """固件扫描缓存清空、硬件多视图缓存上限与进程堆修剪正常运作。"""
+    from takeapart import firmware, lifecycle
+    from takeapart.hardware import HardwareEngine
+    p = Path(td) / "tiny_fw.bin"
+    p.write_bytes(b"PK\x03\x04" + b"\x00" * 128)
+    firmware.scan_firmware(str(p))
+    assert len(firmware._SCAN_CACHE) >= 1
+    firmware.clear_caches()
+    assert len(firmware._SCAN_CACHE) == 0 and len(firmware._DEEP_CACHE) == 0
+    hw_eng = HardwareEngine(Path(td))
+    hw_eng._pcb_cache["a"] = ({"tracks": [1, 2]}, "<svg/>")
+    hw_eng._sheet_svg_cache["s1"] = ("<svg/>", None, {}, 10, 10)
+    hw_eng.reset()
+    assert not hw_eng._pcb_cache and not hw_eng._sheet_svg_cache
+    lifecycle.trim_process_memory()
+    print("[4d] firmware/hardware caches cleared and working set trimmed")
 
 
 def test_chunked_firmware_scan(td):
@@ -325,6 +355,31 @@ def test_server_soak():
         after_fw = _rss_mb(srv.pid)
         assert after_fw - marks[-1] <= 20, f"反复固件扫描后 RSS 增长 {after_fw - marks[-1]} MB"
         print(f"[6] repeated fw scans: {marks[-1]} -> {after_fw} MB")
+
+        # 反复打开并关闭硬件板图与模型文件：验证 /api/hw/close 与 /api/model/close 能释放大对象并修剪工作集
+        hw_sample = ROOT / "samples" / "hw" / "via2.PcbDoc"
+        with tempfile.TemporaryDirectory() as mtd:
+            gguf = Path(mtd) / "mini.gguf"
+            # 合法最小 GGUF v3（0 tensor, 0 kv）
+            import struct
+            gguf.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0) + b"\x00" * 32)
+            if hw_sample.is_file():
+                _post(base, token, "/api/hw/open", {"path": str(hw_sample)})
+                _post(base, token, "/api/hw/close", {})
+            _post(base, token, "/api/model/open", {"path": str(gguf)})
+            _post(base, token, "/api/model/close", {})
+            warm_rss = _rss_mb(srv.pid)
+            for _ in range(15):
+                if hw_sample.is_file():
+                    _post(base, token, "/api/hw/open", {"path": str(hw_sample)})
+                    _get(base, token, "/api/hw/svg")
+                    _post(base, token, "/api/hw/close", {})
+                _post(base, token, "/api/model/open", {"path": str(gguf)})
+                _post(base, token, "/api/model/close", {})
+            end_rss = _rss_mb(srv.pid)
+            drift = end_rss - warm_rss
+            print(f"[7] 15x hw+model open/close cycles: rss {warm_rss} -> {end_rss} MB ({drift:+d})")
+            assert drift <= 20, f"反复打开/关闭板图与模型后 RSS 异常增长 {drift} MB"
     finally:
         srv.terminate()
         try:
@@ -347,6 +402,7 @@ def main():
         test_events(td)
         test_gdb_stale_results()
         test_jvm_heap_policy(td)
+        test_cache_and_heap_trim(td)
         test_chunked_firmware_scan(td)
     test_server_soak()
     print("MEMORY SMOKE: PASS")

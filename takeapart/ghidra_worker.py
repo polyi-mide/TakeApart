@@ -11,6 +11,7 @@ stdout/stderr 先重定向到日志文件，避免 JVM 的输出污染协议。
 debug_decomp.py）无需改动。
 """
 
+import gc
 import json
 import os
 import re
@@ -19,6 +20,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import traceback
 
 from contextlib import contextmanager
@@ -957,38 +959,58 @@ class Worker:
         fm = program.getFunctionManager()
         it = fm.getFunctions(True)
         items, failed, skipped = [], 0, 0
+        decompiled_since_reset = 0
         truncated = False
-        while it.hasNext():
-            if len(items) >= cap:
-                truncated = True
-                break
-            f = it.next()
-            try:
-                start = int(f.getEntryPoint().getOffset())
-                name = str(f.getName()) or f"sub_{start:X}"
-                is_lib = bool(f.isExternal() or f.isThunk())
-            except Exception:
-                continue
-            if is_lib:
-                skipped += 1
-                continue
-            text = ""
-            source = "decompiler"
-            if ready:
+        try:
+            while it.hasNext():
+                if len(items) >= cap:
+                    truncated = True
+                    break
+                f = it.next()
                 try:
-                    res = ifc.decompileFunction(f, 120, ConsoleTaskMonitor())
-                    if res is not None and res.decompileCompleted():
-                        text = str(res.getDecompiledFunction().getC()).rstrip()
+                    start = int(f.getEntryPoint().getOffset())
+                    name = str(f.getName()) or f"sub_{start:X}"
+                    is_lib = bool(f.isExternal() or f.isThunk())
                 except Exception:
-                    text = ""
-            if not text:
-                source = "pseudo"
-                failed += 1
-                try:
-                    text = self.cmd_pseudo({"ea": start, "max": 4000})["text"].rstrip()
-                except Exception as e:
-                    text = f"// [无法生成反编译或伪 C] {e}"
-            items.append({"ea": start, "name": name, "source": source, "text": text})
+                    continue
+                if is_lib:
+                    skipped += 1
+                    continue
+                text = ""
+                source = "decompiler"
+                if ready and ifc is not None:
+                    try:
+                        res = ifc.decompileFunction(f, 120, ConsoleTaskMonitor())
+                        if res is not None and res.decompileCompleted():
+                            text = str(res.getDecompiledFunction().getC()).rstrip()
+                        res = None
+                    except Exception:
+                        text = ""
+                    decompiled_since_reset += 1
+                    # Ghidra 原生 C++ 子进程 decompile.exe 在连续反编译数百个函数后原生堆会暴涨且不回落；
+                    # 每 200 个函数主动销毁重启一次，结束时统一释放并回收 JNI/JVM 临时 AST 对象。
+                    if decompiled_since_reset >= 200:
+                        decompiled_since_reset = 0
+                        self._drop_decomp()
+                        gc.collect()
+                        self._java_gc()
+                        try:
+                            ifc = self._decompiler()
+                        except Exception:
+                            ifc, ready = None, False
+                if not text:
+                    source = "pseudo"
+                    failed += 1
+                    try:
+                        text = self.cmd_pseudo({"ea": start, "max": 4000})["text"].rstrip()
+                    except Exception as e:
+                        text = f"// [无法生成反编译或伪 C] {e}"
+                items.append({"ea": start, "name": name, "source": source, "text": text})
+                f = None
+        finally:
+            self._drop_decomp()
+            gc.collect()
+            self._java_gc()
         meta = self._meta()
         return {"items": items, "count": len(items), "fallback": failed,
                 "skipped": skipped, "truncated": truncated,
@@ -1696,11 +1718,48 @@ class Worker:
 HANDLERS = {}
 
 
+def _start_parent_watchdog(parent_pid: int, worker: "Worker", log):
+    """父进程存活心跳看门狗：即使在嵌套 Job Object 失效或极端强杀场景下，一旦父进程消失，
+    worker 也在 1.5s 内主动清理反编译器（decompile.exe / demangler_*.exe）与临时工程目录并强制退出。"""
+    sys.path.insert(0, str(BASE_DIR))
+    try:
+        from takeapart import lifecycle
+        lifecycle.install_job_object()
+    except Exception:
+        return
+    if parent_pid <= 0:
+        return
+
+    def _watch():
+        while True:
+            time.sleep(1.5)
+            if not lifecycle.is_pid_alive(parent_pid):
+                # 先挂 3 秒硬自毁看门狗，防止主线程卡在 decompileFunction 时 _drop_decomp 同步锁死
+                lifecycle.start_exit_watchdog(3.0, 0)
+                try:
+                    lifecycle.kill_children(os.getpid(), timeout=1.5)
+                except Exception:
+                    pass
+                pdir = getattr(worker, "project_dir", None)
+                if pdir is not None:
+                    shutil.rmtree(pdir, ignore_errors=True)
+                try:
+                    log.write(f"[takeapart] 父进程 {parent_pid} 已退出，worker 自动释放 JVM 并退出\n")
+                    log.close()
+                except Exception:
+                    pass
+                os._exit(0)
+
+    t = threading.Thread(target=_watch, name="parent-watchdog", daemon=True)
+    t.start()
+
+
 def main():
-    # argv: port token log_path
+    # argv: port token log_path [parent_pid]
     port = int(sys.argv[1])
     token = sys.argv[2]
     log_path = sys.argv[3]
+    parent_pid = int(sys.argv[4]) if len(sys.argv) > 4 else 0
     os.makedirs(os.path.dirname(log_path), exist_ok=True)
     # 每次 worker 启动重写日志，避免上一次的 JPype 噪声残留
     raw_log = open(log_path, "w", encoding="utf-8", buffering=1)
@@ -1719,6 +1778,7 @@ def main():
     send({"type": "hello", "token": token, "pid": os.getpid()})
 
     worker = Worker()
+    _start_parent_watchdog(parent_pid, worker, log)
     HANDLERS.update({
         "ping": worker.cmd_ping,
         "open": worker.cmd_open,
@@ -1773,15 +1833,37 @@ def main():
                 log.flush()
                 send({"id": rid, "ok": False, "error": str(e)})
     finally:
-        # 父进程断开连接或 quit 时都要把 Ghidra 工程目录删干净，不留 data/db/projects 垃圾
+        # 父进程断开连接或 quit 时先挂 4 秒硬退出保险，再清理工程目录与子进程（decompile.exe 等）
+        try:
+            sys.path.insert(0, str(BASE_DIR))
+            from takeapart import lifecycle as _lc
+            _lc.start_exit_watchdog(4.0, 0)
+        except Exception:
+            _lc = None
         try:
             worker._close_program(save=False)
+        except Exception:
+            pass
+        if _lc is not None:
+            try:
+                _lc.kill_children(os.getpid(), timeout=1.5)
+            except Exception:
+                pass
+        pdir = getattr(worker, "project_dir", None)
+        if pdir is not None:
+            shutil.rmtree(pdir, ignore_errors=True)
+        try:
+            f.close()
+            sock.close()
         except Exception:
             pass
         try:
             log.close()
         except Exception:
             pass
+        # Ghidra/JPype 在 JVM 内部会起非守护 Java 线程（文件系统轮询、任务监视器等），
+        # 走常规 Py_FinalizeEx 可能挂死导致数 GB JVM 常驻后台；清理完毕后直接 os._exit(0)。
+        os._exit(0)
 
 
 if __name__ == "__main__":

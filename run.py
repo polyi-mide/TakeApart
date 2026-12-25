@@ -47,11 +47,24 @@ def main():
     print("  按 Ctrl+C 退出")
     print("=" * 58)
 
+    timer = None
     if not args.no_browser:
-        threading.Timer(1.6, lambda: webbrowser.open(url)).start()
+        timer = threading.Timer(1.6, lambda: webbrowser.open(url))
+        timer.daemon = True
+        timer.start()
 
-    uvicorn.run("takeapart.server:app", host="127.0.0.1", port=port,
-                log_level="warning", timeout_graceful_shutdown=8)
+    try:
+        uvicorn.run("takeapart.server:app", host="127.0.0.1", port=port,
+                    log_level="warning", timeout_graceful_shutdown=6)
+    finally:
+        if timer is not None:
+            timer.cancel()
+        lifecycle.start_exit_watchdog(10.0, 0)
+        try:
+            from takeapart import server as server_module
+            lifecycle.run_bounded(server_module.shutdown_all, 6.0, "cli-shutdown")
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

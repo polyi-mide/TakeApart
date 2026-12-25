@@ -15,6 +15,7 @@ from pathlib import Path
 
 from ._vendor.olefile import OleFileIO
 from . import chipdb
+from . import lifecycle
 
 MIL_MM = 0.0254
 BMIL_MM = MIL_MM / 10000.0
@@ -1055,6 +1056,8 @@ class HardwareEngine:
         self._cross_cache = {}
 
     def reset(self):
+        had_data = bool(self.path or self.model or self._base_model
+                        or self._pcb_cache or self._sheet_svg_cache)
         self.path = None
         self.kind = ""
         self.model = {}
@@ -1070,6 +1073,8 @@ class HardwareEngine:
         self._debug_cache = None
         self._audit_cache = None
         self._cross_cache = {}
+        if had_data:
+            lifecycle.trim_process_memory()
 
     def open(self, path):
         p = Path(str(path or "")).expanduser()
@@ -1149,7 +1154,8 @@ class HardwareEngine:
                 ole.close()
             except Exception:
                 pass
-        if len(self._pcb_cache) >= 4:
+        # 单块多层大 PCB 的图元与矢量 SVG 可占上百 MB，只保留当前活跃的 1 块 PCB 缓存
+        if len(self._pcb_cache) >= 1:
             self._pcb_cache.clear()
         self._pcb_cache[key] = (pcb_model, pcb_svg)
         return pcb_model, pcb_svg
@@ -1191,6 +1197,8 @@ class HardwareEngine:
                             ole.close()
                     except Exception:
                         prev = None
+                while len(self._sheet_svg_cache) >= 6:
+                    self._sheet_svg_cache.pop(next(iter(self._sheet_svg_cache)), None)
                 self._sheet_svg_cache[sname] = (svg, prev, bbox, sw, sh)
             svg, prev, bbox, sw, sh = self._sheet_svg_cache[sname]
             # 保留整机 sch_netlist 与 sch_texts，令审查和软硬联动不因切页丢失全局视野
@@ -1456,8 +1464,8 @@ class HardwareEngine:
         if hit is None:
             from . import cross as crossmod
             hit = crossmod.analyze_cross(self.model, firmware=fw, rootfs=root, debug=self.debug())
-            if len(self._cross_cache) >= 8:
-                self._cross_cache.clear()
+            while len(self._cross_cache) >= 4:
+                self._cross_cache.pop(next(iter(self._cross_cache)), None)
             self._cross_cache[key] = hit
         out = dict(hit)
         out["path"] = path

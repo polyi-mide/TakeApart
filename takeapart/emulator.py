@@ -15,6 +15,8 @@ import time
 from collections import deque
 from pathlib import Path
 
+from . import lifecycle
+
 ROOT = Path(__file__).resolve().parent.parent
 VENDOR_QEMU = ROOT / "vendor" / "qemu"
 
@@ -271,16 +273,14 @@ class EmulatorManager:
             proc = self.proc
             if not proc:
                 return {"stopped": False}
+            self.proc = None
             running = proc.poll() is None
             if running:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
             self.exit_code = proc.poll()
-            self.proc = None
             return {"stopped": True, "was_running": running}

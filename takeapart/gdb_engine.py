@@ -621,10 +621,14 @@ class GdbSession:
             self.modules = []
             self._snap = None
             self._snap_seq = -1
+            self._prev_reg_vals = {}
             self._log(f"[takeapart] 载入 {self.file_path}")
             if not os.path.exists(self.file_path):
                 raise RuntimeError(f"文件不存在: {self.file_path}")
+            old_tmp = getattr(self, "_ascii_temp", "")
             target = gdb_safe_path(self.file_path)
+            if old_tmp and old_tmp != target:
+                self._remove_temp(old_tmp)
             self._ascii_path = target
             self._ascii_temp = target if _is_temp_copy(target) else ""
             self.send(f"-file-exec-and-symbols {_mi_cstr(target)}", timeout=60)
@@ -1010,6 +1014,17 @@ class GdbSession:
             except OSError:
                 time.sleep(0.05)
 
+    @staticmethod
+    def _close_proc_pipes(proc):
+        if proc is None:
+            return
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
     def _shutdown_locked(self):
         self._cleanup_attach()
         inferior = self.pid if (self.pid and not self.exited) else None
@@ -1024,6 +1039,7 @@ class GdbSession:
                 proc.wait(timeout=1.2)
             except Exception:
                 lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+        self._close_proc_pipes(proc)
         # gdb 退出时 attach 上的目标会被 detach 继续存活，补一刀确保不残留
         if inferior and lifecycle.is_pid_alive(inferior):
             lifecycle.kill_pid_tree(inferior, timeout=2.0)
@@ -1041,6 +1057,8 @@ class GdbSession:
             self._awaiting = None
         self.breakpoints = {}
         self.modules = []
+        self._reg_names = None
+        self._prev_reg_vals = {}
         self.thread_id = ""
         self.frame_level = 0
         self.stop_reason = ""
@@ -1074,6 +1092,7 @@ class GdbSession:
         pid = self.pid
         if proc is not None:
             lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+            self._close_proc_pipes(proc)
         if pid and not self.exited:
             lifecycle.kill_pid_tree(pid, timeout=2.0)
         tmp = getattr(self, "_ascii_temp", "")
@@ -1090,6 +1109,10 @@ class GdbSession:
             self._awaiting = None
         self.breakpoints = {}
         self.modules = []
+        self._reg_names = None
+        self._prev_reg_vals = {}
+        self._snap = None
+        self._snap_seq = -1
         self.thread_id = ""
         self.frame_level = 0
 

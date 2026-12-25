@@ -28,6 +28,7 @@ from urllib import error as urlerror
 from urllib import parse as urlparse
 from urllib import request as urlrequest
 
+from . import lifecycle
 from . import modelfmt
 from . import secretstore
 from .local_llm import LocalLLM
@@ -1697,18 +1698,45 @@ class AgentManager:
             raise RuntimeError("命令行大脑配置为空")
         prompt = self._cli_prompt()
         try:
-            proc = subprocess.run(
-                argv, input=prompt, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=300,
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace",
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 cwd=str(self.base_dir))
         except FileNotFoundError:
             raise RuntimeError(f"找不到命令行大脑可执行文件: {argv[0]}")
-        except subprocess.TimeoutExpired:
-            raise RuntimeError("命令行大脑超时（300 秒）")
-        out = (proc.stdout or "").strip()
+        lifecycle.track(proc)
+        box = {}
+
+        def _comm():
+            try:
+                out_s, err_s = proc.communicate(input=prompt)
+                box["out"] = out_s
+                box["err"] = err_s
+            except Exception as exc:
+                box["exc"] = exc
+
+        comm_th = threading.Thread(target=_comm, name="agent-cli-comm", daemon=True)
+        comm_th.start()
+        deadline = time.time() + 300.0
+        try:
+            while comm_th.is_alive():
+                if self.abort.is_set():
+                    lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+                    raise RuntimeError("已停止命令行大脑")
+                if time.time() >= deadline:
+                    lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+                    raise RuntimeError("命令行大脑超时（300 秒），已终止进程树")
+                comm_th.join(timeout=0.2)
+        finally:
+            lifecycle.untrack(proc)
+            if proc.poll() is None:
+                lifecycle.kill_tree(proc, timeout=2.0, wait=0.5)
+        if "exc" in box:
+            raise RuntimeError(f"命令行大脑通信异常: {box['exc']}")
+        out = (box.get("out") or "").strip()
         if proc.returncode != 0 and not out:
-            raise RuntimeError(f"命令行大脑退出码 {proc.returncode}: {(proc.stderr or '')[-600:]}")
+            raise RuntimeError(f"命令行大脑退出码 {proc.returncode}: {(box.get('err') or '')[-600:]}")
         obj = _extract_json(out)
         if isinstance(obj, dict):
             thought = str(obj.get("thought") or obj.get("thinking") or "").strip()

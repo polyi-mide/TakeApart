@@ -32,6 +32,12 @@
     if (f) f.disabled = NAV.idx < 0 || NAV.idx >= NAV.stack.length - 1;
   }
 
+  window.taNavClear = function () {
+    NAV.stack = [];
+    NAV.idx = -1;
+    updateNavBtns();
+  };
+
   window.taNavRecord = function () {
     if (NAV.suppressing || !S.meta || !S.curEA) return;
     const item = {
@@ -524,8 +530,10 @@
       }
     }).catch(() => {});
 
-    setInterval(async () => {
-      if (document.hidden && !POPUP_MODE) return;
+    let syncBusy = false;
+    const syncTimer = setInterval(async () => {
+      if (syncBusy || (document.hidden && !POPUP_MODE)) return;
+      syncBusy = true;
       try {
         const r = await api(`/api/ui/sync?since_cmd=${lastCmdSeq}`);
         if (!r) return;
@@ -547,7 +555,12 @@
         }
         lastCmdSeq = Math.max(lastCmdSeq, r.cmd_seq || 0);
       } catch (e) { /* silent */ }
+      finally { syncBusy = false; }
     }, 1100);
+
+    window.addEventListener("pagehide", () => {
+      clearInterval(syncTimer);
+    });
 
     // 顶部与面板小窗按钮
     const btnAgentDock = $("#btnAgentDock");

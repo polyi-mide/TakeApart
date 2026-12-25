@@ -23,6 +23,7 @@ APP_TITLE = "TakeApart · 逆向工作台"
 _SINGLE_MUTEX = "Local\\TakeApart.Desktop.SingleInstance"
 _WINDOW_CFG = ROOT / "data" / "window.json"
 _mutex_handle = None
+_log_file = None
 
 
 def _log_path():
@@ -33,10 +34,29 @@ def _log_path():
 
 def _ensure_streams():
     # pythonw 下 stdout/stderr 为 None，统一落到日志文件
+    global _log_file
     if sys.stdout is None or sys.stderr is None:
-        f = open(_log_path(), "a", encoding="utf-8", buffering=1)
-        sys.stdout = sys.stdout or f
-        sys.stderr = sys.stderr or f
+        _log_file = open(_log_path(), "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stdout or _log_file
+        sys.stderr = sys.stderr or _log_file
+
+
+def _flush_and_release_handles():
+    global _mutex_handle, _log_file
+    for stream in (sys.stdout, sys.stderr, _log_file):
+        if stream is not None:
+            try:
+                stream.flush()
+            except Exception:
+                pass
+    if _mutex_handle:
+        try:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle(_mutex_handle)
+        except Exception:
+            pass
+        _mutex_handle = None
 
 
 def _msgbox(text, error=False):
@@ -234,13 +254,129 @@ def open_fallback_window(url):
     ])
 
 
+def _capture_webview_pid(win, pid_set):
+    """提取 pywebview WinForms 窗口底层 WebView2 的 BrowserProcessId（msedgewebview2.exe）。
+
+    注意：CoreWebView2 属性只能在 WinForms STA UI 线程读取；pywebview 的 loaded/closed 事件跑在后台线程，
+    直接访问会抛 InvalidOperationException，因此必须通过 native.Invoke 切回 UI 线程读取。
+    """
+    try:
+        native = getattr(win, "native", None)
+        if native is None or getattr(native, "IsDisposed", False):
+            return
+
+        def _read():
+            try:
+                wv = getattr(native, "webview", None)
+                core = getattr(wv, "CoreWebView2", None) if wv is not None else None
+                if core is not None:
+                    pid = int(core.BrowserProcessId)
+                    if pid > 0:
+                        pid_set.add(pid)
+            except Exception:
+                pass
+
+        try:
+            from System import Func, Type
+            if getattr(native, "InvokeRequired", False):
+                native.Invoke(Func[Type](_read))
+            else:
+                _read()
+        except Exception:
+            _read()
+    except Exception:
+        pass
+
+
+def _dispose_webview_window(win, pid_set=None):
+    """彻底释放 pywebview WinForms 窗口的 .NET 静态事件句柄与 WebView2 COM 控件。
+
+    pywebview 在 BrowserForm.__init__ 里订阅了静态事件 SystemEvents.UserPreferenceChanged，
+    且在子窗口关闭（仍有主窗口存活）时不会调用 webview.Dispose()，反复开关小窗会泄漏
+    BrowserForm + WebView2 渲染进程。这里统一在 UI 线程解绑并 Dispose。
+    """
+    if win is None:
+        return
+    if pid_set is not None:
+        _capture_webview_pid(win, pid_set)
+    try:
+        native = getattr(win, "native", None)
+        if native is None:
+            return
+        try:
+            from Microsoft.Win32 import SystemEvents
+            SystemEvents.UserPreferenceChanged -= native.on_system_theme_changed
+        except Exception:
+            pass
+
+        def _do_dispose():
+            if pid_set is not None:
+                _capture_webview_pid(win, pid_set)
+            try:
+                wv = getattr(native, "webview", None)
+                if wv is not None:
+                    wv.Dispose()
+            except Exception:
+                pass
+            try:
+                if not getattr(native, "IsDisposed", True):
+                    native.Dispose()
+            except Exception:
+                pass
+
+        try:
+            from System import Func, Type
+            if getattr(native, "InvokeRequired", False) and not getattr(native, "IsDisposed", False):
+                native.Invoke(Func[Type](_do_dispose))
+            else:
+                _do_dispose()
+        except Exception:
+            _do_dispose()
+    except Exception:
+        pass
+
+
+def _cleanup_webview_remnants(browser_pids):
+    """窗口退出后兜底结束残留的 msedgewebview2 进程树，并清理 pywebview 私有临时目录。"""
+    cache_dir = None
+    try:
+        from webview.platforms import winforms as wf
+        cache_dir = getattr(wf, "cache_dir", None)
+    except Exception:
+        cache_dir = None
+    # 合并 UI 线程捕获到的 BrowserProcessId 与当前进程直接派生的 msedgewebview2.exe 子进程（覆盖半初始化即关窗场景）
+    all_pids = set(browser_pids or ())
+    try:
+        all_pids.update(lifecycle.child_pids(os.getpid(), ("msedgewebview2.exe",)))
+    except Exception:
+        pass
+    for pid in all_pids:
+        try:
+            if lifecycle.is_pid_alive(pid):
+                lifecycle.kill_pid_tree(pid, timeout=2.5)
+        except Exception:
+            pass
+    if cache_dir and os.path.isdir(cache_dir):
+        # 仅清理位于系统临时目录下的 pywebview 一次性缓存目录，绝不误删用户目录
+        try:
+            import shutil
+            import tempfile
+            tmp_root = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
+            real_cache = os.path.normcase(os.path.realpath(cache_dir))
+            if os.path.commonpath([real_cache, tmp_root]) == tmp_root and real_cache != tmp_root:
+                shutil.rmtree(cache_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+
 class DesktopApi:
     """暴露给前端 window.pywebview.api 的多窗口桥：支持弹出独立的分析助手小窗与模型检视小窗。"""
 
-    def __init__(self, base_url: str, token: str):
+    def __init__(self, base_url: str, token: str, browser_pids: set):
         self._base = base_url.rstrip("/")
         self._token = token
         self._children = {}
+        self._browser_pids = browser_pids
 
     def open_popup(self, kind: str, target_path: str = ""):
         import urllib.parse
@@ -256,6 +392,7 @@ class DesktopApi:
                     existing.load_url(f"{self._base}/?{qs}")
                 existing.restore()
                 existing.show()
+                _capture_webview_pid(existing, self._browser_pids)
                 return {"ok": True, "reused": True}
             except Exception:
                 self._children.pop(kind, None)
@@ -274,26 +411,36 @@ class DesktopApi:
         )
         self._children[kind] = child
 
-        def _on_closed(k=kind):
-            self._children.pop(k, None)
+        def _on_loaded(w_ref=child):
+            _capture_webview_pid(w_ref, self._browser_pids)
 
+        def _on_closed(k=kind, w_ref=child):
+            self._children.pop(k, None)
+            _dispose_webview_window(w_ref, self._browser_pids)
+
+        child.events.loaded += _on_loaded
         child.events.closed += _on_closed
         return {"ok": True, "reused": False}
 
     def close_children(self):
-        for child in list(self._children.values()):
+        items = list(self._children.values())
+        self._children.clear()
+        for child in items:
+            _capture_webview_pid(child, self._browser_pids)
             try:
                 child.destroy()
             except Exception:
                 pass
-        self._children.clear()
+            _dispose_webview_window(child, self._browser_pids)
 
 
-def run_window(url, base_url="", token=""):
+def run_window(url, base_url="", token="", browser_pids=None):
+    if browser_pids is None:
+        browser_pids = set()
     try:
         import webview
         geo = _window_geometry()
-        api_bridge = DesktopApi(base_url or url.split("/?", 1)[0], token)
+        api_bridge = DesktopApi(base_url or url.split("/?", 1)[0], token, browser_pids)
         win = webview.create_window(
             APP_TITLE, url,
             width=geo["width"], height=geo["height"],
@@ -304,11 +451,23 @@ def run_window(url, base_url="", token=""):
             js_api=api_bridge,
         )
 
+        def _on_main_loaded():
+            _capture_webview_pid(win, browser_pids)
+
         def _on_main_closing():
+            _capture_webview_pid(win, browser_pids)
             _save_window_geometry(win)
+            # 一旦用户关闭主窗口，立即启动硬退出看门狗：即使 WinForms/WebView2 COM 终结器或后台线程卡住，
+            # 也保证主进程在上限时间内必定退出、关闭内核 Job Object 并释放全部子进程内存。
+            lifecycle.start_exit_watchdog(12.0, 0)
             api_bridge.close_children()
 
+        def _on_main_closed():
+            _dispose_webview_window(win, browser_pids)
+
+        win.events.loaded += _on_main_loaded
         win.events.closing += _on_main_closing
+        win.events.closed += _on_main_closed
         webview.start(debug=bool(os.environ.get("TAKEAPART_WEBVIEW_DEBUG")))
         return True
     except Exception:
@@ -331,29 +490,57 @@ def main():
     token = session_auth.get_token()
     base = f"http://127.0.0.1:{port}"
     url = f"{base}/?token={token}"
+    browser_pids = set()
+    fallback_proc = None
     server, th = start_server(port)
     try:
         if not wait_ready(base, token):
             _msgbox("本地服务启动失败，详情见 data\\desktop.log", error=True)
             return 1
-        if not run_window(url, base, token):
-            proc = open_fallback_window(url)
-            if proc is None:
+        if not run_window(url, base, token, browser_pids):
+            fallback_proc = open_fallback_window(url)
+            if fallback_proc is None:
                 _msgbox("无法创建程序窗口（缺少 WebView2/Edge）。\n"
                         "可改用浏览器模式：vendor\\python\\python.exe run.py", error=True)
                 return 1
-            proc.wait()
+            lifecycle.track(fallback_proc)
+            try:
+                fallback_proc.wait()
+            finally:
+                lifecycle.untrack(fallback_proc)
         return 0
     finally:
+        lifecycle.start_exit_watchdog(10.0, 0)
+        if fallback_proc is not None:
+            lifecycle.kill_tree(fallback_proc, timeout=2.5, wait=0.8)
+        _cleanup_webview_remnants(browser_pids)
         server.should_exit = True
-        th.join(timeout=10)
+        th.join(timeout=3.0)
+        if th.is_alive():
+            server.force_exit = True
+            th.join(timeout=2.0)
         # 正常路径由 lifespan 里的 shutdown_all 收尾；这里兜底服务线程卡住/提前返回的情况
         try:
             from takeapart import server as server_module
-            lifecycle.run_bounded(server_module.shutdown_all, 9.0, "desktop-shutdown")
+            lifecycle.run_bounded(server_module.shutdown_all, 6.0, "desktop-shutdown")
         except Exception:
             pass
+        _cleanup_webview_remnants(browser_pids)
+        _flush_and_release_handles()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    rc = 1
+    try:
+        rc = int(main() or 0)
+    except SystemExit as e:
+        rc = int(e.code) if isinstance(e.code, int) else 0
+    except Exception:
+        traceback.print_exc()
+        rc = 1
+    finally:
+        _flush_and_release_handles()
+    # 绕过 Py_FinalizeEx 中无超时的 ThreadPoolExecutor join 与 pythonnet CLR COM 终结死锁：
+    # 所有业务清理（shutdown_all / window.json / 日志刷盘）已在 main() 的 finally 中有界完成，
+    # 此处直接 os._exit 立即归还主进程虚拟内存并触发内核 Job Object 同步终结全部残余子进程。
+    os._exit(rc)

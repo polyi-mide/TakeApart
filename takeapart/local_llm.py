@@ -86,6 +86,7 @@ class LocalLLM:
         self._prep = {}
         self._last_error = ""
         self._server_digest = ""
+        self._shutting_down = False
 
     # ---------------- 状态 ----------------
     def _has_files(self):
@@ -391,6 +392,8 @@ class LocalLLM:
     # ---------------- 启动 / 推理 ----------------
     def ensure(self, timeout=120):
         with self.lock:
+            if self._shutting_down:
+                raise RuntimeError("程序正在退出，跳过启动本地模型")
             if self._alive():
                 return self.status()
         if not self._has_files():
@@ -409,6 +412,8 @@ class LocalLLM:
                "--host", "127.0.0.1", "--port", str(port),
                "-c", "4096", "-t", str(threads), "-b", "512", "--no-warmup"]
         with self.lock:
+            if self._shutting_down:
+                raise RuntimeError("程序正在退出，跳过启动本地模型")
             logf = open(self.log_path, "ab")
             try:
                 proc = subprocess.Popen(
@@ -476,6 +481,7 @@ class LocalLLM:
         return self.status()
 
     def shutdown(self):
+        self._shutting_down = True
         try:
             self.stop()
         except Exception:
