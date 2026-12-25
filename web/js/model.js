@@ -44,7 +44,9 @@ async function mdlOpen(path) {
     if (counts.tensors != null) bits.push(`${counts.tensors} 张量`);
     if (counts.members != null) bits.push(`${counts.members} 成员`);
     $("#mdlInfo").textContent = bits.join(" · ");
-    setWorkspace("model");
+    if (!document.body.classList.contains("model-floating") && !document.body.dataset.popup) {
+      setWorkspace("model");
+    }
     mdlRenderAll(d);
     await mdlLoadHex(0);
     toast(`${d.name} · ${d.format_name || d.format}`, "ok", 2600);
@@ -59,10 +61,12 @@ async function mdlOpen(path) {
 }
 
 function mdlClose() {
+  const had = !!MDL.path;
   MDL.path = "";
   MDL.data = null;
   MDL.stringsLoaded = false;
   MDL.busy = false;
+  if (had) api("/api/model/close", { method: "POST" }).catch(() => {});
   $("#mdlPath").value = "";
   mdlChip("未打开", "gray");
   $("#mdlInfo").textContent = "";

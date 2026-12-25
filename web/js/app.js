@@ -139,15 +139,20 @@ const ASM_RE = new RegExp(
   "|(\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*')" +            // 2 string
   "|(0x[0-9a-fA-F]+|\\b\\d+\\b)" +                                 // 3 number
   "|\\b(call|jmp|j[a-z]{1,3}|loop[a-z]*|ret[fn]?|leave|enter|push|pop[a-z]*|" +
-  "mov[a-z]*|lea|add|adc|sub|sbb|mul|imul|div|idiv|and|or|xor|not|neg|" +
-  "shl|shr|sar|sal|rol|ror|rcl|rcr|inc|dec|cmp|test|nop|int3?|syscall|sysenter|hlt|" +
-  "ud2|xchg|cmpxchg|set[a-z]{1,3}|cmov[a-z]{1,3}|endbr64|endbr32|align|db|dw|dd|dq|" +
-  "ptr|offset|short|near|far|large|extrn|public|assume|byte|word|dword|qword|tbyte|" +
+  "mov[a-z]*|lea|add[a-z]*|adc|sub[a-z]*|sbb|mul[a-z]*|imul|div[a-z]*|idiv|and[a-z]*|or[a-z]*|xor[a-z]*|eor[a-z]*|not|neg|" +
+  "shl|shr|sar|sal|sll[a-z]*|srl[a-z]*|sra[a-z]*|rol|ror|rcl|rcr|inc|dec|cmp[a-z]*|cmn|tst|test|nop|int3?|syscall|sysenter|hlt|" +
+  "ud2|xchg|cmpxchg|set[a-z]{1,3}|cmov[a-z]{1,3}|endbr64|endbr32|" +
+  "blx?|bx|b\\.[a-z]{2}|b(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|eqz|nez|ltz|gez|gtz|lez|ltu|geu)|" +
+  "cbn?z|tbn?z|ldr[a-z]*|str[a-z]*|ldp|stp|ldm[a-z]*|stm[a-z]*|adrp?|svc|mrs|msr|dmb|dsb|isb|" +
+  "jalr?|jr|auipc|lui|lw|lh|lhu|lb|lbu|ld|lwu|sw|sh|sb|sd|slt[a-z]*|ecall|ebreak|mret|sret|csrr[a-z]*|" +
+  "align|db|dw|dd|dq|ptr|offset|short|near|far|large|extrn|public|assume|byte|word|dword|qword|tbyte|" +
   "xmmword|ymmword|real4|real8|real10|code|data|proc|endp|struct|ends|union|enum|" +
   "segment|equ|org|include|model|stack|low|high)\\b" +             // 4 keyword
-  "|\\b(r(?:ax|bx|cx|dx|si|di|bp|sp|ip|[89]|1[0-5])[dwb]?|" +
-  "e(?:ax|bx|cx|dx|si|di|bp|sp|ip|flags)|[abcd][lh]|al|ah|bl|bh|cl|ch|dl|dh|" +
-  "sil|dil|spl|bpl|xmm\\d+|ymm\\d+|zmm\\d+|st\\d*|cs|ds|es|fs|gs|ss)\\b" +  // 5 register
+  "|(\\$?(?:zero|at|v[01]|k[01]|gp|tp|fp|ra|lr|pc|cpsr|spsr|xpsr)|" +
+  "\\b(?:r(?:ax|bx|cx|dx|si|di|bp|sp|ip|[0-9]|1[0-5])[dwb]?|" +
+  "e(?:ax|bx|cx|dx|si|di|bp|sp|ip|flags)|[xw](?:[0-9]|[12][0-9]|30)|" +
+  "a[0-7]|t[0-9]|s(?:[0-9]|1[01])|[abcd][lh]|al|ah|bl|bh|cl|ch|dl|dh|" +
+  "sil|dil|spl|bpl|sp|xmm\\d+|ymm\\d+|zmm\\d+|st\\d*|cs|ds|es|fs|gs|ss)\\b)" +  // 5 register
   "|([A-Za-z_$?@][A-Za-z0-9_$?@]*)",                               // 6 identifier
   "gi"
 );
@@ -265,6 +270,10 @@ async function openFile(path) {
     setWorkspace("model");
     await window.mdlOpen(path);
     return;
+  }
+  if (S.meta && S.meta.path !== path) {
+    // 切换静态目标：先关闭旧目标并结束 Ghidra worker，避免 JVM 原生内存累积
+    await staticClose(true);
   }
   setOpenBusy(true);
   S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
@@ -438,12 +447,51 @@ function cnFormat(f) {
     .replace(/^MS-DOS executable$/i, "DOS 可执行文件");
 }
 
+async function staticClose(silent = false) {
+  if (S.meta) {
+    try { await api("/api/static/close", { method: "POST" }); }
+    catch (e) { if (!silent) toast(e.message, "error", 5000); }
+  }
+  const had = !!S.meta;
+  S.meta = null;
+  S.curEA = 0; S.curFuncEA = 0; S.curFuncName = "";
+  S.disasmCtx = null;
+  S.funcs = []; S.imports = []; S.names = []; S.strings = []; S.searchResults = [];
+  S.funcMap = new Map(); S.symMap = new Map();
+  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
+  S.namesLoaded = false;
+  const chip = $("#fileChip");
+  chip.className = "chip gray";
+  chip.textContent = "未打开文件";
+  chip.title = "";
+  $("#statusRight").textContent = "";
+  $("#jobChip").classList.add("hidden");
+  $("#funcList").innerHTML = `<div class="panehint">先打开一个文件</div>`;
+  $("#funcCount").textContent = "";
+  $("#nameList").innerHTML = ""; $("#nameCount").textContent = "";
+  $("#strList").innerHTML = ""; $("#strCount").textContent = "";
+  $("#searchList").innerHTML = ""; $("#searchCount").textContent = "";
+  $("#impList").innerHTML = ""; $("#segList").innerHTML = "";
+  $("#disasm").innerHTML = ""; $("#disasm").classList.add("hidden");
+  $("#decomp").innerHTML = ""; $("#pseudo").innerHTML = ""; $("#hex").innerHTML = "";
+  $("#welcome").classList.remove("hidden");
+  $("#editbar").classList.add("hidden");
+  $("#xrefBox").classList.add("hidden");
+  $("#curLoc").textContent = "";
+  const closeBtn = $("#btnStaticClose");
+  if (closeBtn) closeBtn.classList.add("hidden");
+  setOpenBusy(false);
+  if (had) status("已关闭静态目标，Ghidra 内存已释放");
+}
+
 async function onOpened(meta) {
   S.meta = meta;
   const chip = $("#fileChip");
   chip.className = "chip ok";
   chip.textContent = `${basename(meta.path)} · ${cnFormat(meta.format)} · ${meta.bits} 位`;
   chip.title = meta.path;
+  const closeBtn = $("#btnStaticClose");
+  if (closeBtn) closeBtn.classList.remove("hidden");
   $("#statusRight").textContent = `${cnFormat(meta.format)} | ${meta.proc || ""} | ${meta.func_count} 个函数`;
   status(`已打开 ${meta.path}（${meta.func_count} 个函数）`);
   $("#welcome").classList.add("hidden");
@@ -589,6 +637,7 @@ async function loadDisasmCtx(ctx, opts = {}) {
 }
 
 function renderDisasm(lines, selectEA, ctx) {
+  S.lastDisasmLines = lines || [];
   const pcStatic = (S.debug && S.debug.stopped && !S.debug.exited && S.delta != null && S.debug.pc != null)
     ? S.debug.pc - S.delta : null;
   const html = lines.map((l) => {
@@ -613,6 +662,9 @@ function renderDisasm(lines, selectEA, ctx) {
     const row = box.querySelector(`.line[data-ea="${selectEA}"]`);
     if (row) row.scrollIntoView({ block: "center" });
   }
+  if (S.view === "cfg" && window.taRenderCfg) window.taRenderCfg();
+  if (window.taNavRecord) window.taNavRecord();
+  if (window.taSyncUiContext) window.taSyncUiContext();
 }
 
 function selectLine(row) {
@@ -846,11 +898,13 @@ function showView(v) {
   S.view = v;
   $$("#viewTabs button").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
   $$(".viewpane").forEach((p) => p.classList.remove("active"));
-  const map = { disasm: "#paneDisasm", decomp: "#paneDecomp", pseudo: "#panePseudo", hex: "#paneHex" };
-  $(map[v]).classList.add("active");
+  const map = { disasm: "#paneDisasm", cfg: "#paneCfg", decomp: "#paneDecomp", pseudo: "#panePseudo", hex: "#paneHex" };
+  if (map[v] && $(map[v])) $(map[v]).classList.add("active");
+  if (v === "cfg" && window.taRenderCfg) window.taRenderCfg();
   if (v === "decomp" && S.meta && (S.curFuncEA || S.curEA)) loadDecomp(S.curFuncEA || S.curEA);
   if (v === "pseudo" && S.meta && (S.curFuncEA || S.curEA)) loadPseudo(S.curFuncEA || S.curEA);
   if (v === "hex" && S.meta) readHex($("#hexAddr").value || S.curEA, $("#hexLen").value);
+  if (window.taSyncUiContext) window.taSyncUiContext();
 }
 
 function wireTabs() {
@@ -888,6 +942,16 @@ function setWorkspace(name) {
     model: "wsModel", agent: "wsAgent",
   };
   if (!map[name]) return;
+  if (name === "agent" && document.body.classList.contains("agent-docked")) {
+    document.body.classList.remove("agent-docked");
+    const db = $("#btnAgentDock");
+    if (db) db.classList.remove("on");
+  }
+  if (name === "model" && document.body.classList.contains("model-floating")) {
+    document.body.classList.remove("model-floating");
+    const mb = $("#btnModelFloat");
+    if (mb) mb.classList.remove("on");
+  }
   S.ws = name;
   $$("#wsbar button").forEach((b) => b.classList.toggle("active", b.dataset.ws === name));
   $$(".workspace").forEach((w) => w.classList.toggle("active", w.id === map[name]));
@@ -905,6 +969,7 @@ function setWorkspace(name) {
     agentPoll();
     agMcpRefresh();
   }
+  if (window.taSyncUiContext) window.taSyncUiContext();
 }
 
 /* ============================ left data panes ============================ */
@@ -1444,8 +1509,12 @@ function renderRegs(st) {
   const regs = st.regs || [];
   $("#regTable").innerHTML = regs.map((r) => {
     const isPc = (r.name === "rip" || r.name === "pc" || r.name === "eip");
-    return `<div class="regrow${isPc ? " pc" : ""}" data-name="${esc(r.name)}" data-val="${esc(r.value)}">
-      <span class="rn">${esc(r.name)}</span><span class="rv">${esc(r.value)}</span>
+    const cls = ["regrow"];
+    if (isPc) cls.push("pc");
+    if (r.changed) cls.push("changed");
+    const hint = r.hint ? `<span class="rh" title="${esc(r.hint)}">${esc(r.hint)}</span>` : "";
+    return `<div class="${cls.join(" ")}" data-name="${esc(r.name)}" data-val="${esc(r.value)}">
+      <span class="rn">${esc(r.name)}</span><span class="rv">${esc(r.value)}</span>${hint}
     </div>`;
   }).join("") || `<div class="panehint">无寄存器数据</div>`;
   const sp = (st.regs || []).find((r) => ["rsp", "sp", "esp"].includes(r.name));
@@ -1699,6 +1768,7 @@ function wireEvents() {
   $("#filePath").addEventListener("keydown", (e) => { if (e.key === "Enter") openFile($("#filePath").value); });
   wireDrop();
   $("#btnSaveDb").addEventListener("click", saveDb);
+  $("#btnStaticClose").addEventListener("click", () => staticClose());
   $("#btnBrowse").addEventListener("click", openBrowse);
   $("#btnGoto").addEventListener("click", () => doGoto($("#gotoAddr").value));
   $("#gotoAddr").addEventListener("keydown", (e) => { if (e.key === "Enter") doGoto($("#gotoAddr").value); });
@@ -2335,6 +2405,7 @@ async function hwRenderAll(st) {
   $("#hwSummary").textContent = hwMetaLine(st);
   $("#hwViewTitle").textContent = st.name || "板卡视图";
   $("#hwViewInfo").textContent = hwMetaLine(st);
+  if (window.taSyncHwViews) window.taSyncHwViews(st);
   $("#hwEmpty").classList.add("hidden");
   $("#hwStatusLine").textContent = (st.warnings && st.warnings.length)
     ? "提示：" + st.warnings.join("；")
@@ -2357,7 +2428,7 @@ async function hwRenderAll(st) {
   hwClearSelection(true);
   if (st.has_svg) {
     try {
-      await hwLoadSvg();
+      await hwLoadSvg(st.path);
     } catch (e) {
       $("#hwStatusLine").textContent = "矢量视图加载失败：" + e.message;
     }
@@ -2365,7 +2436,7 @@ async function hwRenderAll(st) {
     $("#hwViewport").innerHTML = "";
   }
   if (st.has_preview) {
-    hwLoadPreview();
+    hwLoadPreview(st.path);
   } else {
     hwResetPreviewSrc();
   }
@@ -2382,7 +2453,7 @@ async function hwRenderAll(st) {
   hwApplyZoom();
 }
 
-async function hwLoadSvg() {
+async function hwLoadSvg(path) {
   const r = await fetch("/api/hw/svg", {
     cache: "no-store",
     headers: API_TOKEN ? { "X-TakeApart-Token": API_TOKEN } : {},
@@ -2393,6 +2464,7 @@ async function hwLoadSvg() {
     throw new Error(detail);
   }
   const text = await r.text();
+  if (path && (!S.hw.state || S.hw.state.path !== path)) return;
   const vp = $("#hwViewport");
   vp.innerHTML = text;
   hwApplyLayerVisibility();
@@ -2409,7 +2481,7 @@ function hwResetPreviewSrc() {
   img.removeAttribute("src");
 }
 
-async function hwLoadPreview() {
+async function hwLoadPreview(path) {
   const img = $("#hwPreviewImg");
   try {
     const r = await fetch(`/api/hw/preview?t=${Date.now()}`, {
@@ -2418,6 +2490,7 @@ async function hwLoadPreview() {
     });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const blob = await r.blob();
+    if (path && (!S.hw.state || S.hw.state.path !== path)) return;
     if (img.dataset.blob) {
       try { URL.revokeObjectURL(img.dataset.blob); } catch (e) { /* ignore */ }
     }
@@ -2546,7 +2619,8 @@ async function hwRenderDebug() {
     const buses = r.buses || [];
     const mcu = r.mcu || [];
     const flash = r.flash || [];
-    sum.textContent = `总线 ${buses.length} · MCU ${mcu.length} · Flash ${flash.length}`;
+    const ifaces = r.interfaces || [];
+    sum.textContent = `总线 ${buses.length} · MCU ${mcu.length} · Flash ${flash.length} · 接口 ${ifaces.length}`;
     const parts = [];
     if (!buses.length) {
       parts.push(`<div class="panehint">${esc((r.notes || []).join("；") || "未发现调试接口")}</div>`);
@@ -2559,7 +2633,8 @@ async function hwRenderDebug() {
       }).join("");
       parts.push(`<div class="hwitem hwdebugitem">
         <div class="hwname">${esc(b.bus)} / ${esc(b.group)}
-          <span class="chip gray">${esc(b.confidence || "")}</span></div>
+          <span class="chip gray">${esc(b.confidence || "")}</span>
+          <span class="chip ${b.exposed ? "err" : "gray"}">${b.exposed ? "外露" : "板内"}</span></div>
         <div class="hwmeta">${esc((b.signals || []).join(" / "))} · ${b.pad_total || 0} 焊盘</div>
         ${nets}
       </div>`);
@@ -2583,6 +2658,13 @@ async function hwRenderDebug() {
     }
     if (flash.length) {
       parts.push(`<div class="panehint">Flash / 存储候选</div>` + flash.map((c) => compRow(c, "Flash")).join(""));
+    }
+    if (ifaces.length) {
+      parts.push(`<div class="panehint">接口 / 功能器件</div>` + ifaces.slice(0, 24).map((it) =>
+        `<div class="hwitem hwdebugitem" data-hw-comp="${esc(it.designator || "")}">
+          <div class="hwname">${esc(it.designator || "?")} <span class="dim small">${esc(it.label || it.type || "")}</span></div>
+          <div class="hwmeta">${esc(it.model || it.matched || "")}</div>
+        </div>`).join(""));
     }
     if ((r.labels || []).length) {
       parts.push(`<div class="panehint">丝印线索</div>` + r.labels.slice(0, 60).map((l) =>
@@ -2609,7 +2691,7 @@ async function hwRenderAudit() {
   if (!box || !sum) return;
   const st = S.hw.state;
   if (!st) { box.innerHTML = ""; sum.textContent = ""; return; }
-  if (st.kind !== "sch" && st.kind !== "project") {
+  if (st.kind !== "sch" && st.kind !== "project" && !st.has_netlist) {
     S.hw.audit = null;
     sum.textContent = "";
     box.innerHTML = `<div class="panehint">原理图安全审查需要打开 .SchDoc 或 .PrjPcb 工程；当前是${esc(hwKindLabel(st.kind))}。</div>`;
@@ -2747,7 +2829,7 @@ function hwRenderCross() {
   const r = S.hw.cross;
   if (!r || r.path !== S.hw.state.path) {
     sum.textContent = "";
-    box.innerHTML = `<div class="panehint">把板卡和固件 / 解包目录放在一起分析：MCU 档案给出静态载入参数，固件里找芯片型号，核对 Flash 容量，合并硬件审查与固件体检风险。</div>`;
+    box.innerHTML = `<div class="panehint">把板卡和固件 / 解包目录放在一起分析：识别硬件攻击面（调试/启动/存储/网络/USB/工业总线/射频/传感器/执行器/电源），提取固件证据（串口控制台、bootargs、DTB、服务、保护线索、看门狗/认证/防拆/启动/总线等线索），逐条对应硬件接口与固件线索，并给出硬件威胁假设（看门狗、启动下载、Flash、USB、RFID、蜂窝、GNSS、传感器、执行器、键盘、PMIC、备份域、OTP 等）、联合风险与下一步排查建议。</div>`;
     return;
   }
   const sm = r.summary || {};
@@ -2767,9 +2849,41 @@ function hwRenderCross() {
     if (sug.note) kv.push(`<div class="dim">${esc(sug.note)}</div>`);
     const loadPath = sug.firmware || fwPath;
     const btn = (sug.loadable && loadPath)
-      ? `<div class="row" style="margin-top:6px"><button class="ghost small" data-cross-load="${esc(loadPath)}" data-cross-proc="${esc(sug.proc || "")}" data-cross-base="${esc(sug.base || "")}">按此参数载入固件到静态分析</button></div>`
+      ? `<div class="row" style="margin-top:6px"><button class="ghost small" data-cross-load="${esc(loadPath)}" data-cross-proc="${esc(sug.proc || "")}" data-cross-base="${esc(sug.base || "")}" data-cross-entry="${esc(sug.entry || "")}">按此参数载入固件到静态分析</button></div>`
       : "";
     parts.push(`<div class="hwcrossblock"><div class="hwname">建议载入参数</div>${kv.join("")}${btn}</div>`);
+  }
+  const mmio = r.mmio || {};
+  if ((mmio.hits || []).length) {
+    const mrows = (mmio.hits || []).slice(0, 12).map((h) =>
+      `<div class="hwnetline"><code>0x${Number(h.ea || 0).toString(16)}</code> → <b>${esc(h.register)}</b> <span class="dim">(0x${Number(h.mmio || 0).toString(16)} · ${esc(h.peripheral)})</span> ${esc(h.desc || "")}</div>`).join("");
+    parts.push(`<div class="hwcrossblock"><div class="hwname">裸机 MMIO 外设寄存器定位 <span class="chip ok">${esc(mmio.family || "MCU")}</span></div>${mrows}</div>`);
+  }
+  const dtbPairs = r.dtb_board_pairs || [];
+  if (dtbPairs.length) {
+    const drows = dtbPairs.map((dp) =>
+      `<div class="hwnetline"><b>${esc(dp.kind)}</b>：板图 <code>${esc(dp.board)}</code> ↔ DTB <code>${esc(dp.dtb)}</code></div>`).join("");
+    parts.push(`<div class="hwcrossblock"><div class="hwname">设备树 (DTB) ↔ 板图器件精确对应</div>${drows}</div>`);
+  }
+  const elfTargets = r.elf_targets || [];
+  if (elfTargets.length) {
+    const erows = elfTargets.slice(0, 10).map((et) =>
+      `<div class="hwnetline" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:3px">
+        <b>${esc(et.rel)}</b> <span class="dim">(${esc(et.arch || "?")} · ${esc(et.size_label || "")})</span>
+        ${et.started_by_init ? '<span class="chip ok">启动链自启</span>' : ""}
+        <span class="dim">${esc((et.roles || []).join(" / "))}</span>
+        <button class="ghost small" data-cross-load="${esc(et.path)}" data-cross-proc="" data-cross-base="">载入静态分析</button>
+      </div>`).join("");
+    parts.push(`<div class="hwcrossblock"><div class="hwname">根文件系统关键硬件交互 ELF（${elfTargets.length}）</div>${erows}</div>`);
+  }
+  const aiModels = r.ai_models || [];
+  if (aiModels.length) {
+    const arows = aiModels.map((am) =>
+      `<div class="hwnetline" style="display:flex;align-items:center;gap:6px;margin-top:3px">
+        <b>${esc(am.rel)}</b> <span class="chip gray">${esc((am.format || "").toUpperCase())}</span> <span class="dim">${esc(am.size_label || "")}</span>
+        <button class="ghost small" data-open-model-win="${esc(am.path)}">↗ 在模型小窗检视</button>
+      </div>`).join("");
+    parts.push(`<div class="hwcrossblock"><div class="hwname">固件内置端侧 AI 模型（${aiModels.length}）</div>${arows}</div>`);
   }
   const mcu = ((r.board || {}).mcu || []);
   const flash = ((r.board || {}).flash || []);
@@ -2789,6 +2903,47 @@ function hwRenderCross() {
       <div class="v">${esc(bits.join(" · "))}</div>
     </div>`);
   }
+  const surface = r.surface || {};
+  const sflags = surface.flags || {};
+  const surfaceBits = [];
+  const dbgItems = surface.debug || [];
+  if (dbgItems.length) {
+    const rows = dbgItems.slice(0, 12).map((b) => {
+      const state = b.exposed
+        ? `外露 ${((b.exposed_designators || []).join("、") || "连接器/测试点")}`
+        : "板内";
+      const nets = (b.nets || []).slice(0, 5).join("、");
+      return `<div class="hwnetline"><b>${esc(b.bus || "?")} ${esc(b.group || "")}</b>
+        <span class="chip ${b.exposed ? "err" : "gray"}">${esc(state)}</span>
+        ${nets ? `· ${esc(nets)}` : ""}</div>`;
+    }).join("");
+    surfaceBits.push(`<div class="hwcrossblock"><div class="hwname">调试 / 外设总线</div>${rows}</div>`);
+  }
+  const bootItems = surface.boot || [];
+  if (bootItems.length) {
+    surfaceBits.push(`<div class="hwcrossblock"><div class="hwname">启动配置引脚</div><div class="v">${esc(bootItems.map((b) => `${b.net || "?"}${b.exposed ? "（外露）" : ""}`).join(" · "))}</div></div>`);
+  }
+  const storageItems = surface.storage || [];
+  if (storageItems.length) {
+    const rows = storageItems.slice(0, 8).map((s) => `<div class="hwnetline"><b>${esc(s.designator || "?")}</b> ${esc(s.model || "")}${s.capacity_label ? ` · ${esc(s.capacity_label)}` : ""}${s.exposed ? ' <span class="chip err">总线外露</span>' : ""}</div>`).join("");
+    surfaceBits.push(`<div class="hwcrossblock"><div class="hwname">存储</div>${rows}</div>`);
+  }
+  const ifaceItems = surface.interfaces || [];
+  if (ifaceItems.length) {
+    const rows = ifaceItems.slice(0, 16).map((it) => `<div class="hwnetline"><b>${esc(it.designator || "?")}</b> ${esc(it.label || it.type || "")} · ${esc(it.model || "")}</div>`).join("");
+    surfaceBits.push(`<div class="hwcrossblock"><div class="hwname">接口 / 功能器件</div>${rows}</div>`);
+  }
+  const flagMap = [["has_ethernet", "以太网"], ["has_wifi", "Wi-Fi/蓝牙"], ["has_cellular", "蜂窝"],
+    ["has_usb", "USB"], ["has_can", "CAN"], ["has_rs485", "RS-485/232"],
+    ["has_secure_element", "安全芯片"], ["has_eeprom", "EEPROM"], ["has_watchdog", "看门狗"],
+    ["has_rfid", "NFC/RFID"], ["has_gnss", "GNSS"], ["has_sensor", "传感器"],
+    ["has_actuator", "执行器"], ["has_pmic", "PMIC"], ["has_keypad", "键盘"],
+    ["has_backup", "备份域"], ["has_otp", "OTP/熔丝"]];
+  const onFlags = flagMap.filter(([k]) => sflags[k]).map(([, v]) => v);
+  if (onFlags.length || surface.connectors || surface.testpoints) {
+    surfaceBits.push(`<div class="hwcrossblock"><div class="hwname">物理能力</div><div class="v">${esc(onFlags.join(" · ") || "—")} · 连接器 ${surface.connectors || 0} · 测试点 ${surface.testpoints || 0}</div></div>`);
+  }
+  if (surfaceBits.length) parts.push(`<div class="panehint hwaudithead">硬件攻击面</div>` + surfaceBits.join(""));
   if (fwInfo) {
     const magic = fwInfo.magic || {};
     const head = [`${fwInfo.name || ""} · ${fwInfo.size_label || ""}`, "头部 " + (magic.type || "未知")];
@@ -2813,6 +2968,86 @@ function hwRenderCross() {
     }
     if (!rows.length) rows.push(`<div class="panehint">固件扫描窗口内没有发现与板上器件相关的型号字符串</div>`);
     parts.push(`<div class="hwcrossblock"><div class="hwname">固件线索</div><div class="v">${esc(head.join(" · "))}</div></div>` + rows.join(""));
+  }
+  const ev = r.evidence || {};
+  const evBits = [];
+  const arch = ev.arch || {};
+  if ((arch.board || []).length || arch.firmware || arch.rootfs) {
+    const btxt = (arch.board || []).map((b) => `${b.designator || ""} ${b.label || ""}`).join("、");
+    const mtxt = arch.match === true ? "一致" : arch.match === false ? "不一致" : "无法判断";
+    evBits.push(`<div class="hwcrossblock"><div class="hwname">架构一致性 <span class="chip ${arch.match === false ? "err" : arch.match ? "ok" : "gray"}">${mtxt}</span></div><div class="v">板上 ${esc(btxt || "?")} · 固件 ${esc(arch.firmware || "未识别")} · ELF ${esc(arch.rootfs || "未识别")}</div></div>`);
+  }
+  const evLabels = [["console", "串口控制台"], ["bootargs", "启动参数"], ["compatible", "设备树 compatible"],
+    ["model", "设备树 model"], ["services", "服务/组件线索"], ["weak", "弱配置线索"],
+    ["protection", "保护/校验线索"], ["update", "升级/写入线索"], ["init_shell", "免密/自动登录"],
+    ["watchdog", "看门狗线索"], ["auth", "认证/锁定线索"], ["tamper", "防拆/擦除线索"],
+    ["time", "时间/RTC 线索"], ["eeprom", "EEPROM 线索"], ["boot", "启动/下载线索"],
+    ["fieldbus", "工业总线线索"], ["rfid", "NFC/RFID 线索"], ["cellular", "蜂窝/AT 线索"],
+    ["gnss", "GNSS 线索"], ["sensor", "传感器线索"], ["actuator", "执行器线索"],
+    ["pmic", "电源/PMIC 线索"], ["backup", "备份域线索"], ["keypad", "键盘/按键线索"]];
+  for (const [k, label] of evLabels) {
+    const items = ev[k] || [];
+    if (!items.length) continue;
+    const vals = items.slice(0, 8).map((x) => `${esc(x.value || "")}${x.source ? ` <span class="dim">(${esc(x.source)})</span>` : ""}`).join("、");
+    evBits.push(`<div class="hwcrossblock"><div class="hwname">${esc(label)}</div><div class="v">${vals}</div></div>`);
+  }
+  if (evBits.length) parts.push(`<div class="panehint hwaudithead">固件证据</div>` + evBits.join(""));
+  const threats = r.threats || {};
+  const wd = threats.watchdog || {};
+  const hyps = threats.hypotheses || [];
+  if (wd.present || wd.fw_present || hyps.length) {
+    const threatBits = [];
+    if (wd.present || wd.fw_present) {
+      const stateLabel = wd.state_label || ({ "hw+fw": "硬件 + 固件", "hw-only": "仅硬件", "fw-only": "仅固件" }[wd.state] || wd.state || "?");
+      const chipCls = wd.state === "hw+fw" ? "err" : "busy";
+      threatBits.push(`<div class="hwcrossblock">
+        <div class="hwname">看门狗 <span class="chip ${chipCls}">${esc(stateLabel)}</span>
+          <span class="chip gray">置信度 ${esc(wd.confidence || "?")}</span></div>
+        <div class="v"><b>硬件</b>：${esc(wd.hardware_summary || "—")}</div>
+        <div class="v"><b>固件</b>：${esc(wd.firmware_summary || "—")}</div>
+        ${wd.wdi_pin ? `<div class="v"><b>WDI</b>：${esc(wd.wdi_pin.label || "")}</div>` : ""}
+        ${wd.reset_link ? `<div class="v"><b>复位关联</b>：WDO/复位网络与 MCU 复位相连</div>` : ""}
+        ${(wd.exposed_nets || []).length ? `<div class="v"><b>外露网络</b>：${esc((wd.exposed_nets || []).join("、"))}</div>` : ""}
+        ${(wd.timeout_hints || []).length ? `<div class="v"><b>超时/心跳</b>：${esc((wd.timeout_hints || []).join("、"))}</div>` : ""}
+        <div class="dim small">${esc(wd.conclusion || "")}</div>
+      </div>`);
+    }
+    if (hyps.length) {
+      threatBits.push(`<div class="panehint hwaudithead">硬件威胁假设（${hyps.length}）</div>`);
+      for (const h of hyps.slice(0, 24)) {
+        const sev = h.severity || "info";
+        const tech = (h.techniques || []).map((t) => `<span class="chip gray">${esc(t)}</span>`).join(" ");
+        const steps = (h.steps || []).map((s, i) => `<div class="dim small">${i + 1}. ${esc(s)}</div>`).join("");
+        threatBits.push(`<div class="hwaudititem sev-${esc(sev)}">
+          <div class="hwauditrow">
+            <span class="hwsev ${esc(sev)}">${esc(HW_SEV_LABEL[sev] || sev)}</span>
+            <span class="hwaudittitle">${esc(h.title || "")}</span>
+            ${h.pairing ? `<span class="chip ${h.pairing === "both" ? "ok" : "gray"}">${esc({ both: "硬件+固件", hardware: "仅硬件", firmware: "仅固件", none: "无证据" }[h.pairing] || h.pairing)}</span>` : ""}
+            <span class="hwauditconf">${esc(h.confidence || "")}</span>
+          </div>
+          ${tech ? `<div class="hwauditlinks">${tech}</div>` : ""}
+          <div class="hwauditdetail"><b>硬件</b>：${esc(h.hardware || "")}<br><b>软件</b>：${esc(h.software || "")}</div>
+          ${h.prereq ? `<div class="hwauditdetail"><b>前提</b>：${esc(h.prereq)}</div>` : ""}
+          ${steps ? `<div class="hwauditdetail"><b>步骤</b>${steps}</div>` : ""}
+          ${h.impact ? `<div class="hwauditsug">影响：${esc(h.impact)}</div>` : ""}
+        </div>`);
+      }
+    }
+    parts.push(`<div class="panehint hwaudithead">硬件威胁假设（含看门狗）</div>` + threatBits.join(""));
+  }
+  const mapping = r.mapping || [];
+  if (mapping.length) {
+    parts.push(`<div class="panehint hwaudithead">软硬对应（${mapping.length}）</div>`);
+    for (const row of mapping.slice(0, 24)) {
+      const sev = row.severity || "info";
+      parts.push(`<div class="hwaudititem sev-${esc(sev)}">
+        <div class="hwauditrow">
+          <span class="hwsev ${esc(sev)}">${esc(HW_SEV_LABEL[sev] || sev)}</span>
+          <span class="hwaudittitle">${esc(row.conclusion || row.rule || "")}</span>
+        </div>
+        <div class="hwauditdetail"><b>硬件</b>：${esc(row.hardware || "")}<br><b>固件</b>：${esc(row.firmware || "")}</div>
+      </div>`);
+    }
   }
   const fit = r.fit;
   if (fit) {
@@ -2843,6 +3078,11 @@ function hwRenderCross() {
         ${f.suggestion ? `<div class="hwauditsug">建议：${esc(f.suggestion)}</div>` : ""}
       </div>`);
     }
+  }
+  const steps = r.next_steps || [];
+  if (steps.length) {
+    parts.push(`<div class="panehint hwaudithead">建议下一步</div>` +
+      steps.map((s) => `<div class="hwcrossblock"><div class="v">${esc(s)}</div></div>`).join(""));
   }
   if ((r.notes || []).length) {
     parts.push(`<details class="hwauditnotes"><summary>分析说明（${(r.notes || []).length}）</summary>` +
@@ -2924,7 +3164,7 @@ async function hwCrossLoadFirmware(btn) {
     }
   }
   if ($("#fwBase")) $("#fwBase").value = base || "";
-  if ($("#fwEntry")) $("#fwEntry").value = "";
+  if ($("#fwEntry")) $("#fwEntry").value = (btn.dataset.crossEntry || "").trim();
   $("#filePath").value = path;
   toast("已按硬件档案填入架构 / 基址，正在载入固件…", "ok", 2600);
   await openFile(path);
@@ -3305,6 +3545,8 @@ function hwSelectComp(name) {
   $("#hwSelection").className = "hwselection";
   $("#hwSelection").innerHTML = details.map(([k, v]) =>
     `<div><span class="k">${esc(k)}：</span><span class="v">${esc(v)}</span></div>`).join("");
+  if (window.taRenderCrossProbe) window.taRenderCrossProbe();
+  if (window.taSyncUiContext) window.taSyncUiContext();
 }
 
 function hwSelectNet(name) {
@@ -3323,6 +3565,8 @@ function hwSelectNet(name) {
     `<div><span class="k">网络：</span><span class="v">${esc(name)}</span></div>` +
     `<div><span class="k">连接图元：</span><span class="v">${cnt}</span></div>` +
     `<div class="dim small">图上高亮所有属于该网络的走线/焊盘/过孔</div>`;
+  if (window.taRenderCrossProbe) window.taRenderCrossProbe();
+  if (window.taSyncUiContext) window.taSyncUiContext();
 }
 
 function hwClearSelection(silent) {
@@ -3737,6 +3981,19 @@ async function fwRunHealth(dir, reveal) {
     if (rb) rb.classList.toggle("hidden", !r.credentials_masked);
     const extra = r.reveal ? " · 明文已展开" : (r.credentials_masked ? " · 凭据已打码" : "");
     fwSetText(r.text || "", `体检 · ${r.files} 文件 · 高危 ${r.summary.high} / 中危 ${r.summary.medium} / 低危 ${r.summary.low} / 提示 ${r.summary.info}${extra}`, true);
+    const mbar = $("#fwModelBar");
+    if (mbar) {
+      const ams = r.ai_models || [];
+      if (ams.length) {
+        mbar.classList.remove("hidden");
+        mbar.innerHTML = `<span class="dim small">端侧 AI 模型（${ams.length}）：</span>` + ams.map((am) =>
+          `<button class="ghost small" data-open-model-win="${esc(am.path)}">↗ 检视 ${esc(am.rel || am.name || "模型")} (${esc((am.format || "").toUpperCase())})</button>`
+        ).join("");
+      } else {
+        mbar.classList.add("hidden");
+        mbar.innerHTML = "";
+      }
+    }
     toast(`体检完成：高危 ${r.summary.high} · 中危 ${r.summary.medium} · 低危 ${r.summary.low}（详情见右侧）`,
       r.summary.high ? "error" : "ok", 8000);
     return r;
@@ -3763,6 +4020,8 @@ function fwSetText(text, info, keepReveal) {
   if (!keepReveal) {
     const rb = $("#btnFwReveal");
     if (rb) rb.classList.add("hidden");
+    const mbar = $("#fwModelBar");
+    if (mbar) { mbar.classList.add("hidden"); mbar.innerHTML = ""; }
   }
 }
 async function fwShowUimage(h) {
@@ -3894,7 +4153,11 @@ const AG_TOOL_LABEL = {
   dbg_break: "断点", dbg_run: "运行", dbg_continue: "继续", dbg_step: "单步",
   dbg_mem_write: "写内存", rename_symbol: "重命名", add_comment: "注释", patch_bytes: "字节补丁",
   hw_open: "打开硬件", hw_info: "板卡概况", hw_components: "PCB 元件", hw_nets: "PCB 网络",
-  hw_layers: "PCB 图层", hw_query: "PCB 图元查询",
+  hw_layers: "PCB 图层", hw_query: "PCB 图元查询", hw_debug: "硬件接口识别", hw_audit: "原理图审查",
+  hw_locate: "板图交叉定位", cross_analyze: "软硬联动", hw_threat: "硬件威胁假设",
+  fw_scan: "固件扫描", fw_deep: "固件深度扫描", fw_health: "固件体检", fw_diff: "固件差分",
+  mmio_xrefs: "外设 MMIO 引用",
+  model_open: "打开模型", model_info: "模型概况", model_tensors: "模型张量", model_security: "模型安全审计",
   mcp_status: "MCP 状态", mcp_tools: "MCP 工具", mcp_call: "调用 MCP",
   save_report: "保存报告",
 };
@@ -3932,9 +4195,19 @@ const AG_EMPTY_HTML = `<div class="agempty">
 </div>`;
 
 function agCtxText() {
+  if (window.taRemoteCtxText && document.body.dataset.popup === "agent") {
+    const rc = window.taRemoteCtxText();
+    if (rc) return rc;
+  }
   const bits = [];
   if (S.meta) bits.push(`${basename(S.meta.path)} · ${S.meta.proc || "?"}/${S.meta.bits || "?"} 位`);
-  else bits.push("未打开目标（可去静态分析页打开）");
+  if (S.hw && S.hw.state) {
+    let hb = `板图 ${S.hw.state.name || ""}`;
+    if (S.hw.activeComp) hb += `[${S.hw.activeComp}]`;
+    else if (S.hw.activeNet) hb += `[${S.hw.activeNet}]`;
+    bits.push(hb);
+  }
+  if (!bits.length) bits.push("未打开目标（可打开二进制 / 板图 / 固件 / 模型）");
   if (S.debug && S.debug.active) bits.push(`调试 ${S.debug.stopped ? "暂停中" : "运行中"}`);
   if (S.curEA) bits.push(`选中 ${hx(S.curEA)}`);
   return bits.join(" · ");
@@ -3946,7 +4219,8 @@ function agPlain(escaped) {
     if (h) return `<span class="agmh${h[1].length}">${h[2]}</span>`;
     if (/^[-*]\s+/.test(line)) line = line.replace(/^[-*]\s+/, "• ");
     return line.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
-      .replace(/`([^`\n]+)`/g, "<code>$1</code>");
+      .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+      .replace(/\b0x[0-9a-fA-F]{4,16}\b/g, '<span class="agaddr" data-ag-addr="$&" title="点击在静态/调试视图定位该地址">$&</span>');
   }).join("\n");
 }
 
@@ -4196,14 +4470,20 @@ async function agSendText(text) {
     return;
   }
   try {
+    const ctxPayload = window.taBuildChatContext ? window.taBuildChatContext() : {
+      addr: S.curEA ? hx(S.curEA) : "",
+      func: S.curFuncName || "",
+      view: S.view || "",
+      ws: S.ws || "",
+      hw_comp: S.hw.activeComp || "",
+      hw_net: S.hw.activeNet || "",
+      hw_view: (S.hw.state && S.hw.state.active_view) || "",
+      fw_path: S.fwPath || "",
+      fw_dir: S.fwLastDir || "",
+    };
     await api("/api/agent/chat", {
       method: "POST",
-      body: {
-        text,
-        addr: S.curEA ? hx(S.curEA) : "",
-        func: S.curFuncName || "",
-        view: S.view || "",
-      },
+      body: Object.assign({ text }, ctxPayload),
     });
     await agentPoll();
     $("#agInput").focus();

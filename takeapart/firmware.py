@@ -98,12 +98,24 @@ def _elf_label(data, pos):
     return f"ELF{bits} {ELF_MACHINES.get(mach, hex(mach))}"
 
 
-def _pe_ok(data, pos):
+def _pe_ok(data, pos, read_abs=None):
     if pos + 0x40 > len(data):
-        return False
+        if read_abs is None:
+            return False
+        head = read_abs(pos, 0x40)
+        if len(head) < 0x40:
+            return False
+        e_lfanew, = struct.unpack_from("<I", head, 0x3C)
+        if not (0 <= e_lfanew < 0x10000000):
+            return False
+        return read_abs(pos + e_lfanew, 4) == b"PE\x00\x00"
     e_lfanew, = struct.unpack_from("<I", data, pos + 0x3C)
+    if not (0 <= e_lfanew < 0x10000000):
+        return False
     off = pos + e_lfanew
-    return 0 <= e_lfanew < 0x10000000 and off + 4 <= len(data) and data[off:off + 4] == b"PE\x00\x00"
+    if off + 4 <= len(data):
+        return data[off:off + 4] == b"PE\x00\x00"
+    return read_abs is not None and read_abs(off, 4) == b"PE\x00\x00"
 
 
 def _jffs2_ok(data, pos, little):
@@ -147,6 +159,94 @@ def _entropy(data):
     return round(-sum((n / total) * math.log2(n / total) for n in counts.values()), 2)
 
 
+def _entropy_counts(counts):
+    total = sum(counts.values())
+    if not total:
+        return 0.0
+    return round(-sum((n / total) * math.log2(n / total) for n in counts.values()), 2)
+
+
+_SCAN_CHUNK = 8 * 1024 * 1024
+_SCAN_OVERLAP = 4096  # 块前后重叠：覆盖 anchor 最大 0x438 与头字段读取 0x41C
+
+
+class _FileWindow:
+    """只读文件窗口视图：给容器去重按需读取，避免把整个扫描窗口读进内存。"""
+
+    def __init__(self, path, start, length):
+        self._path = str(path)
+        self._start = int(start)
+        self._len = max(0, int(length))
+        self._f = None
+        self._cache_off = -1
+        self._cache = b""
+
+    def __len__(self):
+        return self._len
+
+    def _fh(self):
+        if self._f is None:
+            self._f = open(self._path, "rb")
+        return self._f
+
+    def _read(self, off, n):
+        if n <= 0 or off >= self._len:
+            return b""
+        off = max(0, off)
+        n = min(n, self._len - off)
+        if not (self._cache_off <= off and off + n <= self._cache_off + len(self._cache)):
+            block = max(n, 1 << 20)
+            fh = self._fh()
+            fh.seek(self._start + off)
+            self._cache = fh.read(min(block, self._len - off))
+            self._cache_off = off
+            if len(self._cache) < n:
+                fh.seek(self._start + off)
+                self._cache = fh.read(n)
+        a = off - self._cache_off
+        return self._cache[a:a + n]
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self._len)
+            if step != 1:
+                return bytes(self[i] for i in range(start, stop, step))
+            return self._read(start, max(0, stop - start))
+        if key < 0:
+            key += self._len
+        if key < 0 or key >= self._len:
+            raise IndexError(key)
+        return self._read(key, 1)[0]
+
+    def find(self, sub, start=0, end=None):
+        if not sub:
+            return max(0, start)
+        end = self._len if end is None else min(end, self._len)
+        pos = max(0, start)
+        overlap = b""
+        while pos < end:
+            block = self._read(pos, min(1 << 20, end - pos))
+            if not block:
+                break
+            data = overlap + block
+            idx = data.find(sub)
+            if idx >= 0:
+                at = pos - len(overlap) + idx
+                if at < end:
+                    return at
+            overlap = data[-len(sub):] if len(data) >= len(sub) else data
+            pos += len(block)
+        return -1
+
+    def close(self):
+        if self._f is not None:
+            try:
+                self._f.close()
+            except OSError:
+                pass
+            self._f = None
+
+
 def scan_firmware(path: str, offset: int = 0):
     p = Path(path)
     if not p.is_file():
@@ -163,63 +263,99 @@ def scan_firmware(path: str, offset: int = 0):
         out = dict(cached)
         out["hits"] = [dict(h) for h in cached.get("hits") or []]
         return out
-    with p.open("rb") as f:
-        if offset:
-            f.seek(offset)
-        data = f.read(MAX_SCAN + 1)
-    truncated = len(data) > MAX_SCAN
-    data = data[:MAX_SCAN]
+    window = max(0, min(MAX_SCAN, size - offset)) if size else 0
+    truncated = window < (size - offset)
     base = offset
 
     hits = []
     seen = set()
+    found_counts = {}
     capped = False
-    for kind, label, magic, anchor, _ in SIGNATURES:
-        start = 0
-        found = 0
-        while found < PER_SIGNATURE_HITS:
-            pos = data.find(magic, start)
-            if pos < 0:
-                break
-            start = pos + 1
-            if kind == "jffs2":
-                if (pos + base) % 2:
-                    continue
-                if not _jffs2_ok(data, pos, magic == b"\x85\x19"):
-                    continue
-            off = pos - anchor
-            if off < 0:
-                continue
-            if kind == "pe" and not _pe_ok(data, pos):
-                continue
-            if kind == "tar" and off + 0x120 > len(data):
-                continue
-            if kind == "elf":
-                label = _elf_label(data, pos)
-            hit_key = (base + off, kind)
-            if hit_key in seen:
-                continue
-            seen.add(hit_key)
-            hits.append({
-                "offset": base + off,
-                "kind": kind,
-                "label": label,
-                "size": _hit_size(data, kind, off),
-            })
-            found += 1
-        if found >= PER_SIGNATURE_HITS:
-            capped = True
+    counts = Counter()
+    sample_step = max(1, window // (32 * 1024 * 1024))
+    if window:
+        with p.open("rb") as f:
+            cstart = 0
+            while cstart < window:
+                cend = min(window, cstart + _SCAN_CHUNK)
+                read_start = max(0, cstart - _SCAN_OVERLAP)
+                read_end = min(window, cend + _SCAN_OVERLAP)
+                f.seek(offset + read_start)
+                buf = f.read(read_end - read_start)
+                if not buf:
+                    break
+                pos_lo = cstart - read_start
+                pos_hi = cend - read_start
+                counts.update(memoryview(buf)[pos_lo:pos_hi:sample_step])
+
+                def read_abs(local_off, n, _b=buf, _rs=read_start):
+                    # 跨块校验兜底：按 buf 坐标换算成文件绝对偏移读取
+                    lo = local_off
+                    if 0 <= lo and lo + n <= len(_b):
+                        return _b[lo:lo + n]
+                    try:
+                        f.seek(offset + _rs + lo)
+                        return f.read(n)
+                    except OSError:
+                        return b""
+
+                for idx, (kind, label, magic, anchor, _) in enumerate(SIGNATURES):
+                    got = found_counts.get(idx, 0)
+                    if got >= PER_SIGNATURE_HITS:
+                        capped = True
+                        continue
+                    search = pos_lo
+                    while got < PER_SIGNATURE_HITS:
+                        pos = buf.find(magic, search)
+                        if pos < 0 or pos >= pos_hi:
+                            break
+                        search = pos + 1
+                        gpos = read_start + pos
+                        if kind == "jffs2":
+                            if (offset + gpos) % 2:
+                                continue
+                            if not _jffs2_ok(buf, pos, magic == b"\x85\x19"):
+                                continue
+                        off = pos - anchor
+                        if off < 0 or gpos - anchor >= window:
+                            continue
+                        if kind == "pe" and not _pe_ok(buf, pos, read_abs=read_abs):
+                            continue
+                        if kind == "tar" and off + 0x120 > len(buf):
+                            continue
+                        if kind == "elf":
+                            label = _elf_label(buf, pos)
+                        hit_key = (offset + gpos - anchor, kind)
+                        if hit_key in seen:
+                            continue
+                        seen.add(hit_key)
+                        hits.append({
+                            "offset": offset + gpos - anchor,
+                            "kind": kind,
+                            "label": label,
+                            "size": _hit_size(buf, kind, off),
+                        })
+                        got += 1
+                        found_counts[idx] = got
+                        if got >= PER_SIGNATURE_HITS:
+                            capped = True
+                            break
+                cstart = cend
     hits.sort(key=lambda h: (h["offset"], h["kind"]))
     if any(h["kind"] in ("tar", "zip", "cpio") for h in hits):
         from . import fwmagic
-        hits = fwmagic.dedupe_containers(hits, data, base)
+        view = _FileWindow(p, offset, window)
+        try:
+            hits = fwmagic.dedupe_containers(hits, view, base)
+        finally:
+            view.close()
 
     result = {
         "path": str(p),
         "file_size": size,
-        "scanned": base + len(data),
+        "scanned": base + window,
         "truncated": truncated,
-        "entropy": _entropy(data),
+        "entropy": _entropy_counts(counts),
         "hits": hits[:MAX_HITS],
         "hit_truncated": capped or len(hits) > MAX_HITS,
     }
@@ -490,28 +626,107 @@ def _cap_decompressed(out, note):
     return out, note
 
 
+def _declared_size(head, kind, off=0):
+    """从头字段推算镜像声明大小（不按当前读取长度截断）；未知返回 0。"""
+    try:
+        if kind == "uimage" and off + 64 <= len(head):
+            body, = struct.unpack_from(">I", head, off + 12)
+            return 64 + int(body)
+        if kind == "squashfs" and off + 0x30 <= len(head):
+            le = head[off:off + 4] == b"hsqs"
+            used, = struct.unpack_from(("<" if le else ">") + "Q", head, off + 0x28)
+            return int(used)
+        if kind == "ext" and off + 0x400 + 0x1C <= len(head):
+            blocks, = struct.unpack_from("<I", head, off + 0x400 + 0x4)
+            log_bs, = struct.unpack_from("<I", head, off + 0x400 + 0x18)
+            return int(blocks) * (1024 << min(int(log_bs), 6))
+    except Exception:
+        pass
+    return 0
+
+
+def _stream_copy(f, dst, limit):
+    total = 0
+    left = max(0, int(limit))
+    with open(dst, "wb") as out:
+        while left > 0:
+            chunk = f.read(min(1 << 20, left))
+            if not chunk:
+                break
+            out.write(chunk)
+            total += len(chunk)
+            left -= len(chunk)
+    return total
+
+
+def _stream_decompress(kind, f, dst, note):
+    """流式解压到文件，避免把整个固件窗口（最大 512 MB）读进内存。"""
+    if kind in ("gzip", "zlib"):
+        d = (zlib.decompressobj(16 + zlib.MAX_WBITS) if kind == "gzip"
+             else zlib.decompressobj())
+    elif kind == "bzip2":
+        d = bz2.BZ2Decompressor()
+    elif kind == "xz":
+        d = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+    else:
+        d = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
+    total = 0
+    truncated = False
+    leftover = 0
+    with open(dst, "wb") as out:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            room = MAX_UNPACK + 1 - total
+            try:
+                data = d.decompress(chunk, room)
+            except Exception as e:
+                raise RuntimeError(f"{kind} 解压失败: {e}")
+            if data:
+                if total + len(data) > MAX_UNPACK:
+                    out.write(data[:MAX_UNPACK - total])
+                    total = MAX_UNPACK
+                    truncated = True
+                    break
+                out.write(data)
+                total += len(data)
+            if getattr(d, "eof", False):
+                leftover = len(getattr(d, "unused_data", b"") or b"")
+                break
+    if truncated:
+        note = _note_add(note, f"解压结果超过 {MAX_UNPACK // (1024 * 1024)} MB，已截断")
+    if leftover:
+        note = _note_add(note, f"压缩流后还有 {leftover} 字节")
+    return total, note
+
+
 def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
     p = Path(path)
     if not p.is_file():
         raise RuntimeError(f"文件不存在: {p}")
     offset = max(0, int(offset))
-    want = int(size or 0)
-    if want > 0:
-        want = min(want, MAX_SCAN)
-    else:
-        want = MAX_SCAN
+    total_size = p.stat().st_size
+    available = max(0, total_size - offset)
+    declared = int(size or 0)
+    limit = min(declared, MAX_SCAN) if declared > 0 else MAX_SCAN
     with p.open("rb") as f:
         f.seek(offset)
-        blob = f.read(want)
-    if not blob:
+        head = f.read(min(4096, limit, available) if available else 0)
+    if not head:
         raise RuntimeError("偏移超出文件范围")
     if not kind:
         for k, _label, magic, anchor, _ in SIGNATURES:
-            if blob.startswith(magic):
+            if head.startswith(magic):
                 kind = k
                 break
-    declared = int(size or 0)
+        if not kind and head[257:262] == b"ustar":
+            kind = "tar"
     if kind in ("tar", "zip", "cpio"):
+        want = min(limit, available)
+        with p.open("rb") as f:
+            f.seek(offset)
+            blob = f.read(want)
         try:
             return _unpack_firmware(p, blob, kind, offset)
         except Exception as e:
@@ -521,7 +736,12 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = p.stem.replace(" ", "_")[:40] or "firmware"
     note = ""
+    image_need = _declared_size(head, kind, 0)
     if rootfs.can_unpack(kind):
+        need = min(limit, image_need or limit, available)
+        with p.open("rb") as f:
+            f.seek(offset)
+            blob = f.read(need)
         base = _unique_dir(out_dir, stem, offset, kind)
         try:
             stats = rootfs.unpack(blob, kind, base)
@@ -539,59 +759,56 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
                     "dirs": stats.get("dirs", 0), "links": stats.get("links", 0),
                     "compression": stats.get("compression", "")}
 
-    if declared > 0 and len(blob) < min(declared, MAX_SCAN):
+    if declared > 0 and available < min(declared, MAX_SCAN):
         note = _note_add(note, "文件在声明大小前结束")
-    out = blob
+    dst = out_dir / f"{stem}_{offset:08x}.{_carve_ext(kind)}"
+    out_len = 0
     try:
-        if kind in ("gzip", "zlib"):
-            d = (zlib.decompressobj(16 + zlib.MAX_WBITS) if kind == "gzip"
-                 else zlib.decompressobj())
-            out = d.decompress(blob, MAX_UNPACK + 1)
-            out, note = _cap_decompressed(out, note)
-            if d.unused_data:
-                note = _note_add(note, f"压缩流后还有 {len(d.unused_data)} 字节")
-        elif kind == "bzip2":
-            d = bz2.BZ2Decompressor()
-            out = d.decompress(blob, MAX_UNPACK + 1)
-            out, note = _cap_decompressed(out, note)
-            if d.unused_data:
-                note = _note_add(note, f"压缩流后还有 {len(d.unused_data)} 字节")
-        elif kind == "xz":
-            d = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
-            out = d.decompress(blob, MAX_UNPACK + 1)
-            out, note = _cap_decompressed(out, note)
-            if d.unused_data:
-                note = _note_add(note, f"压缩流后还有 {len(d.unused_data)} 字节")
-        elif kind == "lzma":
-            d = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
-            out = d.decompress(blob, MAX_UNPACK + 1)
-            out, note = _cap_decompressed(out, note)
-            if d.unused_data:
-                note = _note_add(note, f"压缩流后还有 {len(d.unused_data)} 字节")
+        if kind in ("gzip", "zlib", "bzip2", "xz", "lzma"):
+            with p.open("rb") as f:
+                f.seek(offset)
+                out_len, note = _stream_decompress(kind, f, dst, note)
         elif kind == "uimage":
+            body = 0
+            if len(head) >= 64:
+                body, = struct.unpack_from(">I", head, 12)
+            need = min(64 + body, limit, available)
+            with p.open("rb") as f:
+                f.seek(offset)
+                blob = f.read(need)
             if len(blob) < 64:
                 raise RuntimeError("uImage 头不完整")
-            body, = struct.unpack_from(">I", blob, 12)
-            out = blob[64:64 + body]
-            if len(out) < body:
-                note = f"头部声明 {body} 字节，实际截断"
+            payload = blob[64:64 + body]
+            if len(payload) < body:
+                note = _note_add(note, f"头部声明 {body} 字节，实际截断")
+            with open(dst, "wb") as out:
+                out.write(payload)
+            out_len = len(payload)
         elif kind in ("squashfs", "ext", "fat", "ubifs", "jffs2", "cramfs", "ubi",
                       "android_boot", "trx"):
-            hit_size = _hit_size(blob, kind, 0)
-            if hit_size:
-                out = blob[:hit_size]
             if kind in ("ubifs", "jffs2", "ubi"):
                 note = _note_add(note, "根文件系统解包暂不支持该格式，已切出镜像文件")
+            need = min(image_need or limit, limit, available)
+            with p.open("rb") as f:
+                f.seek(offset)
+                out_len = _stream_copy(f, dst, need)
         elif kind == "zstd":
             raise RuntimeError("zstd 解压需要额外依赖，请先提取原始数据再用 zstd 解压")
+        else:
+            need = min(limit, available)
+            with p.open("rb") as f:
+                f.seek(offset)
+                out_len = _stream_copy(f, dst, need)
     except RuntimeError:
         raise
     except Exception as e:
+        try:
+            dst.unlink()
+        except OSError:
+            pass
         raise RuntimeError(f"{kind} 解压失败: {e}")
 
-    dst = out_dir / f"{stem}_{offset:08x}.{_carve_ext(kind)}"
-    dst.write_bytes(out)
-    return {"path": str(dst), "size": len(out), "files": 1, "kind": kind,
+    return {"path": str(dst), "size": out_len, "files": 1, "kind": kind,
             "source": str(p), "offset": offset, "note": note, "dir": False}
 
 
@@ -747,9 +964,9 @@ def dtb_text(path: str, offset: int = 0, max_lines: int = 20000):
                     if text and printable:
                         parts = raw.split(b"\x00")
                         if len(parts) > 1 and all(parts[:-1]):
-                            value = ", ".join(f'"{x.decode("utf-8", "replace")}"' for x in parts if x)
+                            value = "= " + ", ".join(f'"{x.decode("utf-8", "replace")}"' for x in parts if x)
                         else:
-                            value = f'"{text}"'
+                            value = f'= "{text}"'
                     elif len(raw) % 4 == 0:
                         value = f"= <{_fdt_cells(raw)}>"
                     else:
@@ -766,6 +983,161 @@ def dtb_text(path: str, offset: int = 0, max_lines: int = 20000):
     if len(lines) >= max_lines:
         lines.append("... （输出已截断）")
     return {"offset": offset, "size": totalsize, "lines": len(lines), "text": "\n".join(lines)}
+
+
+def parse_dtb_summary(blob: bytes, max_nodes: int = 4000):
+    """直接从二进制 FDT（.dtb 或固件内嵌 DTB）提取结构化硬件拓扑：
+    model / compatible / chosen(bootargs, stdout-path) / aliases / 启用的外设节点
+    （UART、看门狗、SPI/MTD 分区表、I2C 从设备地址、网卡 PHY、GPIO 按键/LED）。"""
+    if len(blob) < 40 or blob[:4] != b"\xd0\x0d\xfe\xed":
+        return None
+    totalsize, off_struct, off_strings = struct.unpack_from(">III", blob, 4)
+    if totalsize < 40 or totalsize > len(blob) or off_struct >= totalsize or off_strings >= totalsize:
+        return None
+    blob = blob[:totalsize]
+    str_block = blob[off_strings:]
+
+    def cstr(buf, start):
+        end = buf.find(b"\x00", start)
+        if end < 0:
+            end = len(buf)
+        return buf[start:end].decode("utf-8", errors="replace")
+
+    def strlist(raw):
+        parts = [p.decode("utf-8", "ignore").strip() for p in raw.rstrip(b"\x00").split(b"\x00")]
+        return [p for p in parts if p and all(32 <= ord(c) < 127 for c in p)]
+
+    stack = []
+    nodes = []
+    pos = off_struct
+    n = len(blob)
+    while pos + 4 <= n and len(nodes) < max_nodes:
+        tok = struct.unpack_from(">I", blob, pos)[0]
+        pos += 4
+        if tok == 1:
+            name = cstr(blob, pos)
+            pos = (pos + len(name.encode("utf-8", "replace")) + 1 + 3) & ~3
+            path = "/" if not stack else (("/".join(stack) + "/" + name).replace("//", "/"))
+            node = {"name": name or "/", "path": path, "props": {}, "parent": stack[-1] if stack else ""}
+            stack.append(path if path != "/" else "")
+            nodes.append(node)
+        elif tok == 2:
+            if stack:
+                stack.pop()
+        elif tok == 3:
+            if pos + 8 > n:
+                break
+            plen, nameoff = struct.unpack_from(">II", blob, pos)
+            pos += 8
+            raw = blob[pos:pos + plen]
+            pos = (pos + plen + 3) & ~3
+            if stack is not None and nodes:
+                pname = cstr(str_block, nameoff)
+                # 仅保留关键软硬联动属性，防止超大 DTB 占用过多内存
+                if pname in ("compatible", "model", "status", "bootargs", "stdout-path",
+                             "linux,stdout-path", "reg", "label", "phy-mode",
+                             "timeout-sec", "read-only") or (len(stack) <= 2 and plen <= 256):
+                    cur = nodes[-1] if stack else None
+                    # 找当前栈顶对应节点
+                    cur_path = ("/" + "/".join(x.lstrip("/") for x in stack if x)) if any(stack) else "/"
+                    for nd in reversed(nodes):
+                        if nd["path"] == cur_path:
+                            nd["props"][pname] = raw
+                            break
+        elif tok == 4:
+            continue
+        elif tok == 9:
+            break
+        else:
+            break
+
+    by_path = {nd["path"]: nd for nd in nodes}
+    root_p = (by_path.get("/") or {}).get("props") or {}
+    aliases = {}
+    if "/aliases" in by_path:
+        for k, raw in by_path["/aliases"]["props"].items():
+            sl = strlist(raw)
+            if sl:
+                aliases[k] = sl[0]
+    chosen_p = (by_path.get("/chosen") or {}).get("props") or {}
+    bootargs = (strlist(chosen_p.get("bootargs", b"")) or [""])[0]
+    stdout_path = (strlist(chosen_p.get("stdout-path", b"") or chosen_p.get("linux,stdout-path", b"")) or [""])[0]
+    stdout_resolved = ""
+    if stdout_path:
+        alias_key = stdout_path.split(":", 1)[0].strip()
+        stdout_resolved = aliases.get(alias_key, alias_key)
+
+    def reg_first_hex(raw):
+        if not raw or len(raw) < 4:
+            return ""
+        if len(raw) >= 8 and struct.unpack_from(">I", raw, 0)[0] == 0:
+            v = struct.unpack_from(">Q", raw, 0)[0]
+            return "0x%x" % v if v else "0x0"
+        return "0x%x" % struct.unpack_from(">I", raw, 0)[0]
+
+    peripherals = []
+    i2c_devices = []
+    partitions = []
+    for nd in nodes:
+        p = nd["props"]
+        st = (strlist(p.get("status", b"")) or ["okay"])[0].lower()
+        if st == "disabled":
+            continue
+        nm = nd["name"].lower()
+        compat = strlist(p.get("compatible", b""))
+        cblob = " ".join(compat).lower()
+        reg_hex = reg_first_hex(p.get("reg", b""))
+        parent_path = nd["path"].rsplit("/", 1)[0] or "/"
+        # MTD 分区节点
+        if "partitions" in parent_path.lower() and p.get("reg"):
+            lbl = (strlist(p.get("label", b"")) or [nd["name"].split("@")[0]])[0]
+            raw_r = p["reg"]
+            off_v = struct.unpack_from(">I", raw_r, 0)[0] if len(raw_r) >= 4 else 0
+            sz_v = struct.unpack_from(">I", raw_r, 4)[0] if len(raw_r) >= 8 else 0
+            partitions.append({
+                "label": lbl, "offset": "0x%x" % off_v, "size": "0x%x" % sz_v,
+                "read_only": "read-only" in p,
+            })
+            continue
+        # I2C 总线下的子从设备（如 hym8563@51, fusb302@22, aw9523@5b, at24@50）
+        parent_nd = by_path.get(parent_path)
+        if parent_nd and ("i2c" in parent_nd["name"].lower()) and "@" in nm and compat:
+            i2c_devices.append({
+                "bus": parent_nd["name"], "node": nd["name"], "addr": reg_hex or ("0x" + nm.split("@", 1)[1]),
+                "compatible": compat[0],
+            })
+            continue
+        kind = ""
+        if any(k in nm or k in cblob for k in ("watchdog", "wdt")):
+            kind = "watchdog"
+        elif nm.startswith(("serial@", "uart@")) or "uart" in cblob or "serial" in cblob:
+            kind = "uart"
+        elif nm.startswith(("ethernet@", "gmac@")) or "gmac" in cblob or "dwmac" in cblob:
+            kind = "ethernet"
+        elif nm.startswith(("spi@", "sfc@", "fspi@", "qspi@")):
+            kind = "spi"
+        elif "gpio-keys" in cblob:
+            kind = "keys"
+        if kind and len(peripherals) < 32:
+            extra = ""
+            if kind == "watchdog" and p.get("timeout-sec") and len(p["timeout-sec"]) >= 4:
+                extra = "timeout=%ds" % struct.unpack_from(">I", p["timeout-sec"], 0)[0]
+            elif kind == "ethernet" and p.get("phy-mode"):
+                extra = (strlist(p["phy-mode"]) or [""])[0]
+            peripherals.append({
+                "kind": kind, "node": nd["name"], "path": nd["path"],
+                "reg": reg_hex, "compatible": compat[0] if compat else "", "extra": extra,
+            })
+    return {
+        "model": (strlist(root_p.get("model", b"")) or [""])[0],
+        "compatible": strlist(root_p.get("compatible", b""))[:6],
+        "bootargs": bootargs,
+        "stdout_path": stdout_path,
+        "stdout_node": stdout_resolved,
+        "peripherals": peripherals,
+        "i2c_devices": i2c_devices[:24],
+        "partitions": partitions[:24],
+    }
 
 
 def firmware_strings(path: str, offset: int = 0, size: int = 0,

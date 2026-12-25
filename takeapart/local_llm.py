@@ -54,10 +54,14 @@ def _free_port():
 
 def _log_tail(path, limit=1200):
     try:
-        data = Path(path).read_bytes()
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - limit))
+            data = f.read(limit)
     except OSError:
         return ""
-    return data[-limit:].decode("utf-8", "replace").strip()
+    return data.decode("utf-8", "replace").strip()
 
 
 def _sha256(path):
@@ -396,6 +400,11 @@ class LocalLLM:
         port = _free_port()
         threads = max(2, min(6, (os.cpu_count() or 4) // 2 or 2))
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if self.log_path.exists() and self.log_path.stat().st_size > 8 * 1024 * 1024:
+                self.log_path.unlink()
+        except OSError:
+            pass
         cmd = [str(self.server_exe), "-m", str(self.model_path),
                "--host", "127.0.0.1", "--port", str(port),
                "-c", "4096", "-t", str(threads), "-b", "512", "--no-warmup"]

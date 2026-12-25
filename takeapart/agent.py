@@ -54,17 +54,17 @@ MAX_HISTORY_MSGS = 160  # 会话内保留的消息条数；超出后按“用户
 _CACHEABLE_TOOLS = frozenset({
     "recon", "list_functions", "decompile", "disasm", "pseudo", "xrefs",
     "relations", "strings_search", "imports_info", "segments_info",
-    "read_hex", "search_bytes", "find_gadgets",
+    "read_hex", "search_bytes", "find_gadgets", "mmio_xrefs",
     "fw_scan", "fw_deep", "fw_health", "fw_diff",
-    "hw_info", "hw_components", "hw_nets", "hw_layers", "hw_query", "hw_debug", "hw_audit",
-    "cross_analyze",
+    "hw_info", "hw_components", "hw_nets", "hw_layers", "hw_query", "hw_debug", "hw_audit", "hw_locate",
+    "cross_analyze", "hw_threat",
     "model_info", "model_tensors", "model_security", "model_strings", "model_hex",
 })
 # 纯本地、互不共享会话状态的只读工具：模型同一轮里给出多个调用时可以并行。
 _PARALLEL_TOOLS = frozenset({
     "fw_scan", "fw_deep", "fw_health", "fw_diff",
     "hw_info", "hw_components", "hw_nets", "hw_layers", "hw_query", "hw_debug", "hw_audit",
-    "cross_analyze",
+    "cross_analyze", "hw_threat",
     "model_info", "model_tensors", "model_security", "model_strings", "model_hex",
 })
 # 会改变目标/工程状态的工具：执行后清空只读缓存。
@@ -180,7 +180,7 @@ SYSTEM_PROMPT = """你是 TakeApart 的分析助手，一名专注逆向工程�
 6. 若尚未打开目标，提示用户先在“静态分析”页打开文件，不要假装有数据。
 7. 最终答复用中文，结构为：结论 / 证据（地址+关键片段） / 下一步建议。代码、常量、地址保持原样。
 8. 分析仅在本机进行；不要建议上传样本或连接外部服务。
-9. 硬件文件用 hw_open 打开后，用 hw_info / hw_components / hw_nets / hw_layers / hw_query 描述板框、元件、网络与走线；hw_debug 识别 UART/JTAG/SWD/SPI/BOOT 调试接口、焊盘位号与 MCU/Flash 候选；原理图（.SchDoc/.PrjPcb）可用 hw_audit 做硬件安全审查（调试口暴露、BOOT/复位配置、外部 Flash 总线、ESD 防护、USB-C CC、电源去耦、电源网络冲突、I2C 上拉、悬空引脚、原理图文本里的凭据）；不要凭空猜测封装或连接关系。
+9. 硬件文件用 hw_open 打开后，用 hw_info / hw_components / hw_nets / hw_layers / hw_query 描述板框、元件、网络与走线；hw_debug 识别 UART/JTAG/SWD/SPI/BOOT 调试接口、焊盘位号与 MCU/Flash 候选；原理图（.SchDoc/.PrjPcb）可用 hw_audit 做硬件安全审查（调试口暴露、BOOT/复位配置、外部 Flash 总线、ESD 防护、USB-C CC、电源去耦、电源网络冲突、I2C 上拉、悬空引脚、原理图文本里的凭据）；cross_analyze 做板卡+固件+解包目录的软硬联动；hw_threat 从板上器件/网络推断软件机制并给出可验证的攻击假设（看门狗逆向/patch 喂狗、外部喂狗/断开 WDI、复位清除认证计数爆破、阻塞喂狗 DoS，以及 RTC/防拆/安全芯片/EEPROM 等）；不要凭空猜测封装或连接关系。
 10. 外接 MCP（如 REA）先用 mcp_status 检查；REA 有 284 个工具，先用 mcp_tools 的 filter 按关键词筛选（如 pe/elf/firmware/android/web），再 mcp_call，不要一次列全。未启动时提示用户到“分析助手 → MCP/REA”卡片启动，不要假装调用过。REA 未标注只读的工具会请求用户确认。
 11. 固件/升级包先用 fw_scan 做快速签名扫描；需要更多格式时用 fw_deep（内置 binwalk 2.4.3，470 条签名，默认前 8 MB）。tar/zip/cpio 解包需用户在“固件分析”页点“提取”；解包后可用 fw_health 体检根文件系统目录（ELF 加固、硬编码凭据、/etc/shadow、启动脚本、组件版本），用 fw_diff 对比两个解包目录（固件补丁差分：新增/删除/修改/重命名、权限与 SUID 变化）。凭据默认打码，除非用户明确要求查看明文，否则不要传 reveal=true。
 12. AI 模型文件（.gguf/.safetensors/.onnx/.pt/.pkl/.rknn/.tflite/.h5/.npy 等）用 model_open 打开，再用 model_info / model_tensors / model_security / model_strings / model_hex 描述格式、张量与风险；不要凭空猜测张量形状或权重内容。
@@ -209,6 +209,7 @@ LOCAL_TOOLS = [
     ("hw_info", "", "硬件文件概况"),
     ("hw_audit", "", "原理图安全审查"),
     ("cross_analyze", "firmware,rootfs", "软硬联动分析（板卡+固件+解包目录）"),
+    ("hw_threat", "firmware,rootfs", "硬件威胁假设（看门狗/RTC/防拆等）"),
     ("model_info", "", "AI 模型文件概况"),
 ]
 
@@ -531,6 +532,25 @@ TOOL_SPECS = [
         },
     },
     {
+        "name": "hw_locate",
+        "desc": "原理图 ↔ PCB 交叉探针定位：查询指定器件位号或网络名在各页原理图与关联 PCB 上的精确坐标与焊盘。",
+        "fn": "tool_hw_locate",
+        "write": False,
+        "params": {
+            "designator": {"type": "string", "description": "元件位号（如 U3、JP100），可空"},
+            "net": {"type": "string", "description": "网络名（如 UART2_RX、WDI），可空"},
+        },
+    },
+    {
+        "name": "mmio_xrefs",
+        "desc": "裸机固件 MMIO 外设寄存器交叉引用：定位当前静态目标中读写看门狗（IWDG/WDT）、UART、GPIO、SPI、Flash 读保护等硬件外设寄存器的具体反编译函数地址，并自动关联板图引脚网络。",
+        "fn": "tool_mmio_xrefs",
+        "write": False,
+        "params": {
+            "family": {"type": "string", "description": "可选芯片族提示（如 STM32F1/STM32F4/CH32V/NRF52/RP2040）"},
+        },
+    },
+    {
         "name": "hw_layers",
         "desc": "列出 PCB 用到的图层（名称、类型、颜色）及每层图元数量。",
         "fn": "tool_hw_layers",
@@ -551,7 +571,7 @@ TOOL_SPECS = [
     },
     {
         "name": "hw_debug",
-        "desc": "识别板上的调试接口：按网络名与丝印找 UART/JTAG/SWD/SPI/BOOT 等总线，列出每组信号的焊盘位号、坐标与所在层，并给出 MCU/Flash 候选（STM32/ESP32/W25Q 等）与固件载入参考架构。用于从板子定位串口、JTAG/SWD 测试点与 flash 型号。只读。",
+        "desc": "识别板上的调试接口与物理攻击面：按网络名与丝印找 UART/JTAG/SWD/SPI/I2C/BOOT 等总线（标注是否引到连接器/测试点），给出 MCU/Flash 候选（STM32/ESP32/W25Q 等）与固件载入参考架构，并识别以太网 PHY、Wi-Fi/蓝牙、蜂窝、CAN、RS-485、USB 转串口、EEPROM、安全芯片等外围器件。用于从板子定位串口、JTAG/SWD 测试点、Flash 型号与网络/工业接口。只读。",
         "fn": "tool_hw_debug",
         "write": False,
         "params": {},
@@ -568,8 +588,18 @@ TOOL_SPECS = [
     },
     {
         "name": "cross_analyze",
-        "desc": "软硬联动分析：把当前打开的硬件文件（原理图/PCB）与固件文件、解包根目录联合分析。返回 MCU/Flash 芯片档案与建议的静态载入参数（Ghidra proc / 基址 / 调试口）、固件大小与板上 Flash 容量拟合、固件前 4 MB 中匹配到的芯片型号字符串（偏移+上下文，板上无型号时给出芯片家族/框架线索）、原理图审查与固件体检发现合并，以及跨域联合风险（调试口暴露+固件弱登录、硬编码凭据+调试口、固件超出 Flash 容量、Flash 总线暴露等）。只读；需先用 hw_open 打开硬件文件。",
+        "desc": "软硬联动分析（从硬件找软件漏洞线索）：把当前打开的硬件文件（原理图/PCB）与固件文件、解包根目录联合分析。返回 MCU/Flash 芯片档案与建议的静态载入参数、固件大小与板上 Flash 容量拟合、固件前 4 MB 匹配到的芯片型号字符串；并输出硬件攻击面（调试/启动/存储/网络/USB/CAN/安全芯片/EEPROM/看门狗/NFC-RFID/GNSS/传感器/执行器/PMIC 与连接器/测试点）、固件证据（串口控制台、bootargs、DTB compatible/model、服务、弱配置、安全启动/签名校验/升级线索、看门狗/认证锁定/防拆/时间/RTC/EEPROM/启动下载/工业总线/NFC-RFID/蜂窝 AT/GNSS/传感器/执行器/PMIC/备份域/键盘线索、架构一致性）、软硬逐条对应表、联合风险（UART/SWD 外露+串口控制台/弱登录、网络接口+网络服务、USB+下载/调试服务、启动脚外露+下载入口、Flash 外露+无签名校验、安全芯片+明文凭据、架构不匹配、看门狗可被逆向/外部喂狗绕过、复位清除认证计数等）与建议下一步；并返回 threats（看门狗状态与硬件威胁假设，含启动/USB/Flash/总线/RFID/蜂窝/GNSS/传感器/执行器/键盘/PMIC/备份域/OTP 等）。只读；需先用 hw_open 打开硬件文件。",
         "fn": "tool_cross_analyze",
+        "write": False,
+        "params": {
+            "firmware": {"type": "string", "description": "固件文件绝对路径，可空（默认用当前静态分析目标）"},
+            "rootfs": {"type": "string", "description": "解包后的根文件系统目录绝对路径，可空"},
+        },
+    },
+    {
+        "name": "hw_threat",
+        "desc": "硬件威胁假设（从硬件推断软件攻击面）：基于当前硬件文件的器件与网络，识别外部看门狗/监控 IC、WDI/WDO/复位网络、启动引脚、外露 Flash/调试口/USB、CAN/RS-485、NFC/RFID、蜂窝模块、GNSS、传感器、执行器/继电器、键盘/按键、PMIC/欠压、VBAT 备份域、OTP/eFuse、RTC、防拆开关、安全芯片、EEPROM，并推断固件必须或可能实现的机制（喂狗/初始化/关闭、认证失败计数、时间校验、防拆清零、密钥/配置存储、下载/总线/AT/传感器协议、执行器控制、备份域状态、熔丝保护）；再与固件/解包目录证据交叉，输出按严重度排序的攻击假设（逆向 patch 喂狗、外部喂狗/断开 WDI、复位清除认证计数爆破、阻塞喂狗 DoS、UART 控制台/bootloader、启动引脚进入 ROM/USB/UART 下载、Flash 离线读写/回滚、USB DFU/Fastboot/ADB、CAN/RS-485 重放注入、NFC/RFID 嗅探/克隆/密钥爆破、蜂窝 AT 命令注入/短信 OTA、GNSS 位置时间欺骗、传感器读数伪造、执行器强制动作、键盘 PIN 爆破/GPIO 注入、PMIC 电压毛刺、VBAT 备份域残留/清除、OTP/eFuse/安全启动绕过、RTC 时间篡改、防拆旁路、安全芯片嗅探/重放、EEPROM 篡改/回滚、调试保护绕过）及每条的硬件依据、软件推断、技术、验证步骤、影响与前提。只读；需先用 hw_open 打开硬件文件。",
+        "fn": "tool_hw_threat",
         "write": False,
         "params": {
             "firmware": {"type": "string", "description": "固件文件绝对路径，可空（默认用当前静态分析目标）"},
@@ -1172,9 +1202,41 @@ class AgentManager:
                             break
                     if clues:
                         parts.append("硬件线索: " + " ; ".join(clues))
+                    surface_bits = []
+                    for b in (hd.get("buses") or [])[:6]:
+                        state = "外露" if b.get("exposed") else "板内"
+                        surface_bits.append("%s(%s,%s)" % (b.get("bus"), b.get("group") or "?",
+                                                           "、".join((b.get("signals") or [])[:3]) + "·" + state))
+                    if surface_bits:
+                        parts.append("硬件攻击面: " + " ; ".join(surface_bits))
+                    ifaces = []
+                    for it in (hd.get("interfaces") or [])[:6]:
+                        ifaces.append("%s %s(%s)" % (it.get("designator") or "?",
+                                                     it.get("label") or it.get("type"),
+                                                     it.get("model") or ""))
+                    if ifaces:
+                        parts.append("接口器件: " + " ; ".join(ifaces))
+                    try:
+                        cr = self.hw.cross("", "")
+                        threats = cr.get("threats") or {}
+                        wd = threats.get("watchdog") or {}
+                        if wd.get("present") or wd.get("fw_present"):
+                            parts.append("看门狗: " + (wd.get("summary") or ""))
+                        hyps = threats.get("hypotheses") or []
+                        if hyps:
+                            top = []
+                            for h in hyps[:3]:
+                                pair = {"both": "软硬", "hardware": "仅硬件", "firmware": "仅固件"}.get(
+                                    h.get("pairing"), "")
+                                top.append("%s%s" % (("[" + pair + "]") if pair else "",
+                                                     h.get("title") or ""))
+                            parts.append("硬件威胁假设(%d): %s" % (len(hyps), " ; ".join(top)))
+                    except Exception:
+                        pass
                 except Exception:
                     pass
-                parts.append("软硬联动: 可用 cross_analyze 结合固件/解包目录分析（型号匹配、容量拟合、联合风险）")
+                parts.append("软硬联动: 可用 cross_analyze 结合固件/解包目录分析（硬件攻击面、固件证据、软硬对应、联合风险、下一步）")
+                parts.append("威胁假设: 可用 hw_threat 查看硬件推断的攻击假设（看门狗/启动下载/Flash/USB/总线/RFID/蜂窝/GNSS/传感器/执行器/键盘/PMIC/备份域/OTP/RTC/防拆等）与验证步骤")
             except Exception:
                 parts.append(f"硬件: 已打开 {getattr(self.hw, 'path', '')}")
         model = self._model_data
@@ -1183,9 +1245,18 @@ class AgentManager:
                 f"模型: {model.get('name')} | {model.get('format_name') or model.get('format')} | "
                 f"{model.get('size')} 字节 | 张量 {(model.get('counts') or {}).get('tensors', 0)}"
                 f" | 审计发现 {len(model.get('findings') or [])}")
+        if sel.get("ws"):
+            parts.append(f"当前焦点工作区: {sel.get('ws')}")
         if sel.get("func") or sel.get("addr"):
-            parts.append(f"界面选中: {sel.get('func') or '?'} @ {sel.get('addr') or '?'}"
+            parts.append(f"静态/调试选中: {sel.get('func') or '?'} @ {sel.get('addr') or '?'}"
                          f"（视图 {sel.get('view') or '?'}）")
+        if sel.get("hw_comp") or sel.get("hw_net") or sel.get("hw_view"):
+            parts.append(
+                f"硬件视图选中: 视图={sel.get('hw_view') or '?'} | "
+                f"元件={sel.get('hw_comp') or '无'} | 网络={sel.get('hw_net') or '无'}")
+        if sel.get("fw_path") or sel.get("fw_dir"):
+            parts.append(
+                f"固件上下文: 镜像={sel.get('fw_path') or '无'} | 解包目录={sel.get('fw_dir') or '无'}")
         return "\n".join(parts)
 
     # ---------------- agent loop ----------------
@@ -1289,6 +1360,12 @@ class AgentManager:
         """目标关闭/切换后丢掉静态工具的中间缓存，避免旧文件数据长期驻留。"""
         with self.lock:
             self._cache = {}
+        self._invalidate_tool_cache()
+
+    def forget_model(self):
+        """模型工作区关闭后丢掉完整解析结果（大模型可能含数万张量），避免长期占用内存。"""
+        with self.lock:
+            self._model_data = None
         self._invalidate_tool_cache()
 
     def _trim_msgs_locked(self):
@@ -2236,7 +2313,7 @@ class AgentManager:
             buses.append({
                 "bus": b.get("bus"), "group": b.get("group"),
                 "signals": b.get("signals"), "confidence": b.get("confidence"),
-                "pad_total": b.get("pad_total"),
+                "pad_total": b.get("pad_total"), "exposed": bool(b.get("exposed")),
                 "nets": [{"name": n.get("name"), "pads": list(n.get("pads") or [])[:12]}
                          for n in (b.get("nets") or [])[:8]],
             })
@@ -2245,6 +2322,7 @@ class AgentManager:
             "buses": buses,
             "mcu": list(raw.get("mcu") or [])[:12],
             "flash": list(raw.get("flash") or [])[:12],
+            "interfaces": list(raw.get("interfaces") or [])[:30],
             "labels": list(raw.get("labels") or [])[:40],
             "notes": raw.get("notes") or [],
         }
@@ -2278,6 +2356,18 @@ class AgentManager:
         fwinfo = raw.get("firmware") or None
         rootfs = raw.get("rootfs") or None
         audit = raw.get("audit") or None
+        surface = raw.get("surface") or {}
+        ev = raw.get("evidence") or {}
+        threats = raw.get("threats") or {}
+        ev_out = {}
+        for k in ("console", "bootargs", "compatible", "model", "services",
+                  "weak", "protection", "update", "init_shell",
+                  "watchdog", "auth", "tamper", "time", "eeprom",
+                  "boot", "fieldbus", "rfid", "cellular", "gnss",
+                  "sensor", "actuator", "pmic", "backup", "keypad"):
+            ev_out[k] = list(ev.get(k) or [])[:12]
+        ev_out["arch"] = ev.get("arch") or {}
+        ev_out["pairing"] = ev.get("pairing") or {}
         return {
             "path": raw.get("path"), "name": raw.get("name"),
             "suggested": raw.get("suggested") or {},
@@ -2286,11 +2376,29 @@ class AgentManager:
             "mcu": list(board.get("mcu") or [])[:8],
             "flash": list(board.get("flash") or [])[:8],
             "buses": list(board.get("buses") or [])[:12],
+            "surface": {
+                "debug": list(surface.get("debug") or [])[:12],
+                "boot": list(surface.get("boot") or [])[:8],
+                "storage": list(surface.get("storage") or [])[:8],
+                "interfaces": list(surface.get("interfaces") or [])[:20],
+                "usb_connectors": list(surface.get("usb_connectors") or [])[:6],
+                "connectors": surface.get("connectors", 0),
+                "testpoints": surface.get("testpoints", 0),
+                "flags": surface.get("flags") or {},
+            },
+            "evidence": ev_out,
+            "threats": {
+                "watchdog": threats.get("watchdog") or {},
+                "hypotheses": list(threats.get("hypotheses") or [])[:12],
+                "summary": threats.get("summary") or {},
+            },
+            "mapping": list(raw.get("mapping") or [])[:24],
+            "next_steps": list(raw.get("next_steps") or [])[:10],
             "firmware": ({
                 "path": fwinfo.get("path"), "name": fwinfo.get("name"),
                 "size": fwinfo.get("size"), "size_label": fwinfo.get("size_label"),
                 "truncated": fwinfo.get("truncated"), "magic": fwinfo.get("magic"),
-                "markers": fwinfo.get("markers"),
+                "markers": fwinfo.get("markers"), "elf_arch": fwinfo.get("elf_arch"),
                 "matches": list(fwinfo.get("matches") or [])[:24],
                 "hints": list(fwinfo.get("hints") or [])[:10],
             } if fwinfo else None),
@@ -2300,6 +2408,7 @@ class AgentManager:
                 "total_findings": rootfs.get("total_findings"),
                 "findings": list(rootfs.get("findings") or [])[:12],
                 "accounts": rootfs.get("accounts"),
+                "elf_archs": list(rootfs.get("elf_archs") or [])[:6],
                 "credentials": rootfs.get("credentials"),
                 "credentials_masked": rootfs.get("credentials_masked"),
             } if rootfs else None),
@@ -2309,6 +2418,24 @@ class AgentManager:
             } if audit else None),
             "risks": list(raw.get("risks") or [])[:30],
             "notes": list(raw.get("notes") or [])[:12],
+        }
+
+    def tool_hw_threat(self, args):
+        self._require_hw()
+        fw = str(args.get("firmware") or "").strip()
+        if not fw:
+            meta = self.static.meta or {}
+            fw = str(meta.get("path") or "")
+        root = str(args.get("rootfs") or "").strip()
+        raw = self.hw.cross(fw, root)
+        threats = raw.get("threats") or {}
+        return {
+            "path": raw.get("path"), "name": raw.get("name"),
+            "watchdog": threats.get("watchdog") or {},
+            "hypotheses": list(threats.get("hypotheses") or [])[:16],
+            "summary": threats.get("summary") or {},
+            "next_steps": list(threats.get("next_steps") or [])[:8],
+            "notes": list(threats.get("notes") or [])[:8],
         }
 
     # ---------------- tools: model files ----------------
@@ -2454,6 +2581,39 @@ class AgentManager:
         if not isinstance(arguments, dict):
             arguments = {}
         return self.mcp.call(server, tool, arguments)
+
+    def tool_hw_locate(self, args):
+        if self.hw is None or not getattr(self.hw, "path", ""):
+            raise RuntimeError("尚未打开硬件文件")
+        return self.hw.locate(
+            designator=str(args.get("designator") or ""),
+            net=str(args.get("net") or ""),
+        )
+
+    def tool_mmio_xrefs(self, args):
+        self._meta()
+        board_pins = {}
+        if self.hw is not None and getattr(self.hw, "path", ""):
+            try:
+                from . import mmio_db
+                nl = ((self.hw.model or {}).get("sch_netlist") or {}).get("nets") or []
+                for net in nl:
+                    nname = str(net.get("name") or "")
+                    if not nname:
+                        continue
+                    for p in net.get("pins") or []:
+                        periph, _bit = mmio_db.pin_to_gpio_periph(p.get("name") or "")
+                        if periph:
+                            lbl = f"{p.get('name')} -> {nname} ({p.get('designator')}.{p.get('pin')})"
+                            bucket = board_pins.setdefault(periph, [])
+                            if lbl not in bucket and len(bucket) < 16:
+                                bucket.append(lbl)
+            except Exception:
+                board_pins = {}
+        return self.static.call("mmio", {
+            "family": str(args.get("family") or ""),
+            "board_pins": board_pins,
+        })
 
     # ---------------- tools: editing ----------------
     def tool_rename_symbol(self, args):

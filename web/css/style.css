@@ -708,6 +708,114 @@ aside, section { background: var(--bg); min-width: 0; min-height: 0; }
 .mdlfind.ok { border-left-color: var(--green); }
 .mdlfind.ok .ft { color: var(--green); }
 .mdlbadge { display: inline-block; min-width: 40px; text-align: center; border-radius: 3px; padding: 0 4px; font-size: 10px; margin-right: 6px; flex: none; }
+
+/* ---------------- debugger delta & telescope ---------------- */
+.regrow { flex-wrap: wrap; align-items: baseline; }
+.regrow.changed { background: rgba(255, 184, 107, .12); border-left: 2px solid var(--orange); }
+.regrow.changed .rv { color: #ffcc80; font-weight: 600; }
+.regrow .rh {
+  width: 100%; padding-left: 56px; font-family: var(--mono); font-size: 10.4px;
+  color: #7fd6ff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* ---------------- static CFG flow graph ---------------- */
+.cfgwrap {
+  width: 100%; height: 100%; overflow: auto; background: #0b0f16;
+  position: relative; padding: 14px;
+}
+.cfgwrap svg { display: block; margin: 0 auto; }
+.cfgnode rect { fill: #121a26; stroke: #2b3c54; stroke-width: 1.2; rx: 6; }
+.cfgnode.entry rect { stroke: var(--green); stroke-width: 1.5; }
+.cfgnode:hover rect { stroke: var(--accent); }
+.cfgnode .cfghdr { fill: #8dc5ff; font-family: var(--mono); font-size: 11px; font-weight: 600; }
+.cfgnode .cfgins { fill: #cdd9e8; font-family: var(--mono); font-size: 11px; }
+.cfgnode .cfgaddr { fill: #697c96; font-family: var(--mono); font-size: 10.5px; }
+.cfgnode .cfgkw { fill: #ff9d76; font-weight: 600; }
+.cfgedge { fill: none; stroke-width: 1.45; opacity: .86; }
+.cfgedge.taken { stroke: #5cc98a; }
+.cfgedge.fall { stroke: #ff7b72; stroke-dasharray: 4 3; }
+.cfgedge.jmp { stroke: #5da8e8; }
+
+/* ---------------- cross-probe & actionable co-analysis ---------------- */
+.hwxprobe {
+  margin-top: 8px; padding-top: 7px; border-top: 1px dashed var(--line);
+  display: flex; flex-direction: column; gap: 5px;
+}
+.hwxprobe .xtitle { font-size: 10.8px; color: var(--cyan); font-weight: 600; }
+.hwxprobe .xbtns { display: flex; flex-wrap: wrap; gap: 4px; }
+.agaddr {
+  color: #7fd6ff; cursor: pointer; font-family: var(--mono);
+  border-bottom: 1px dotted rgba(127, 214, 255, .5);
+}
+.agaddr:hover { background: rgba(77, 163, 255, .18); color: #fff; }
+
+/* ---------------- companion docked agent drawer (Ctrl+J) ---------------- */
+#btnAgentDock.on, #btnModelFloat.on { color: var(--cyan); border-color: var(--cyan); background: rgba(93, 168, 232, .12); }
+body.agent-docked main {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) 420px;
+  gap: 0;
+}
+body.agent-docked #wsAgent {
+  display: flex !important;
+  flex-direction: column;
+  border-left: 1px solid var(--accent);
+  background: var(--bg);
+  min-width: 0; min-height: 0;
+  padding: 8px; gap: 8px;
+}
+body.agent-docked #wsAgent .agmain {
+  display: flex; flex-direction: column; gap: 8px; min-height: 0; flex: 1;
+}
+body.agent-docked #wsAgent .agchatcol { flex: 1; min-height: 220px; }
+body.agent-docked #wsAgent .agside {
+  flex: none; max-height: 36%; overflow: auto; width: auto;
+}
+body.agent-docked #wsAgent .agtoolscard,
+body.agent-docked #wsAgent #btnAgClearSessions { display: none; }
+body.agent-docked #wsAgent #btnAgDockClose { display: inline-flex !important; }
+
+/* ---------------- floating in-app model inspector window ---------------- */
+body.model-floating #wsModel {
+  display: flex !important;
+  position: fixed; right: 18px; bottom: 30px;
+  width: min(900px, calc(100vw - 36px));
+  height: min(650px, calc(100vh - 110px));
+  z-index: 190;
+  background: var(--bg);
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  box-shadow: 0 20px 64px rgba(0, 0, 0, .68);
+  padding: 10px;
+}
+body.model-floating #wsModel #btnMdlFloatClose { display: inline-flex !important; }
+
+/* ---------------- standalone native pop-out child window ---------------- */
+body[data-popup] #topbar,
+body[data-popup] #wsbar { display: none !important; }
+body[data-popup] main { height: calc(100vh - 24px); }
+body[data-popup="agent"] .workspace { display: none !important; }
+body[data-popup="agent"] #wsAgent {
+  display: flex !important; flex-direction: column; height: 100%; padding: 10px;
+}
+body[data-popup="agent"] #wsAgent #btnAgPopout { display: none; }
+body[data-popup="agent"] #wsAgent .agmain {
+  grid-template-columns: minmax(0, 1fr);
+  display: flex; flex-direction: column;
+}
+body[data-popup="agent"] #wsAgent .agchatcol { flex: 1; min-height: 260px; }
+body[data-popup="agent"] #wsAgent .agside { flex: none; max-height: 34%; overflow: auto; width: auto; }
+body[data-popup="agent"] #wsAgent .agtoolscard { display: none; }
+body[data-popup="model"] .workspace { display: none !important; }
+body[data-popup="model"] #wsModel {
+  display: flex !important; flex-direction: column; height: 100%; padding: 10px;
+}
+body[data-popup="model"] #wsModel #btnMdlPopout { display: none; }
+.popup-syncbar {
+  flex: none; padding: 5px 10px; border: 1px solid rgba(93, 168, 232, .35);
+  border-radius: 6px; background: rgba(20, 35, 48, .7);
+  font-size: 11.3px; color: #b9d8f4; display: flex; align-items: center; gap: 8px;
+}
 .mdlbadge.danger { color: var(--red); border: 1px solid rgba(255,123,114,.4); }
 .mdlbadge.warn { color: var(--orange); border: 1px solid rgba(255,184,107,.35); }
 .mdlbadge.external { color: var(--dim); border: 1px solid var(--line); }

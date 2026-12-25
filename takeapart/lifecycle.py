@@ -23,8 +23,34 @@ _job_handle = None
 _job_lock = threading.Lock()
 _tracked = set()
 _tracked_lock = threading.Lock()
+_k32 = None
+_k32_lock = threading.Lock()
 
 _OUT_RE = re.compile(r"^takeapart_out_(\d+)_\d+\.txt$")
+
+
+def _kernel32():
+    """模块级单次绑定 kernel32，避免高频调用重复 WinDLL 导致句柄/内存累积。"""
+    global _k32
+    if os.name != "nt":
+        return None
+    if _k32 is not None:
+        return _k32
+    with _k32_lock:
+        if _k32 is None:
+            import ctypes
+            from ctypes import wintypes
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k.OpenProcess.restype = wintypes.HANDLE
+            k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k.GetExitCodeProcess.restype = wintypes.BOOL
+            k.CloseHandle.argtypes = [wintypes.HANDLE]
+            k.CloseHandle.restype = wintypes.BOOL
+            k.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k.TerminateProcess.restype = wintypes.BOOL
+            _k32 = k
+    return _k32
 
 
 def install_job_object():
@@ -113,13 +139,9 @@ def is_pid_alive(pid):
         try:
             import ctypes
             from ctypes import wintypes
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenProcess.restype = wintypes.HANDLE
-            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            k32.GetExitCodeProcess.restype = wintypes.BOOL
-            k32.GetExitCodeProcess.argtypes = [
-                wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32 = _kernel32()
+            if k32 is None:
+                return False
             h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
             if not h:
                 return False
@@ -156,12 +178,12 @@ def kill_pid_tree(pid, timeout=4.0):
             pass
         if is_pid_alive(pid):
             try:
-                import ctypes
-                k32 = ctypes.windll.kernel32
-                h = k32.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
-                if h:
-                    k32.TerminateProcess(h, 1)
-                    k32.CloseHandle(h)
+                k32 = _kernel32()
+                if k32 is not None:
+                    h = k32.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+                    if h:
+                        k32.TerminateProcess(h, 1)
+                        k32.CloseHandle(h)
             except Exception:
                 pass
         deadline = time.time() + min(2.0, timeout)

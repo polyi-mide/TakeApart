@@ -77,8 +77,12 @@ def test_tool_cache(td):
     assert all(len(v) <= TOOL_CACHE_ENTRY_CHARS for v in agent._tool_cache.values())
     agent.forget_static()
     assert not agent._tool_cache and agent._tool_cache_chars == 0 and not agent._cache
+    agent._model_data = {"path": "x", "tensors": [1] * 10}
+    agent._cache_put("model_info", {}, "cached")
+    agent.forget_model()
+    assert agent._model_data is None and not agent._tool_cache
     print(f"[2] tool cache bounded: {cached} entries / "
-          f"{TOOL_CACHE_CHARS // (1024 * 1024)} MiB budget; huge results skipped")
+          f"{TOOL_CACHE_CHARS // (1024 * 1024)} MiB budget; huge results skipped; model data released")
 
 
 def test_events(td):
@@ -112,7 +116,8 @@ def test_jvm_heap_policy(td):
     assert fmt_heap(4 * g) == "4g"
     assert pick_heap(0, 0, ram=16 * g) == "4g"
     assert pick_heap(64 * 1024 ** 2, 0, ram=16 * g) == "6400m"   # >16 MB 大文件放宽到 40%
-    assert pick_heap(0, 0, ram=32 * g) == "8g"                    # 上限 8 GB
+    assert pick_heap(0, 0, ram=32 * g) == "4g"                    # 小文件默认封顶 4 GB
+    assert pick_heap(64 * 1024 ** 2, 0, ram=32 * g) == "8g"       # 大文件仍可到 8 GB 上限
     assert pick_heap(0, 5, ram=16 * g) == "8g"
     assert pick_heap(0, 0, ram=16 * g, env_value="3g") == "3g"    # 环境变量覆盖
     assert pick_heap(0, 1, ram=16 * g, env_value="3g") == "4608m"
@@ -160,6 +165,40 @@ def test_jvm_heap_policy(td):
     except RuntimeError:
         assert other.kills == 0
     print("[4b] JVM heap policy + OOM retry: 4g -> 6g -> 8g cap, hint on exhaustion")
+
+    class Alive:
+        def poll(self):
+            return None
+
+    class SwitchEngine(StaticEngine):
+        def __init__(self):
+            super().__init__(Path(td))
+
+    sw = SwitchEngine()
+    assert sw._should_reset_worker("a.bin") is False  # 尚无 worker
+    sw._proc = Alive()
+    sw.meta = {"path": "a.bin"}
+    assert sw._should_reset_worker("a.bin") is False  # 同一路径复用热 JVM
+    assert sw._should_reset_worker("b.bin") is True   # 切换目标必须结束旧 worker
+    sw.meta = None
+    sw.file_path = "a.bin"
+    assert sw._should_reset_worker("b.bin") is True
+    print("[4c] static target switch resets Ghidra worker (same file reuses warm JVM)")
+
+
+def test_chunked_firmware_scan(td):
+    """固件快速扫描按 8MB 分块读取：跨块边界的签名也能命中，峰值内存不再随窗口线性增长。"""
+    from takeapart import firmware
+    p = Path(td) / "chunked.bin"
+    pos = firmware._SCAN_CHUNK - 4
+    with open(p, "wb") as f:
+        f.truncate(pos + 64)
+        f.seek(pos)
+        f.write(b"PK\x03\x04" + b"\x00" * 60)
+    res = firmware.scan_firmware(str(p))
+    assert any(h["kind"] == "zip" and h["offset"] == pos for h in res["hits"]), res["hits"]
+    assert res["scanned"] == pos + 64 and not res["truncated"], (res["scanned"], res["truncated"])
+    print(f"[4c] chunked firmware scan: boundary hit @ {hex(pos)}, entropy {res['entropy']}")
 
 
 # ----------------------------- 2. 服务浸泡 -----------------------------
@@ -308,6 +347,7 @@ def main():
         test_events(td)
         test_gdb_stale_results()
         test_jvm_heap_policy(td)
+        test_chunked_firmware_scan(td)
     test_server_soak()
     print("MEMORY SMOKE: PASS")
 

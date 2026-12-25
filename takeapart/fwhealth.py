@@ -4,11 +4,23 @@
 """
 
 import json
+import math
 import os
 import re
 import struct
 
 from pathlib import Path
+
+_AI_MODEL_SUFFIX = {
+    ".rknn": "Rockchip RKNN 模型",
+    ".tflite": "TensorFlow Lite 模型",
+    ".onnx": "ONNX 计算图模型",
+    ".gguf": "GGUF 大语言模型",
+    ".ggml": "GGML 模型",
+    ".safetensors": "Safetensors 权重",
+    ".ncnn": "ncnn 端侧模型",
+    ".pdmodel": "Paddle 模型",
+}
 
 MAX_FILES = 8000
 MAX_ELF_LIST = 400
@@ -166,13 +178,36 @@ def _openssl_hints(v):
     return []
 
 
+def _shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    n = len(s)
+    counts = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+_CRED_NOISE_WORDS = {
+    "none", "null", "true", "false", "yes", "no", "enable", "enabled", "disable",
+    "disabled", "default", "optional", "required", "string", "number", "integer",
+    "boolean", "object", "passwd", "password", "secret", "token", "apikey",
+    "api_key", "access_key", "unknown", "undefined", "localhost",
+}
+
+
 def _cred_skip(val):
     vl = val.lower()
+    if vl in _CRED_NOISE_WORDS:
+        return True
     if vl.startswith(("$", "%", "{", "<", "http", "/", ".")):
         return True
-    if any(x in vl for x in ("xxxx", "****", "your_", "your-", "placeholder", "example", "$(")):
+    if any(x in vl for x in ("xxxx", "****", "your_", "your-", "placeholder", "example", "$(", "${")):
         return True
-    if set(vl) <= set("*"):
+    if set(vl) <= set("*") or len(set(vl)) <= 1:
+        return True
+    # 形如 password_file / secret_key_path / token_length 的代码标识符，熵偏低且带下划线纯小写字母
+    if re.fullmatch(r"[a-z]+(?:_[a-z]+)+", val) and _shannon_entropy(val) < 3.4:
         return True
     return False
 
@@ -218,6 +253,7 @@ def analyze_rootfs(root: str, reveal: bool = False):
         findings.append({"level": level, "title": title, "path": path, "detail": detail})
 
     elfs = []
+    ai_models = []
     versions = {"busybox": set(), "openssl": set(), "openssh": set()}
     startup = []
     login_users = []
@@ -283,6 +319,17 @@ def analyze_rootfs(root: str, reveal: bool = False):
                          or name_low.startswith("rc") or name_low in ("init", "linuxrc"))
             total_files += 1
             total_bytes += size
+
+            if suffix in _AI_MODEL_SUFFIX and len(ai_models) < 32:
+                ai_models.append({
+                    "path": rel,
+                    "full_path": str(full),
+                    "format": suffix.lstrip("."),
+                    "label": _AI_MODEL_SUFFIX[suffix],
+                    "size": size,
+                })
+                add("info", f"发现端侧 AI 模型文件（{_AI_MODEL_SUFFIX[suffix]}）: {rel}", rel,
+                    f"大小 {size / 1024:.1f} KB；可在模型分析小窗检视输入/输出张量、元数据与关联推理算子")
 
             try:
                 with full.open("rb") as f:
@@ -491,6 +538,7 @@ def analyze_rootfs(root: str, reveal: bool = False):
         "versions": {k: sorted(v) for k, v in versions.items()},
         "elfs": elfs,
         "elf_summary": elf_summary,
+        "ai_models": ai_models,
         "permissions": {
             "suid": suid[:200],
             "sgid": sgid[:200],
@@ -575,6 +623,10 @@ def format_report(r):
         "",
         "== 启动脚本 ==",
     ]
+    if r.get("ai_models"):
+        lines += ["", "== 端侧 AI 模型文件 =="]
+        for m in r["ai_models"]:
+            lines.append(f"  {m['path']} ({m['label']}, {m['size'] / 1024:.1f} KB)")
     if r["startup_scripts"]:
         lines += ["  " + s for s in r["startup_scripts"]]
     else:

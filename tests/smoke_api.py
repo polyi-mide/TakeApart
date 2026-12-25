@@ -236,10 +236,16 @@ def run_all():
         except OSError:
             pass
 
-    print("[10] fs browse")
+    print("[10] fs browse + cross-window UI sync")
     fs = req("GET", "/api/fs?path=" + urllib.parse.quote(str(ROOT / "samples")))
     assert any(f["name"] == "keygenme.exe" for f in fs["files"])
     print("    files:", [f["name"] for f in fs["files"]][:6])
+    req("POST", "/api/ui/context", {"ws": "static", "addr": hex(verify_ea), "hw_comp": "U1"})
+    uctx = req("GET", "/api/ui/sync?since_cmd=0")
+    assert uctx["context"]["addr"] == hex(verify_ea) and uctx["context"]["hw_comp"] == "U1", uctx
+    req("POST", "/api/ui/command", {"action": "goto_addr", "payload": {"addr": hex(main_ea)}})
+    uctx2 = req("GET", "/api/ui/sync?since_cmd=0")
+    assert any(c["action"] == "goto_addr" for c in uctx2["commands"]), uctx2
     print("API SMOKE: PASS")
 
 

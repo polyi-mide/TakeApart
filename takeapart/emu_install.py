@@ -178,13 +178,21 @@ def _download(url, dest, expected_sha, on_progress=None, timeout=120):
     os.replace(part, dest)
 
 
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _fetch_pkg(pkg, index, total, force=False):
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     dest = CACHE_DIR / pkg["filename"]
     sha = pkg["sha256"].lower()
     if dest.is_file() and not force:
         try:
-            if hashlib.sha256(dest.read_bytes()).hexdigest() == sha:
+            if _file_sha256(dest) == sha:
                 return dest
         except OSError:
             pass
@@ -266,7 +274,7 @@ def _load_zstandard(progress):
         pass
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     whl = CACHE_DIR / ZSTD_WHEEL["filename"]
-    if not whl.is_file() or hashlib.sha256(whl.read_bytes()).hexdigest() != ZSTD_WHEEL["sha256"]:
+    if not whl.is_file() or _file_sha256(whl) != ZSTD_WHEEL["sha256"]:
         progress("下载解压组件 zstandard wheel…")
         _download(ZSTD_WHEEL["url"], whl, ZSTD_WHEEL["sha256"])
     target = CACHE_DIR / "zstandard-wheel"

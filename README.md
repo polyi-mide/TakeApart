@@ -7,13 +7,13 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
 **完全自包含 + 全开源**：Ghidra、JDK、GDB、Python、全部依赖都在项目内 `vendor/`，双击根目录的 **`TakeApart.exe`**（或 `start.bat`）直接弹出程序窗口（首次缺少运行环境会自动初始化）。不依赖本机安装的 Ghidra / JDK / GDB / Python，项目目录整体挪到任何位置（含中文路径）都能直接跑。
 
 - 界面形态：**原生 Windows 窗口**（pywebview + WebView2 外壳，窗口标题栏 = 程序本身，无地址栏/标签页），经典逆向工具的三栏布局，**所有菜单与选项均为中文**
-- **六个顶层工作区**（窗口顶部切换）：`静态分析` / `动态调试` / `固件分析` / `硬件分析` / `模型分析` / `分析助手`，各自独立布局，互不挤占
+- **六个顶层工作区 + 双伴随小窗**：顶栏切换 `静态分析` / `动态调试` / `固件分析` / `硬件分析` / `模型分析` / `分析助手`；同时**「分析助手」（`Ctrl+J` 右侧抽屉）与「模型分析」（浮动检视小窗）均支持在任意工作区旁伴随打开或弹出为独立原生子窗口**，并实时同步当前选中的函数地址、板图器件/网络与固件上下文
 - **设备工程**：顶栏「工程」把同一台设备的板图、固件、解包根目录、分析目标与笔记存成一个 `data/projects/<id>.json`；选中工程即可把路径填入硬件 / 固件 / 静态工作区（只记录路径，不复制或上传文件，也不改原文件）
-- 静态引擎：**Ghidra 12.2 + PyGhidra**，用 Ghidra 自带反编译器，**全架构反编译随包携带**（x86/x64、ARM/ARM64、MIPS、PowerPC、RISC-V，以及 Ghidra 支持的其他处理器）；Ghidra 与 JDK 在首次运行前由脚本从官方源下载
-- 动态引擎：内置 **GDB/MI**（MinGW-w64 gdb 调试 PE；WSL/远程 gdbserver 调试 ELF）
-- 固件引擎：多格式特征扫描与提取、raw 镜像按架构载入、Cortex-M 向量表自动取入口；裸 MIPS/PPC/RISC-V 直接按 Ghidra 语言描述符载入（位宽/端序由语言确定）后即可反编译
-- 硬件引擎：离线解析 Altium `.SchDoc` / `.PcbDoc` / `.PcbLib` / `.PrjPcb`（自带 OLE 复合文档与记录流解析，不需要安装 Altium Designer），输出图层 / 网络 / 元件 / 图元统计与 SVG 视图；「接口」页按网络名与丝印识别 UART / JTAG / SWD / SPI / BOOT 调试总线（列出焊盘位号、坐标、层）、给出 MCU / Flash 候选与固件载入参考架构，并可导出 BOM CSV；原理图可提取真实网表（含 PrjPcb 多页层次连接），「审查」页按规则做硬件安全审查（调试口暴露、BOOT/复位配置、外部 Flash、ESD 防护、USB-C CC、电源去耦、电源冲突、I2C 上拉、悬空引脚、明文凭据）并导出 Markdown 报告
-- 模型引擎：离线解析 GGUF/GGML、safetensors、ONNX、PyTorch/pickle、TFLite、RKNN、ncnn、HDF5、NPY/NPZ、Paddle、CoreML，含张量清单、危险 pickle 审计、字符串与十六进制查看
+- 静态引擎：**Ghidra 12.2 + PyGhidra**，用 Ghidra 自带反编译器，**全架构反编译随包携带**（x86/x64、ARM/ARM64、MIPS、PowerPC、RISC-V RV32/RV64，以及 Ghidra 支持的其他处理器）；支持**基本块控制流图（CFG）**、前进/后退跳转历史栈（`Alt+←/→`）、全架构汇编高亮，以及裸机 MCU **SRAM / 外设 MMIO 内存段与寄存器符号自动挂载**
+- 动态引擎：内置 **GDB/MI**（MinGW-w64 gdb 调试 PE；WSL/远程 gdbserver 调试 ELF），支持单步寄存器变化高亮、`EFLAGS`/`CPSR` 标志位解码与寄存器指针自动解引用（Telescope 字符串/模块偏移预览）
+- 固件引擎：多格式特征扫描与提取、结构化二进制 **FDT/DTB 设备树解析**（提取 `model` / `compatible` / `stdout-path` / MTD 分区 / I2C 从机地址）、raw 镜像按架构载入、Cortex-M 向量表与 MMIO 字面量池自动扫描；根文件系统体检支持熵值降噪凭据检测与端侧 AI 模型（`.rknn`/`.tflite`/`.onnx`/`.gguf` 等）自动发现并一键送入模型小窗
+- 硬件引擎：离线解析 Altium `.SchDoc` / `.PcbDoc` / `.PcbLib` / `.PrjPcb`（自带 OLE 复合文档与记录流解析，不需要安装 Altium Designer），支持 **PrjPcb 多页原理图与 PCB 视图切换**、**原理图 ↔ PCB 跨图双向交叉定位（Cross-Probing）**、**Altium Signal Harness 信号线束**跨页网表求解、核心板 B2B 主控推断，以及经串联电阻/磁珠/电平转换芯片的一跳（1-hop）外露可达性追踪与硬件安全审查
+- 模型引擎：离线解析 GGUF/GGML、safetensors、ONNX、PyTorch/pickle、TFLite、RKNN、ncnn、HDF5、NPY/NPZ、Paddle、CoreML，含张量清单、危险 pickle 审计、字符串与十六进制查看，支持主工作区与浮动/独立小窗双模式
 - 运行时：内置嵌入式 Python 3.12 + FastAPI / uvicorn / capstone + pywebview / pythonnet（依赖由初始化脚本自动装入 `vendor\`，无需手动 pip 安装）
 - 只监听 `127.0.0.1`，本机使用；关闭窗口即退出并清理调试子进程
 
@@ -74,10 +74,10 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
 - **静态↔运行时地址偏移（DELTA）自动计算**：反汇编里选中一行按“断点”/F9，自动换算运行时地址；`同步指令` 把当前 PC 跳回静态视图
 - **stdin 文件重定向**：交互式程序（如 `samples/keygenme.exe`）也能喂输入
 - 远程调试：`target remote host:port`（pwn / gdbserver / WSL 场景）
-- **固件模拟接入（qemu-user）**：动态调试页「固件模拟」面板自动检测本机 `qemu-arm` / `qemu-mipsel` / `qemu-aarch64` 等（`PATH` 或 `vendor/qemu/`），选择解包目录里的 ELF 后一键 `qemu-* -g <端口>` 启动并「连接并运行」，复用现有远程调试链路。**Windows 没有官方 qemu-user 构建**，面板把缺失的 qemu-user 标为可选组件（灰色中性提示，不报红）：可自备第三方 `qemu-*.exe` 放进 `vendor/qemu/` 或加入 PATH，或在 WSL/Linux 里运行 `qemu-*-static -g <端口>` 后用「远程目标」接入。ARM/MIPS/ARM64 远程调试需要 `gdb-multiarch`：面板提供「安装 gdb-multiarch」一键安装（从 MSYS2 官方仓库多镜像下载固定版本、校验 SHA-256，只解出 exe 与所需 DLL 到 `vendor/gdb/multiarch/`，不改系统环境；脚本 `scripts/fetch-emu.ps1` 等价），检测到后自动优先用于调试
+- **固件模拟接入（qemu-user）**：动态调试页「固件模拟」面板自动检测本机 `qemu-arm` / `qemu-mipsel` / `qemu-aarch64` 等（`PATH` 或 `vendor/qemu/`），选择解包目录里的 ELF 后一键 `qemu-* -g <端口>` 启动并「连接并运行」，复用现有远程调试链路。**Windows 没有官方 qemu-user 构建**，面板把缺失的 qemu-user 标为可选组件（灰色中性提示，不报红）：可自备第三方 `qemu-*.exe` 放进 `vendor/qemu/` 或加入 PATH，或在 WSL/Linux 里运行 `qemu-*-static -g <端口>` 后用「远程目标」接入。ARM/MIPS/ARM64 远程调试需要 `gdb-multiarch`：面板提供「安装 gdb-multiarch」一键安装（从 MSYS2 官方仓库多镜像下载固定版本、校验 SHA-256，只解出 exe 与所需 DLL 到 `vendor/gdb/multiarch/`，不改系统环境；脚本 `scripts/fetch-emu.ps1` 等价）；本地 x86/x64 目标仍用内置 `gdb.exe`（`gdb-multiarch` 在 Windows 上调试本地 PE 会停不到 main），远程/非 x86 目标自动切到 `gdb-multiarch`
 
 **硬件 / 原理图**
-- 离线解析 Altium `.SchDoc` / `.PcbDoc` / `.PcbLib` / `.PrjPcb`：PCB 图层 / 走线 / 焊盘 / 覆铜 / 丝印、原理图元件 / 引脚 / 导线 / 标签，输出 SVG 视图与 BOM CSV；「接口」页按网络名与丝印识别 UART / JTAG / SWD / SPI / BOOT 调试总线、MCU / Flash 候选与固件载入参考架构，并附**芯片档案**（内核 / 建议 Ghidra 架构 / 裸镜像基址 / 调试口 / qemu 架构，覆盖 STM32 / GD32 / AT32 / ESP32 / ESP8266 / NRF / RP2040 / LPC / SAMD / CH32 / MT76xx / RK / i.MX 等）与 **Flash 容量解码**（W25Q / GD25 / MX25L / S25FL / N25Q / SST25 等 SPI NOR、Micron NAND、eMMC）
+- 离线解析 Altium `.SchDoc` / `.PcbDoc` / `.PcbLib` / `.PrjPcb`：PCB 图层 / 走线 / 焊盘 / 覆铜 / 丝印、原理图元件 / 引脚 / 导线 / 标签，输出 SVG 视图与 BOM CSV；「接口」页按网络名与丝印识别 UART / JTAG / SWD / SPI / I2C / BOOT 调试总线（标注是否引到连接器/测试点）、以太网 PHY / Wi-Fi 蓝牙 / 蜂窝 / CAN / RS-485 / USB 转串口 / EEPROM / 安全芯片等接口器件、MCU / Flash 候选与固件载入参考架构，并附**芯片档案**（内核 / 建议 Ghidra 架构 / 裸镜像基址 / 调试口 / qemu 架构，覆盖 STM32 / GD32 / AT32 / ESP32 / ESP8266 / NRF / RP2040 / LPC / SAMD / CH32 / MT76xx / RK / i.MX 等）与 **Flash 容量解码**（W25Q / GD25 / MX25L / S25FL / N25Q / SST25 等 SPI NOR、Micron NAND、eMMC）
 - **PCB 丝印/装配文字**：按 `Texts6` 的真实位置居中渲染（字高按 Altium 笔画字宽换算），把导出文件里 0/180、90/270 的同方向文字统一成可读方向，多行文字按行拆分，`.Designator` / `.Comment` 特殊字符串解析为实际位号/型号；遵循元件 `NAMEON` / `COMMENTON` 开关，默认隐藏 Altium 中本就不显示的注释与被关闭的位号（工具栏「隐藏标注」可一键显示全部），不再在元件中心重复叠加位号。文字带深色描边，点击文字可选中对应元件
 - **原理图连通性（网表）**：按几何坐标用并查集把导线端点 / T 型连接、引脚连接点、网络标号、电源端口、端口、跨页连接器与 Sheet Entry 连成真实网表；`PrjPcb` 多页支持 Sheet Symbol Entry ↔ 子图同名 Port 的层次连接、电源端口全局同名、平坦设计（无 Sheet Symbol）网络标号跨页同名；多页同名局部网络自动加后缀区分。状态栏与「网络」页显示每个网络的连接引脚数，`hw_nets` 返回引脚清单
 - **原理图安全审查**（硬件页「审查」页签、`/api/hw/audit`、`/api/hw/audit.md`、助手工具 `hw_audit`）：基于网表与器件命名做规则式硬件安全审查，输出带严重度（高危/中危/低危/提示）、置信度、证据（网络/引脚/元件/页）与修复建议的发现项，可点击证据定位到原理图元件/网络，并导出 Markdown 报告。覆盖规则：
@@ -89,7 +89,12 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
   - **总线与连接性**：I2C 总线缺上拉、IC 未连接引脚汇总
   - **敏感信息**：原理图文本 / 参数里的明文口令、PSK、Token、密钥（界面与报告自动打码，占位符不报）
 - **已知限制**：审查是规则式静态分析，不做电路仿真或实测，不能替代硬件安全测试；器件角色依赖位号前缀 + `Comment`/型号 + 网络名，低置信度项需结合芯片手册与 PCB 实测复核；模拟电路、时序、信号完整性、EMC 不在检查范围内；PCB 文件本身不做审查（请打开 `.SchDoc` 或 `.PrjPcb`）
-- **软硬联动**（硬件页「联动」页签、`/api/hw/cross`、`/api/hw/cross.md`、助手工具 `cross_analyze`）：把当前板卡与固件文件、解包根目录放在一起分析——按板上 MCU 档案给出静态载入参数（Ghidra 架构 / 基址 / 入口），一键「按此参数载入固件到静态分析」；在固件前 4 MB 中扫描与板上 MCU / Flash 一致的型号字符串（给出偏移、编码与上下文，板上无型号时给出芯片家族与 `U-Boot` / `BusyBox` / `ESP-IDF` 等框架线索）；核对固件大小与板上 Flash 容量是否放得下；合并原理图安全审查与固件体检发现，并输出跨域联合风险（调试/串口暴露 + 固件 telnetd / 空口令 / 免密 shell、硬编码凭据 + 调试口、固件超出 Flash 容量、Flash 总线暴露等），支持导出 Markdown 报告。结果按板卡 + 固件 + 目录时间戳缓存，全部只读离线
+- **软硬联动 / 从硬件找软件漏洞**（硬件页「联动」页签、`/api/hw/cross`、`/api/hw/cross.md`、助手工具 `cross_analyze` / `hw_threat`）：把当前板卡与固件文件、解包根目录放在一起分析——
+  - **硬件攻击面**：按网络名/丝印识别 UART / SWD / JTAG / SPI / I2C / 启动配置引脚并标注是否引到连接器或测试点；识别 MCU / Flash 档案与容量、以太网 PHY、Wi-Fi/蓝牙、蜂窝、CAN、RS-485、USB 转串口桥、EEPROM、安全芯片、看门狗/复位监控、NFC/RFID、GNSS、传感器（IMU/环境/磁力计）、继电器/电机驱动、PMIC，以及连接器/测试点数量。
+  - **固件证据**：从固件前 4 MB 与解包目录的启动脚本、配置、DTB 中提取串口控制台 / getty、`bootargs` / `console=`、DTB `compatible` / `model`、网络/下载服务、弱配置（`ro.secure=0`、`telnetd`、免密 shell 等）、安全启动 / 签名校验 / 读出保护 / 升级线索，以及看门狗（`/dev/watchdog`、`watchdogd`、`IWDG`/`WWDG`、`HAL_IWDG`、`esp_task_wdt`、`wdt_*`、`timeout-sec`、`nowayout` 等）、认证锁定（`lockout`、`max_attempts`、`failed_attempts` 等）、防拆/擦除（`tamper`、`zeroize`、`wipe`）、时间/RTC、EEPROM、启动/下载（`fastboot`、`dfu`、`maskrom`、`esptool`、`bootcmd` 等）、工业总线（SocketCAN/CANopen/Modbus/RS-485）、NFC/RFID（MIFARE/NFC/PN532 等）、蜂窝（`AT+...`/IMSI/SMS/QMI）、GNSS（NMEA/UBX/GPRMC）、传感器（MPU6050/BMI160/LSM6DS 等）、执行器（relay/motor/PWM/ULN2003 等）、PMIC/欠压、VBAT 备份域、键盘（keypad/key_row 等）线索，并核对固件 ELF 架构与板上 MCU/SoC 是否一致。
+  - **硬件威胁假设（含看门狗）**：从板上器件与网络推断固件必须/可能实现的机制，输出按严重度排序的攻击假设与验证步骤——看门狗（逆向 patch 喂狗、外部喂狗/断开 WDI、复位清除认证计数爆破、阻塞喂狗 DoS、隐藏喂狗、内部/软件看门狗）；启动引脚进入 ROM/USB/UART 下载；外露 Flash 离线读写/回滚；外露 UART 控制台/bootloader；USB DFU/Fastboot/ADB/CDC；CAN/RS-485 报文重放/注入；NFC/RFID 读卡/嗅探/克隆/密钥爆破；蜂窝模块 AT 命令注入/短信/OTA；GNSS 位置时间欺骗/NMEA 注入；传感器总线嗅探/读数伪造；执行器/继电器强制动作与安全影响；键盘 PIN 爆破/GPIO 注入；PMIC 电压毛刺故障注入；VBAT 备份域密钥/计数/防拆状态残留或清除；OTP/eFuse/安全启动/读出保护绕过；RTC 时间篡改；防拆开关旁路；安全芯片总线嗅探/重放；EEPROM 篡改/回滚；调试保护绕过。每条包含硬件依据、软件推断、技术（逆向/爆破/物理/故障注入/DoS/协议等）、前提、步骤、影响与证据；假设按「软硬两侧都有证据 > 仅硬件 > 仅固件」排序并标注证据配对，网络名（如 NFC/GPS/KEY_ROW/VBAT/EFUSE）在缺少器件型号时也能触发识别。性能上把 24 类证据词表合并为单次正则扫描（4 MB 固件证据提取约减半）。
+  - **软硬对应与联合风险**：逐条列出「硬件接口 ↔ 固件证据 ↔ 结论」，并给出跨域风险——UART/SWD/JTAG 外露 + 串口控制台 / 弱登录 / 硬编码凭据、网络接口 + 网络服务、USB + ADB/Fastboot/DFU 或 USB 转串口控制台、启动脚外露 + 下载/升级入口、Flash 总线外露 + 无签名校验、安全芯片 + 明文凭据、外露 I2C/SPI + EEPROM + 凭据、固件架构不匹配、固件超出 Flash 容量、看门狗可被逆向/外部喂狗绕过、看门狗网络外露、硬件有看门狗但固件无线索、复位清除认证计数等；附「建议下一步」排查步骤。
+  - **载入与报告**：按板上 MCU 档案给出静态载入参数（Ghidra 架构 / 基址 / 入口），一键「按此参数载入固件到静态分析」；固件中匹配到的芯片型号字符串给出偏移/编码/上下文，板上无型号时给出芯片家族与 `U-Boot` / `BusyBox` / `ESP-IDF` 等框架线索；核对固件大小与 Flash 容量；合并原理图审查与固件体检发现，支持导出 Markdown 报告（含「硬件威胁假设（含看门狗）」章节）。结果按板卡 + 固件 + 目录时间戳缓存，全部只读离线；威胁假设仅作授权测试线索，需示波器/逻辑分析仪/调试器实测确认
 
 **固件 / IoT**
 - 顶栏「固件扫描」：对 `.bin/.img/升级包` 一键扫描，识别 gzip / xz / bzip2 / zstd / lz4 / SquashFS / cramfs / JFFS2 / UBI / cpio / tar / ext / FAT / uImage / DTB / Android boot / TRX / ELF / PE，并给出偏移、大小、熵；重复扫描同一文件直接复用缓存结果（文件变化自动失效）
@@ -113,7 +118,7 @@ Ghidra 式**静态反汇编** + GDB 式**动态调试** + **固件/IoT 分析**�
 
 **分析助手（自研 agent，不是套壳）**
 - **自建工具循环**：模型先规划 → 调工具 → 读结果 → 再规划，直到给出结论或达到步数上限（默认 16，可调 1–40）；系统提示要求每条结论附地址/数据证据，禁止编造
-- **47 个工具直连现有引擎**：`recon` 总体侦察、函数列表（可过滤）、Ghidra 反编译、反汇编、伪 C、交叉引用、调用关系、字符串搜索、导入/段、十六进制读取、字节搜索、**ROP gadget 扫描**（x86/x64/ARM/ARM64/MIPS/RISC-V/PPC，按可执行段字节模式，返回静态地址）；调试侧：状态、表达式求值、读内存、断点、运行、继续、单步、写内存；编辑侧：重命名、注释、字节补丁、保存报告；固件侧：`fw_scan`、`fw_deep`、`fw_health`、`fw_diff`（两个解包目录的版本差分）；硬件侧：`hw_*`（含 `hw_debug` 调试接口/焊盘/MCU/Flash 识别、`hw_audit` 原理图安全审查、`cross_analyze` 板卡+固件+解包目录软硬联动）；模型侧：`model_*`；MCP 侧：`mcp_status` / `mcp_tools` / `mcp_call`
+- **48 个工具直连现有引擎**：`recon` 总体侦察、函数列表（可过滤）、Ghidra 反编译、反汇编、伪 C、交叉引用、调用关系、字符串搜索、导入/段、十六进制读取、字节搜索、**ROP gadget 扫描**（x86/x64/ARM/ARM64/MIPS/RISC-V/PPC，按可执行段字节模式，返回静态地址）；调试侧：状态、表达式求值、读内存、断点、运行、继续、单步、写内存；编辑侧：重命名、注释、字节补丁、保存报告；固件侧：`fw_scan`、`fw_deep`、`fw_health`、`fw_diff`（两个解包目录的版本差分）；硬件侧：`hw_*`（含 `hw_debug` 调试接口/焊盘/MCU/Flash 识别、`hw_audit` 原理图安全审查、`cross_analyze` 板卡+固件+解包目录软硬联动、`hw_threat` 看门狗等硬件威胁假设）；模型侧：`model_*`；MCP 侧：`mcp_status` / `mcp_tools` / `mcp_call`
 - **只读工具缓存与并行**：确定性只读工具（反编译、字符串、固件扫描/体检/差分、硬件/模型查询）按「目标 + 参数 + 文件时间戳 + 状态代数」缓存结果，重复调用直接复用并标记 `cached`；换目标、写操作或重新打开文件后缓存自动失效。模型同一轮给出多个本地只读调用时用线程池并行执行（最多 4 个），工具记录仍按原顺序落盘
 - **写操作二次确认**（Claude Code 风格）：补丁 / 内存写 / 断点 / 运行 / 重命名默认进入右侧“待确认操作”卡片；卡片**始终显示原始参数 JSON（以此为准）**，模型生成的中文说明只作参考，允许或拒绝后助手才继续，拒绝会留一条“已拒绝”工具记录。关闭写操作确认需要在界面弹窗二次确认（接口要求 `ack_disable_guard=true`），避免被一句话“把确认关掉”绕过。审批卡会写明原因（写操作 / 表达式含赋值或函数调用 / 路径不在已授权目录内 / 展开明文凭据）；`dbg_eval` 的只读表达式直接执行，含赋值、自增减、函数调用的表达式一律先确认
 - **大脑可切换**：默认 OpenAI 兼容 API（预填 DeepSeek：`https://api.deepseek.com/v1` + `deepseek-chat`，只需粘贴 key）；预置**本机 Ollama**（`http://127.0.0.1:11434/v1`）与**本机 LM Studio**（`http://127.0.0.1:1234/v1`）选项，连本机回环地址时 API Key 可留空，不用自己维护推理运行时；也可选**本地内置小模型**（llama.cpp + Qwen2.5-0.5B-Instruct，约 0.5GB，纯 CPU、离线，常驻内存约 0.7GB）；大脑设置里可先点「测试连接」用表单当前配置做一次最小请求（不保存、不回显 key）；也支持命令行大脑（把提示通过 stdin 交给 Codex/Claude CLI，按 `{"thought","tool","args"}` JSON 协议解析；命令按 argv 拆分直接执行，不经过 shell）；mock 仅用于测试
@@ -177,9 +182,9 @@ vendor/
 ## 资源占用与退出释放
 
 - **退出即清理**：主进程启动时把自己挂进 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）。正常关闭窗口 / Ctrl+C 会先走限时收尾（并行停掉分析助手、本地模型、GDB 与被调目标、MCP、调试反编译、Ghidra worker，总上限约 9 秒）；即使进程崩溃或被任务管理器强杀，Job 句柄关闭时内核也会把全部子进程（Ghidra worker + JVM、gdb 与调试目标、llama-server、MCP 的 node 进程树、Edge 窗口、conhost）一并结束，不需要手动清进程。
-- **JVM 堆自适应与 OOM 重试**：静态分析 worker 的 JVM 堆按物理内存与文件大小自动选择（默认 max(2 GB, 25% 物理内存)，>16 MB 的大文件放宽到 40%，上限 min(50% 物理内存, 8 GB)）；自动分析遇到 `OutOfMemoryError: Java heap space` 时会重启 worker、把堆放大 1.5 倍（最多 2 次，封顶 8 GB）后自动重试，仍不够才报错并提示用环境变量 `TAKEAPART_JVM_XMX`（如 `8g`）覆盖。
+- **JVM 堆自适应与 OOM 重试**：静态分析 worker 的 JVM 堆按物理内存与文件大小自动选择（小文件默认 max(2 GB, 25% 物理内存) 且封顶 4 GB；>16 MB 的大文件放宽到 max(4 GB, 40% 物理内存)，总上限 min(50% 物理内存, 8 GB)）；自动分析遇到 `OutOfMemoryError: Java heap space` 时会重启 worker、把堆放大 1.5 倍（最多 2 次，封顶 8 GB）后自动重试，成功后恢复默认堆；仍不够才报错并提示用环境变量 `TAKEAPART_JVM_XMX`（如 `8g`）覆盖。JVM 启用 G1 空闲归还参数（`MaxHeapFreeRatio=30` / `G1PeriodicGCInterval=60000` / `-ShrinkHeapInSteps`），关闭目标后立即回收；静态分析页顶栏提供「关闭目标」按钮，关闭静态目标会直接结束 Ghidra worker，释放 JVM 占用的内存；切换到不同静态目标时也会先结束旧 worker（同一路径重开仍复用热 JVM），避免 Ghidra 原生内存/元空间随反复打开持续累积。
 - **临时文件与工程目录**：stdin 调试的临时输出文件、GDB 的临时副本在会话结束/退出时删除；`data/db/projects/p<pid>_*` 在关闭工程、worker 退出或服务退出时删除；上次异常退出遗留的 `takeapart_out_*` 和死进程工程目录会在下次启动/下次打开样本时自动清理。
-- **长时间运行的内存边界**：界面每 900ms 轮询状态，相关数据结构都有硬上限——会话消息 160 条（按用户消息整轮丢弃）、事件流 400 条、工具结果缓存 12MiB（单条超过 2MiB 不缓存）、对话区最多 300 个 DOM 节点；关闭静态目标会同时释放助手的函数/字符串中间缓存。API Key 的 DPAPI 调用只绑定一次，不会随轮询反复创建 DLL/结构体对象。
+- **长时间运行的内存边界**：界面每 900ms 轮询状态，相关数据结构都有硬上限——会话消息 160 条（按用户消息整轮丢弃）、事件流 400 条、工具结果缓存 12MiB（单条超过 2MiB 不缓存）、对话区最多 300 个 DOM 节点；关闭静态目标会同时释放助手的函数/字符串中间缓存，关闭模型会丢弃完整解析结果。固件快速扫描按 8MB 分块读取（跨块签名仍能命中，512MB 窗口不再整段读入内存），压缩流提取流式解压到文件，补丁副本流式复制，均避免整文件载入。API Key 的 DPAPI、进程/模块枚举、GDB 辅助调用与内存查询的 WinDLL/结构体只在模块级绑定一次，不会随轮询反复创建。
 - **内存回归**：`tests/smoke_memory.py` 先验证上述上限，再自起服务做 120 轮 × 9 个接口的轮询浸泡 + 反复固件扫描，RSS 增长超过阈值即失败；CI 会跑这项（Windows）。
 
 ## stdin 重定向是怎么做的（重要）
@@ -227,6 +232,7 @@ TakeApart/
 │  ├─ hwaudit.py          # 原理图安全审查：基于网表与器件命名的规则引擎 + Markdown 报告
 │  ├─ chipdb.py           # 芯片档案：MCU 内核/Ghidra 架构/基址/调试口 + Flash 容量解码
 │  ├─ cross.py            # 软硬联动：板卡 + 固件 + 解包目录联合分析、联合风险与 Markdown 报告
+│  ├─ hwthreat.py         # 硬件威胁假设：看门狗/复位/认证爆破/防拆/RTC/安全芯片/EEPROM 攻击假设
 │  ├─ modelfmt.py         # AI 模型结构解析与安全审计（GGUF/safetensors/ONNX/pickle…）
 │  ├─ mcp_client.py       # MCP 客户端（REA 等外部逆向桥，路径全部相对化）
 │  ├─ projects.py         # 设备工程存储（板图/固件/解包目录/目标/笔记的 JSON，原子写入）

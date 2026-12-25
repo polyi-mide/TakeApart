@@ -31,7 +31,9 @@ BASE_DIR = Path(os.environ.get("TAKEAPART_ROOT") or Path(__file__).absolute().pa
 LANG_MAP = {
     "arm:armv7-m": "ARM:LE:32:Cortex",
     "arm:armv7m": "ARM:LE:32:Cortex",
+    "arm:armv8-m": "ARM:LE:32:Cortex",
     "arm:armv7": "ARM:LE:32:v7",
+    "arm:armv5t": "ARM:LE:32:v5t",
     "arm:armv8-a": "AARCH64:LE:64:v8A",
     "arm:armv8a": "AARCH64:LE:64:v8A",
     "arm64": "AARCH64:LE:64:v8A",
@@ -43,6 +45,8 @@ LANG_MAP = {
     "ppc": "PowerPC:BE:32:default",
     "powerpc": "PowerPC:BE:32:default",
     "ppc64": "PowerPC:BE:64:default",
+    "riscv32": "RISCV:LE:32:RV32GC",
+    "rv32": "RISCV:LE:32:RV32GC",
     "riscv": "RISCV:LE:64:RV64GC",
     "riscv64": "RISCV:LE:64:RV64GC",
     "rv64": "RISCV:LE:64:RV64GC",
@@ -222,6 +226,12 @@ class Worker:
             xmx = str(xmx_hint or os.environ.get("TAKEAPART_JVM_XMX") or "2g").strip()
             if xmx and not any(str(a).lower().startswith("-xmx") for a in launcher.vm_args):
                 launcher.add_vmargs(f"-Xmx{xmx}")
+            # 让 G1 在关闭目标/空闲后把不再使用的堆归还给系统，避免反复打开文件后
+            # 已提交堆一路涨到 -Xmx 并常驻（表现为「内存泄漏」）
+            for flag in ("-XX:+UseG1GC", "-XX:MinHeapFreeRatio=10", "-XX:MaxHeapFreeRatio=30",
+                         "-XX:G1PeriodicGCInterval=60000", "-XX:-ShrinkHeapInSteps"):
+                if not any(str(a).lower() == flag.lower() for a in launcher.vm_args):
+                    launcher.add_vmargs(flag)
             launcher.start()
         except Exception as e:
             self._jvm_error = f"Ghidra 内核启动失败: {e}"
@@ -339,7 +349,17 @@ class Worker:
             except Exception:
                 pass
 
+    @staticmethod
+    def _java_gc():
+        """关闭目标后立即回收 Ghidra 在 JVM 堆里的临时对象，配合 MaxHeapFreeRatio 归还内存。"""
+        try:
+            from java.lang import System
+            System.gc()
+        except Exception:
+            pass
+
     def _close_program(self, save=True):
+        had = self.project is not None or self.program is not None
         self._drop_decomp()
         self.entry_hint = 0
         if save and self.project is not None and self.program is not None:
@@ -358,6 +378,8 @@ class Worker:
         if self.project_dir is not None:
             shutil.rmtree(self.project_dir, ignore_errors=True)
             self.project_dir = None
+        if had:
+            self._java_gc()
 
     def cmd_open(self, args):
         path = args.get("path") or ""
@@ -439,6 +461,14 @@ class Worker:
 
         if want_entry:
             self._mark_entry(want_entry)
+
+        # 裸机固件：在自动分析前挂载未初始化 SRAM 段与 volatile 外设 MMIO 段并注入寄存器符号，
+        # 让反编译器保留 volatile 外设轮询循环并直接显示 IWDG_KR / USART1_DR 等语义名
+        if raw:
+            try:
+                self._setup_raw_mmio(program, proc, lang_id, want_base)
+            except Exception:
+                pass
 
         from pyghidra import analyze
         try:
@@ -528,7 +558,7 @@ class Worker:
         if low.startswith("x86:"):
             return "metapc"
         if low.startswith("riscv"):
-            return "riscv64"
+            return "riscv32" if ":32:" in low else "riscv64"
         try:
             proc = str(self.program.getLanguage().getProcessor().toString())
         except Exception:
@@ -1506,14 +1536,29 @@ class Worker:
                     src = ""
             if not src or not os.path.isfile(src):
                 raise RuntimeError("找不到原始输入文件，无法生成补丁副本")
-            with open(src, "rb") as fh:
-                blob = bytearray(fh.read())
-            if off + len(data) > len(blob):
+            src_size = os.path.getsize(src)
+            if off + len(data) > src_size:
                 raise RuntimeError("文件偏移越界，补丁未应用")
-            blob[off:off + len(data)] = data
             out = src + ".patched"
-            with open(out, "wb") as fh:
-                fh.write(blob)
+            # 流式复制原文件并在目标偏移写入补丁，避免把大固件整文件读进内存
+            try:
+                with open(src, "rb") as fi, open(out, "wb") as fo:
+                    left = off
+                    while left > 0:
+                        chunk = fi.read(min(1 << 20, left))
+                        if not chunk:
+                            raise RuntimeError("读取原始文件失败")
+                        fo.write(chunk)
+                        left -= len(chunk)
+                    fo.write(data)
+                    fi.seek(off + len(data))
+                    shutil.copyfileobj(fi, fo, 1 << 20)
+            except Exception:
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
+                raise
             result["file"] = out
             result["offset"] = off
         try:
@@ -1553,6 +1598,95 @@ class Worker:
             except Exception:
                 pass
         return out
+
+    def _setup_raw_mmio(self, program, proc, lang_id, base):
+        sys.path.insert(0, str(BASE_DIR))
+        from takeapart import mmio_db
+        prof = mmio_db.profile_for(proc, lang_id, base)
+        if not prof:
+            return
+        from ghidra.program.model.symbol import SourceType
+        from ghidra.program.model.listing import CodeUnit
+        mem = program.getMemory()
+        st = program.getSymbolTable()
+        listing = program.getListing()
+        with self._tx("mmio map"):
+            for rname, rstart, rsize, r_r, r_w, r_x, is_vol in prof["regions"]:
+                try:
+                    a0 = self._addr(rstart)
+                    a1 = self._addr(rstart + rsize - 1)
+                    if mem.contains(a0) or mem.contains(a1):
+                        continue
+                    blk = mem.createUninitializedBlock(rname, a0, int(rsize), False)
+                    blk.setRead(bool(r_r))
+                    blk.setWrite(bool(r_w))
+                    blk.setExecute(bool(r_x))
+                    blk.setVolatile(bool(is_vol))
+                except Exception:
+                    continue
+            for raddr, sym_name, periph, _cat, desc in prof["regs"]:
+                try:
+                    addr = self._addr(raddr)
+                    if not mem.contains(addr):
+                        continue
+                    st.createLabel(addr, sym_name, SourceType.IMPORTED)
+                    if desc:
+                        cu = listing.getCodeUnitAt(addr)
+                        if cu is not None:
+                            cu.setComment(CodeUnit.EOL_COMMENT, f"[{periph}] {desc}")
+                except Exception:
+                    continue
+
+    def cmd_mmio(self, args):
+        """查询当前静态目标中对外设 MMIO 寄存器的交叉引用（软硬联动精确定位喂狗/串口/GPIO 函数）。"""
+        program = self._require()
+        sys.path.insert(0, str(BASE_DIR))
+        from takeapart import mmio_db
+        hint = str(args.get("family") or self.requested_proc or "")
+        base = int(program.getImageBase().getOffset())
+        prof = mmio_db.profile_for(hint, self.lang_id, base)
+        if not prof:
+            return {"supported": False, "family": "", "items": []}
+        board_pins = args.get("board_pins") or {}  # {"GPIOA": ["PA9 -> UART1_TX"], ...}
+        rm = program.getReferenceManager()
+        fm = program.getFunctionManager()
+        items = []
+        for raddr, sym_name, periph, cat, desc in prof["regs"]:
+            try:
+                addr = self._addr(raddr)
+                it = rm.getReferencesTo(addr)
+            except Exception:
+                continue
+            funcs = []
+            seen_f = set()
+            ref_count = 0
+            while it.hasNext() and ref_count < 64:
+                ref = it.next()
+                ref_count += 1
+                try:
+                    from_ea = int(ref.getFromAddress().getOffset())
+                    fn = fm.getFunctionContaining(ref.getFromAddress())
+                    fea = int(fn.getEntryPoint().getOffset()) if fn is not None else from_ea
+                    fname = str(fn.getName()) if fn is not None else f"0x{from_ea:x}"
+                except Exception:
+                    continue
+                if fea not in seen_f:
+                    seen_f.add(fea)
+                    funcs.append({"ea": fea, "name": fname, "site": from_ea})
+            if not funcs:
+                continue
+            items.append({
+                "mmio": raddr,
+                "mmio_hex": f"0x{raddr:08x}",
+                "register": sym_name,
+                "peripheral": periph,
+                "category": cat,
+                "desc": desc,
+                "board_nets": list(board_pins.get(periph) or [])[:6],
+                "functions": funcs[:12],
+                "ref_count": ref_count,
+            })
+        return {"supported": True, "family": prof["family"], "items": items}
 
     def cmd_quit(self, args):
         self._close_program(save=False)
@@ -1610,6 +1744,7 @@ def main():
         "names": worker.cmd_names,
         "func_rel": worker.cmd_func_rel,
         "patch": worker.cmd_patch,
+        "mmio": worker.cmd_mmio,
         "quit": worker.cmd_quit,
     })
 

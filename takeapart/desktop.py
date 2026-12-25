@@ -234,10 +234,66 @@ def open_fallback_window(url):
     ])
 
 
-def run_window(url):
+class DesktopApi:
+    """暴露给前端 window.pywebview.api 的多窗口桥：支持弹出独立的分析助手小窗与模型检视小窗。"""
+
+    def __init__(self, base_url: str, token: str):
+        self._base = base_url.rstrip("/")
+        self._token = token
+        self._children = {}
+
+    def open_popup(self, kind: str, target_path: str = ""):
+        import urllib.parse
+        import webview
+        kind = str(kind or "").strip().lower()
+        if kind not in ("agent", "model"):
+            return {"ok": False, "error": "unsupported popup kind"}
+        existing = self._children.get(kind)
+        if existing is not None:
+            try:
+                if kind == "model" and target_path:
+                    qs = urllib.parse.urlencode({"popup": "model", "token": self._token, "path": target_path})
+                    existing.load_url(f"{self._base}/?{qs}")
+                existing.restore()
+                existing.show()
+                return {"ok": True, "reused": True}
+            except Exception:
+                self._children.pop(kind, None)
+        params = {"popup": kind, "token": self._token}
+        if target_path:
+            params["path"] = str(target_path)
+        url = f"{self._base}/?{urllib.parse.urlencode(params)}"
+        if kind == "agent":
+            title, w, h, min_sz = "TakeApart · 分析助手小窗", 540, 820, (400, 520)
+        else:
+            title, w, h, min_sz = "TakeApart · 模型分析小窗", 960, 720, (680, 500)
+        child = webview.create_window(
+            title, url, width=w, height=h, min_size=min_sz,
+            text_select=True, zoomable=False, background_color="#0e1117",
+            js_api=self,
+        )
+        self._children[kind] = child
+
+        def _on_closed(k=kind):
+            self._children.pop(k, None)
+
+        child.events.closed += _on_closed
+        return {"ok": True, "reused": False}
+
+    def close_children(self):
+        for child in list(self._children.values()):
+            try:
+                child.destroy()
+            except Exception:
+                pass
+        self._children.clear()
+
+
+def run_window(url, base_url="", token=""):
     try:
         import webview
         geo = _window_geometry()
+        api_bridge = DesktopApi(base_url or url.split("/?", 1)[0], token)
         win = webview.create_window(
             APP_TITLE, url,
             width=geo["width"], height=geo["height"],
@@ -245,8 +301,14 @@ def run_window(url):
             min_size=(1200, 760),
             text_select=True, zoomable=False,
             background_color="#0e1117",
+            js_api=api_bridge,
         )
-        win.events.closing += lambda: _save_window_geometry(win)
+
+        def _on_main_closing():
+            _save_window_geometry(win)
+            api_bridge.close_children()
+
+        win.events.closing += _on_main_closing
         webview.start(debug=bool(os.environ.get("TAKEAPART_WEBVIEW_DEBUG")))
         return True
     except Exception:
@@ -274,7 +336,7 @@ def main():
         if not wait_ready(base, token):
             _msgbox("本地服务启动失败，详情见 data\\desktop.log", error=True)
             return 1
-        if not run_window(url):
+        if not run_window(url, base, token):
             proc = open_fallback_window(url)
             if proc is None:
                 _msgbox("无法创建程序窗口（缺少 WebView2/Edge）。\n"

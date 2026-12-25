@@ -164,15 +164,7 @@ def _load_settings():
     if (not cmd) or (("\\" in cmd or "/" in cmd) and not os.path.exists(cmd)):
         defaults["gdb_cmd"] = _detect_gdb()
     else:
-        # 配置里存的还是内置 x86_64 版 gdb.exe 时，若已安装 gdb-multiarch 则自动升级
-        multi = _find_gdb_multiarch()
-        bundled = str(BASE / "vendor" / "gdb" / "gdb.exe")
-        try:
-            same_bundled = (multi and os.path.normcase(os.path.realpath(cmd))
-                            == os.path.normcase(os.path.realpath(bundled)))
-        except OSError:
-            same_bundled = False
-        defaults["gdb_cmd"] = multi if same_bundled else cmd
+        defaults["gdb_cmd"] = cmd
     _settings_cache["key"] = key
     _settings_cache["cfg"] = copy.deepcopy(defaults)
     return defaults
@@ -238,16 +230,40 @@ def _find_gdb_multiarch():
 
 
 def _detect_gdb():
-    # 用户把 gdb-multiarch 放进 vendor/gdb（或一键安装到 vendor/gdb/multiarch）时优先用它
-    # （可调 ARM/MIPS/PPC 等固件 ELF）
-    multi = _find_gdb_multiarch()
-    if multi:
-        return multi
+    # 默认优先内置 x86_64 版 gdb.exe；跨架构/远程目标在 debug_load 里按 arch/remote 切到 gdb-multiarch
     vendor = BASE / "vendor" / "gdb" / "gdb.exe"
     if vendor.is_file():
         return str(vendor)
+    multi = _find_gdb_multiarch()
+    if multi:
+        return multi
     found = shutil.which("gdb")
     return found or "gdb"
+
+
+def _gdb_for_target(cmd, arch="", remote=""):
+    """本地原生 x86/x64 目标优先用内置 gdb.exe；远程或非 x86 目标优先用 gdb-multiarch。
+
+    gdb-multiarch 在 Windows 上调试本地 PE 时停不到 main（会停在加载器），因此不能无条件替换。
+    """
+    cmd = cmd or _detect_gdb()
+    multi = _find_gdb_multiarch()
+    bundled = BASE / "vendor" / "gdb" / "gdb.exe"
+    a = str(arch or "").lower()
+    native = (not a) or ("x86" in a) or ("amd64" in a) or ("i386" in a)
+    if multi and (remote or not native):
+        return multi
+    if bundled.is_file():
+        if not cmd:
+            return str(bundled)
+        try:
+            same_multi = (multi and os.path.normcase(os.path.realpath(cmd))
+                          == os.path.normcase(os.path.realpath(multi)))
+        except OSError:
+            same_multi = False
+        if same_multi:
+            return str(bundled)
+    return cmd
 
 
 def _save_settings(cfg):
@@ -506,35 +522,66 @@ class FwStringsReq(BaseModel):
     max: int = 3000
 
 
-def _list_processes():
+_win_toolhelp = None
+_win_toolhelp_lock = threading.Lock()
+
+
+def _toolhelp():
+    """模块级单次绑定 Toolhelp32（进程/模块枚举），避免每次请求重复 WinDLL 与结构体定义。"""
+    global _win_toolhelp
     if os.name != "nt":
+        return None
+    if _win_toolhelp is not None:
+        return _win_toolhelp
+    with _win_toolhelp_lock:
+        if _win_toolhelp is not None:
+            return _win_toolhelp
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        class MODULEENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("th32ModuleID", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD), ("GlblcntUsage", wintypes.DWORD),
+                ("ProccntUsage", wintypes.DWORD), ("modBaseAddr", ctypes.POINTER(ctypes.c_byte)),
+                ("modBaseSize", wintypes.DWORD), ("hModule", wintypes.HMODULE),
+                ("szModule", wintypes.WCHAR * 256), ("szExePath", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Module32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
+        k32.Module32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        _win_toolhelp = (ctypes, wintypes, k32, PROCESSENTRY32W, MODULEENTRY32W,
+                         wintypes.HANDLE(-1).value)
+    return _win_toolhelp
+
+
+def _list_processes():
+    th = _toolhelp()
+    if th is None:
         return []
-    import ctypes
-    from ctypes import wintypes
-
-    class PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
-            ("th32DefaultHeapID", ctypes.c_size_t),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", ctypes.c_long),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", wintypes.WCHAR * 260),
-        ]
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-
+    ctypes, wintypes, k32, PROCESSENTRY32W, _mod, invalid = th
     snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
-    if not snap or snap == wintypes.HANDLE(-1).value:
+    if not snap or snap == invalid:
         return []
     procs = []
     entry = PROCESSENTRY32W()
@@ -551,24 +598,12 @@ def _list_processes():
 
 
 def _module_base(pid, name):
-    if os.name != "nt":
+    th = _toolhelp()
+    if th is None:
         return None
-    import ctypes
-    from ctypes import wintypes
-
-    class MODULEENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD), ("th32ModuleID", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD), ("GlblcntUsage", wintypes.DWORD),
-            ("ProccntUsage", wintypes.DWORD), ("modBaseAddr", ctypes.POINTER(ctypes.c_byte)),
-            ("modBaseSize", wintypes.DWORD), ("hModule", wintypes.HMODULE),
-            ("szModule", wintypes.WCHAR * 256), ("szExePath", wintypes.WCHAR * 260),
-        ]
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    ctypes, wintypes, k32, _pe, MODULEENTRY32W, invalid = th
     snap = k32.CreateToolhelp32Snapshot(0x00000008 | 0x00000010, int(pid))
-    if not snap or snap == wintypes.HANDLE(-1).value:
+    if not snap or snap == invalid:
         return None
     me = MODULEENTRY32W()
     me.dwSize = ctypes.sizeof(MODULEENTRY32W)
@@ -868,6 +903,13 @@ def model_open(req: ModelOpenReq):
     return data
 
 
+@app.post("/api/model/close")
+def model_close():
+    _model_cache.clear()
+    agent.forget_model()
+    return {"closed": True}
+
+
 @app.get("/api/model/probe")
 def model_probe(path: str = ""):
     p = _require_file(path)
@@ -940,6 +982,7 @@ def model_edit(req: ModelEditReq):
             pass
         raise HTTPException(status_code=400, detail=f"编辑失败: {e}")
     _model_cache.clear()
+    agent.forget_model()
     report = modelfmt.selftest(out, src)
     return {"ok": True, "out_path": out, "stats": stats, "selftest": report}
 
@@ -957,6 +1000,7 @@ def model_patch(req: ModelPatchReq):
             pass
         raise HTTPException(status_code=400, detail=f"补丁失败: {e}")
     _model_cache.clear()
+    agent.forget_model()
     report = modelfmt.selftest(out, src)
     return {"ok": True, "out_path": out, "stats": stats, "selftest": report}
 
@@ -1141,16 +1185,42 @@ def static_close():
     if static.busy():
         raise HTTPException(status_code=409, detail="静态引擎正在分析，请稍候")
     try:
-        if static.alive() and static.meta:
-            static.call("close", {"save": False})
+        # 直接结束 Ghidra worker：JVM 堆一旦提交不会很快归还系统，
+        # 关闭目标后整棵 worker 退出可立即释放数百 MB~数 GB 内存。
+        static.shutdown(timeout=1.5)
     except Exception:
-        pass
+        static.force_kill()
     finally:
         static.meta = None
         static.file_path = None
+        static.job = {"state": "idle"}
         agent.forget_static()
         _reset_delta()
     return {"closed": True}
+
+
+@app.get("/api/static/mmio")
+def static_mmio(family: str = ""):
+    if not static.meta:
+        raise HTTPException(status_code=400, detail="尚未打开静态分析目标")
+    board_pins = {}
+    try:
+        from . import mmio_db
+        nl = ((hw.model or {}).get("sch_netlist") or {}).get("nets") or []
+        for net in nl:
+            nname = str(net.get("name") or "")
+            if not nname:
+                continue
+            for p in net.get("pins") or []:
+                periph, bit = mmio_db.pin_to_gpio_periph(p.get("name") or "")
+                if periph:
+                    lbl = f"{p.get('name')} -> {nname} ({p.get('designator')}.{p.get('pin')})"
+                    bucket = board_pins.setdefault(periph, [])
+                    if lbl not in bucket and len(bucket) < 16:
+                        bucket.append(lbl)
+    except Exception:
+        board_pins = {}
+    return _guard(static.call, "mmio", {"family": family, "board_pins": board_pins})
 
 
 @app.post("/api/static/save")
@@ -1372,12 +1442,14 @@ def debug_state(force: int = 0):
 @app.post("/api/debug/load")
 def debug_load(req: LoadReq):
     cfg = _load_settings()
-    # 启动哪个 GDB 只由设置页决定（且服务端校验必须是 gdb 可执行文件），请求体不能指定
-    gdb_cmd = cfg.get("gdb_cmd") or _detect_gdb()
+    # 启动哪个 GDB 只由设置页决定（且服务端校验必须是 gdb 可执行文件），请求体不能指定；
+    # 本地 x86/x64 用内置 gdb.exe，远程/跨架构目标按 arch/remote 切 gdb-multiarch。
     path = os.path.abspath(req.path.strip())
     if not path or not os.path.exists(path):
         raise HTTPException(status_code=404, detail=f"文件不存在: {req.path}")
     arch = req.arch or _arch_from_meta(static.meta)
+    remote = req.remote or cfg.get("remote", "")
+    gdb_cmd = _gdb_for_target(cfg.get("gdb_cmd") or _detect_gdb(), arch, remote)
     _reset_delta()
     try:
         if gdb.active and getattr(gdb, "last_cmd", None) not in (None, gdb_cmd):
@@ -1558,6 +1630,11 @@ def debug_stop():
         return gdb.stop_session()
     finally:
         _reset_delta()
+        # 动态反编译可能为另一个目标起过私有 Ghidra worker，调试结束时一并释放
+        try:
+            dbg_decomp.shutdown()
+        except Exception:
+            pass
 
 
 # ----------------------------- emulator (qemu-user) -----------------------------
@@ -1607,6 +1684,26 @@ class HwOpenReq(BaseModel):
 class HwCrossReq(BaseModel):
     firmware: str = ""
     rootfs: str = ""
+
+
+class HwViewReq(BaseModel):
+    view: str
+
+
+@app.post("/api/hw/view")
+def hw_view(req: HwViewReq):
+    try:
+        return hw.select_view(req.view)
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/hw/locate")
+def hw_locate(designator: str = "", net: str = ""):
+    try:
+        return hw.locate(designator=designator, net=net)
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/hw/open")
@@ -1748,6 +1845,12 @@ class AgentChatReq(BaseModel):
     addr: str = ""
     func: str = ""
     view: str = ""
+    ws: str = ""
+    hw_comp: str = ""
+    hw_net: str = ""
+    hw_view: str = ""
+    fw_path: str = ""
+    fw_dir: str = ""
 
 
 class AgentConfigReq(BaseModel):
@@ -1851,7 +1954,11 @@ def agent_test(req: AgentTestReq):
 @app.post("/api/agent/chat")
 def agent_chat(req: AgentChatReq):
     try:
-        return agent.chat(req.text, {"addr": req.addr, "func": req.func, "view": req.view})
+        return agent.chat(req.text, {
+            "addr": req.addr, "func": req.func, "view": req.view,
+            "ws": req.ws, "hw_comp": req.hw_comp, "hw_net": req.hw_net,
+            "hw_view": req.hw_view, "fw_path": req.fw_path, "fw_dir": req.fw_dir,
+        })
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1943,3 +2050,66 @@ def projects_delete(pid: str):
         return projects.delete(pid)
     except RuntimeError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+# ----------------------------- multi-window UI sync bus -----------------------------
+
+_ui_bus_lock = threading.Lock()
+_UI_BUS = {
+    "ctx_seq": 0,
+    "context": {},
+    "cmd_seq": 0,
+    "commands": [],
+}
+
+
+class UiContextReq(BaseModel):
+    ws: str = ""
+    addr: str = ""
+    func: str = ""
+    view: str = ""
+    hw_comp: str = ""
+    hw_net: str = ""
+    hw_view: str = ""
+    fw_path: str = ""
+    fw_dir: str = ""
+    model_path: str = ""
+
+
+class UiCommandReq(BaseModel):
+    action: str
+    payload: dict = {}
+
+
+@app.get("/api/ui/sync")
+def ui_sync_get(since_cmd: int = 0):
+    with _ui_bus_lock:
+        cmds = [c for c in _UI_BUS["commands"] if c["seq"] > int(since_cmd)]
+        return {
+            "ctx_seq": _UI_BUS["ctx_seq"],
+            "context": dict(_UI_BUS["context"]),
+            "cmd_seq": _UI_BUS["cmd_seq"],
+            "commands": cmds,
+        }
+
+
+@app.post("/api/ui/context")
+def ui_context_set(req: UiContextReq):
+    with _ui_bus_lock:
+        _UI_BUS["ctx_seq"] += 1
+        _UI_BUS["context"] = req.model_dump()
+        return {"ctx_seq": _UI_BUS["ctx_seq"]}
+
+
+@app.post("/api/ui/command")
+def ui_command_push(req: UiCommandReq):
+    act = str(req.action or "").strip()
+    if not act:
+        raise HTTPException(status_code=400, detail="缺少 action")
+    with _ui_bus_lock:
+        _UI_BUS["cmd_seq"] += 1
+        item = {"seq": _UI_BUS["cmd_seq"], "action": act, "payload": dict(req.payload or {})}
+        _UI_BUS["commands"].append(item)
+        if len(_UI_BUS["commands"]) > 40:
+            _UI_BUS["commands"] = _UI_BUS["commands"][-40:]
+        return item

@@ -7,7 +7,10 @@
 
 import re
 
-from .hardware import _FLASH_HINTS, _MCU_HINTS, _STRONG_SIGNALS, _match_bus
+from .hardware import (
+    _FLASH_HINTS, _MCU_HINTS, _STRONG_SIGNALS,
+    _is_som_b2b_comp, _match_bus,
+)
 
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 SEV_LABEL = {"high": "高危", "medium": "中危", "low": "低危", "info": "提示"}
@@ -33,7 +36,20 @@ _RE_ESD = re.compile(
     r"(TVS|ESD|PESD|USBLC|SRV05|SM712|RCLAMP|TPD|NUP|SMAJ|SMBJ|SMCJ|P6KE|SP0503|"
     r"SP3012|SP3003|ESD5|ESD9|ESDA|DVIULC|WE-TVS|PRTR|BAT54S|AOZ8|CDSOT|TCLAMP|ESDAL)", re.I)
 _RE_PD_CTRL = re.compile(
-    r"(TCPC|TYPEC|TYPE-?C|FUSB|CYPD|STUSB|HUSB|CH224|IP2721|WT663|LDR|CH543|CMS|USB_?PD|PD_?CTRL)", re.I)
+    r"(TCPC|TYPEC|TYPE-?C|FUSB|CYPD|STUSB|HUSB|CH224|IP2721|WT663|LDR|CH543|CMS|USB_?PD|PD_?CTRL|TUSB320|WUSB3801)", re.I)
+_RE_MAGNETICS = re.compile(
+    r"(SG24\d+|H5007|H1102|H1198|HX1188|HX5008|HR9111|G24\d+|PULSE|ETHERNET_|LAN[-_]?XFMR|MAGJACK|TRANSFORMER)", re.I)
+_RE_LEVEL_SHIFTER = re.compile(
+    r"(UM320[48]|TXS010[248]|TXB010[468]|PCA9306|LSF010[1248]|RS010[248]|74AVC|74LVC\d+T)", re.I)
+_NON_CONN_PREFIX = {
+    "U", "IC", "N", "MCU", "CPU", "SOC", "DSP", "FPGA", "CPLD",
+    "Q", "VT", "MOS", "D", "ZD", "TVS", "ESD", "LED",
+    "R", "RN", "RP", "VR", "RES", "C", "EC", "CP", "TC", "CAP",
+    "L", "FB", "FL", "IND", "BEAD", "Y", "X", "XTAL", "OSC",
+    "M", "MH", "FID", "F", "FU", "T", "TR", "K", "RLY",
+}
+_NON_EXT_CONN_BLOB = re.compile(
+    r"(ANT[-_]?MHF|IPEX|U\.FL|CR1220|CR2032|CON[_-]?BATTERY|BATTERY[-_ ]?\d+MM)", re.I)
 
 _PIN_POWER_RE = re.compile(
     r"^(VDD|VCC|VDDA|VDDIO|AVDD|DVDD|VDDD|VDDCORE|AVCC|DVCC|VCCA|VCCIO|VCCINT|VDDINT|"
@@ -111,12 +127,29 @@ def _blob(c):
 
 
 def _is_connector(c):
+    if not c or _is_som_b2b_comp(c):
+        return False
     p = _prefix(c.get("designator"))
-    if p in ("J", "CN", "CON", "P", "H", "XS", "JP", "CONN", "HEADER", "SOCKET", "PLUG", "JK"):
+    if p in _NON_CONN_PREFIX:
+        return False
+    blob = _blob(c)
+    if _NON_EXT_CONN_BLOB.search(blob):
+        return False
+    if p in ("J", "CN", "CON", "P", "H", "XS", "JP", "CONN", "HEADER", "SOCKET", "PLUG", "JK", "USB", "FPC"):
         return True
-    return any(k in _blob(c) for k in (
-        "HEADER", "CONN", "HDR", "USB", "RJ45", "TYPE-C", "TYPEC", "JACK", "TERMINAL",
+    return any(k in blob for k in (
+        "HEADER", "CONN", "HDR", "RJ45", "JACK", "TERMINAL",
         "SOCKET", "PLUG", "排针", "排母", "连接器", "接口"))
+
+
+def _is_magnetics(c):
+    p = _prefix(c.get("designator"))
+    b = _blob(c)
+    return p in ("T", "TR") or bool(_RE_MAGNETICS.search(b))
+
+
+def _is_level_shifter(c):
+    return _is_ic(c) and bool(_RE_LEVEL_SHIFTER.search(_blob(c)))
 
 
 def _is_testpoint(c):
@@ -259,9 +292,40 @@ def _build_ctx(model):
             pin_net[(des, pn)] = net
             comp_nets.setdefault(des, []).append(
                 {"pin": pn, "name": str(p.get("name") or ""), "net": net})
+    # 1-hop 串联无源器件（串阻/磁珠/0Ω）与电平转换缓冲图：穿透 R/FB/UM3204/TXS0104 追踪信号是否真正通向外部连接器或已有防护
+    net_hops = {}  # id(net) -> [(other_net, via_comp_dict, kind)]
+    for des, items in comp_nets.items():
+        c = comps.get(des) or {}
+        distinct = []
+        seen_n = set()
+        for it in items:
+            n = it["net"]
+            if n is None or id(n) in seen_n or _net_is_gnd(n) or _net_is_power(n):
+                continue
+            seen_n.add(id(n))
+            distinct.append(n)
+        if (_is_resistor(c) or _is_ferrite(c)) and len(distinct) == 2 and len(items) == 2:
+            a, b = distinct
+            kind = "resistor" if _is_resistor(c) else "ferrite"
+            net_hops.setdefault(id(a), []).append((b, c, kind))
+            net_hops.setdefault(id(b), []).append((a, c, kind))
+        elif _is_level_shifter(c) and 2 <= len(distinct) <= 20:
+            # 电平转换芯片（如 UM3204Q / TXS0104）：同名主干或 Ai<->Bi 引脚对向关联
+            by_chan = {}
+            for it in items:
+                n = it["net"]
+                if n is None or _net_is_gnd(n) or _net_is_power(n):
+                    continue
+                m = re.match(r"^[ABIO_]*?(\d+)[ABIO_]*$", _norm_pin(it["name"]))
+                if m:
+                    by_chan.setdefault(m.group(1), []).append(n)
+            for ch_nets in by_chan.values():
+                if len(ch_nets) == 2 and id(ch_nets[0]) != id(ch_nets[1]):
+                    net_hops.setdefault(id(ch_nets[0]), []).append((ch_nets[1], c, "level_shifter"))
+                    net_hops.setdefault(id(ch_nets[1]), []).append((ch_nets[0], c, "level_shifter"))
     return {"model": model, "nl": nl, "nets": nets, "comps": comps,
             "net_comps": net_comps, "comp_nets": comp_nets, "pin_net": pin_net,
-            "texts": model.get("sch_texts") or []}
+            "net_hops": net_hops, "texts": model.get("sch_texts") or []}
 
 
 def _comp(ctx, des):
@@ -329,6 +393,28 @@ def _comp_sheets(c):
     return [s for s in str((c or {}).get("sheet") or "").split(",") if s]
 
 
+def _reachable_external(ctx, net):
+    """返回直连或经 1-hop 串阻/磁珠/电平转换可达的外部连接器与测试点，以及路径上是否有防护。"""
+    comps_on = _net_comps(ctx, net)
+    conns = [(c, "") for c in comps_on if _is_connector(c)]
+    tps = [(c, "") for c in comps_on if _is_testpoint(c)]
+    protected = any(_is_esd(c) or _is_resistor(c) or _is_ferrite(c) for c in comps_on)
+    seen_c = {c["designator"] for c, _ in conns}
+    seen_t = {c["designator"] for c, _ in tps}
+    for other, via_c, kind in ctx.get("net_hops", {}).get(id(net), ()):
+        ocomps = _net_comps(ctx, other)
+        if kind in ("resistor", "ferrite") or any(_is_esd(x) or _is_resistor(x) or _is_ferrite(x) for x in ocomps):
+            protected = True
+        for oc in ocomps:
+            if _is_connector(oc) and oc["designator"] not in seen_c:
+                seen_c.add(oc["designator"])
+                conns.append((oc, via_c["designator"]))
+            elif _is_testpoint(oc) and oc["designator"] not in seen_t:
+                seen_t.add(oc["designator"])
+                tps.append((oc, via_c["designator"]))
+    return conns, tps, protected
+
+
 # ----------------------------- 规则实现 -----------------------------
 def _rule_debug(ctx, out):
     conn_groups, tp_groups = {}, {}
@@ -344,39 +430,45 @@ def _rule_debug(ctx, out):
         if bus not in ("SWD", "JTAG", "UART", "BOOT"):
             continue
         strong = any(s in _STRONG_SIGNALS for s in signals)
-        comps_on = _net_comps(ctx, net)
-        conns = [c for c in comps_on if _is_connector(c)]
-        tps = [c for c in comps_on if _is_testpoint(c)]
+        conns, tps, _prot = _reachable_external(ctx, net)
         if not conns and not tps:
             continue
         pins_here = [_pin_label(p) for p in net.get("pins") or [] if p.get("designator")]
         for table, items in ((conn_groups, conns), (tp_groups, tps)):
-            for c in items:
+            for c, via_des in items:
                 key = (bus, c["designator"])
                 g = table.setdefault(key, {"bus": bus, "signals": set(), "nets": [], "pins": [],
-                                           "comps": [], "sheets": [], "strong": False})
+                                           "comps": [], "via": [], "sheets": [], "strong": False})
                 g["signals"].update(signals)
                 if net.get("name") not in g["nets"]:
                     g["nets"].append(net.get("name"))
                 g["pins"].extend(pins_here)
-                g["comps"].append(c["designator"])
+                if c["designator"] not in g["comps"]:
+                    g["comps"].append(c["designator"])
+                if via_des and via_des not in g["via"]:
+                    g["via"].append(via_des)
+                    if via_des not in g["comps"]:
+                        g["comps"].append(via_des)
                 g["sheets"].extend(net.get("sheets") or [])
                 g["strong"] = g["strong"] or strong
     for (bus, des), g in sorted(conn_groups.items()):
         sev = "high" if (g["strong"] or bus in ("SWD", "JTAG")) else "medium"
         conf = "high" if g["strong"] else "medium"
+        via_txt = ("（经 %s）" % "、".join(g["via"])) if g["via"] else ""
         _add(out, "debug-exposed", sev, "调试接口",
              "调试总线 %s 引到连接器 %s" % (bus, des),
-             "网络 %s 连接到连接器 %s（%s），信号 %s；外部可直接接触这些引脚。" % (
-                 "、".join(g["nets"]), des, _comp(ctx, des).get("comment") or _comp(ctx, des).get("pattern") or "?",
+             "网络 %s%s 连接到连接器 %s（%s），信号 %s；外部可直接接触这些引脚。" % (
+                 "、".join(g["nets"]), via_txt, des,
+                 _comp(ctx, des).get("comment") or _comp(ctx, des).get("pattern") or "?",
                  "/".join(sorted(g["signals"]))),
              _ev(g["nets"], g["pins"], g["comps"], g["sheets"]), conf,
              "确认量产固件已锁定调试接口（读保护/熔丝/关闭 JTAG-SWD），或在调试口增加隔离/限流电阻与 ESD 防护。")
     for (bus, des), g in sorted(tp_groups.items()):
+        via_txt = ("（经 %s）" % "、".join(g["via"])) if g["via"] else ""
         _add(out, "debug-exposed", "medium", "调试接口",
              "调试总线 %s 引到测试点 %s" % (bus, des),
-             "网络 %s 连接到测试点 %s，信号 %s；若外壳或夹具可接触，可能被用来读写/调试设备。" % (
-                 "、".join(g["nets"]), des, "/".join(sorted(g["signals"]))),
+             "网络 %s%s 连接到测试点 %s，信号 %s；若外壳或夹具可接触，可能被用来读写/调试设备。" % (
+                 "、".join(g["nets"]), via_txt, des, "/".join(sorted(g["signals"]))),
              _ev(g["nets"], g["pins"], g["comps"], g["sheets"]),
              "high" if g["strong"] else "medium",
              "确认测试点仅在内部使用，量产固件锁定调试接口或取消外部可接触的测试点。")
@@ -583,9 +675,14 @@ def _rule_external(ctx, out):
         if not _is_connector(c):
             continue
         nets_here, seen = [], set()
+        cc_nets = set()
         for item in ctx["comp_nets"].get(des) or []:
             net = item["net"]
-            if net is None or id(net) in seen:
+            if net is None:
+                continue
+            if re.match(r"^CC\d?$", _norm_pin(item.get("name") or "")):
+                cc_nets.add(id(net))
+            if id(net) in seen:
                 continue
             seen.add(id(net))
             nets_here.append(net)
@@ -601,14 +698,26 @@ def _rule_external(ctx, out):
             name = net.get("name") or ""
             if _net_is_gnd(net) or _net_is_power(net):
                 continue
+            if id(net) in cc_nets:
+                continue  # USB-C CC 引脚由 _rule_usbc 单独审查
             if _match_bus(name):
                 continue  # 调试口由调试规则覆盖
             if _net_is_open(net):
                 continue
             comps_on = _net_comps(ctx, net)
-            if not [x for x in comps_on if x["designator"] != des]:
+            others = [x for x in comps_on if x["designator"] != des]
+            if not others:
                 continue  # 只在连接器内部相连，没有对外信号
-            if any(_is_esd(x) or _is_resistor(x) or _is_ferrite(x) for x in comps_on):
+            if any(_is_esd(x) or _is_resistor(x) or _is_ferrite(x) or _is_magnetics(x) for x in comps_on):
+                continue
+            # 1-hop 检查：经串阻/磁珠/共模电感后的相邻网络若挂了 ESD/网络变压器也视为已防护
+            hop_prot = False
+            for onet, _vc, kind in ctx.get("net_hops", {}).get(id(net), ()):
+                if kind in ("resistor", "ferrite") or any(
+                        _is_esd(x) or _is_magnetics(x) for x in _net_comps(ctx, onet)):
+                    hop_prot = True
+                    break
+            if hop_prot:
                 continue
             unprotected.append(name)
             pins_ev.extend(_pin_label(p) for p in net.get("pins") or [] if p.get("designator") == des)
@@ -616,7 +725,7 @@ def _rule_external(ctx, out):
         if unprotected:
             _add(out, "ext-no-esd", "medium", "接口防护",
                  "外部连接器 %s 的信号未发现 ESD/串阻防护" % des,
-                 "连接器 %s（%s）的信号 %s 直接连到板上器件，路径上没有 ESD/TVS、串阻或磁珠。" % (
+                 "连接器 %s（%s）的信号 %s 直接连到板上器件，路径上没有 ESD/TVS、串阻、磁珠或隔离变压器。" % (
                      des, c.get("comment") or c.get("pattern") or "?", "、".join(unprotected[:8])),
                  _ev(unprotected, pins_ev, [des], sheets), "medium",
                  "在外部接口信号上增加 TVS/ESD 阵列与串阻/共模电感，靠近连接器放置。")
@@ -639,6 +748,7 @@ def _rule_usbc(ctx, out):
                      _ev([], [], [des], []), "low",
                      "确认 CC1/CC2 是否按受电/供电角色配置 5.1k 下拉或上拉。")
             continue
+        ok_nets, ok_labels, ok_rd, ok_ctrl, ok_sheets = [], [], [], [], []
         for it in cc:
             pin, pname, net = it["pin"], it["name"], it["net"]
             label = "%s.%s(%s)" % (des, pin, pname)
@@ -651,20 +761,34 @@ def _rule_usbc(ctx, out):
                 continue
             comps_on = _net_comps(ctx, net)
             rd = [r["designator"] for r in _pull_resistors(ctx, net) if r["to"] == "gnd"]
-            ctrl = [x for x in comps_on if _is_ic(x) and _RE_PD_CTRL.search(_blob(x))]
+            ctrl = [x["designator"] for x in comps_on if _is_ic(x) and _RE_PD_CTRL.search(_blob(x))]
+            for onet, _vc, _kind in ctx.get("net_hops", {}).get(id(net), ()):
+                for x in _net_comps(ctx, onet):
+                    if _is_ic(x) and _RE_PD_CTRL.search(_blob(x)) and x["designator"] not in ctrl:
+                        ctrl.append(x["designator"])
             if rd or ctrl:
-                _add(out, "usbc-cc-ok", "info", "接口防护",
-                     "USB-C CC 已配置（%s）" % des,
-                     "CC 下拉电阻：%s；控制器：%s。" % ("、".join(rd) or "无",
-                                                   "、".join(x["designator"] for x in ctrl) or "无"),
-                     _ev([net.get("name")], [label], [des] + rd + [x["designator"] for x in ctrl],
-                         net.get("sheets")), "high", "")
+                if net.get("name") not in ok_nets:
+                    ok_nets.append(net.get("name"))
+                ok_labels.append(label)
+                for r_des in rd:
+                    if r_des not in ok_rd:
+                        ok_rd.append(r_des)
+                for c_des in ctrl:
+                    if c_des not in ok_ctrl:
+                        ok_ctrl.append(c_des)
+                ok_sheets.extend(net.get("sheets") or [])
             else:
                 _add(out, "usbc-cc-no-rd", "medium", "接口防护",
                      "USB-C CC 引脚 %s 未发现 5.1k 下拉" % label,
                      "网络 %s 上没有接到 GND 的下拉电阻，也没有识别到 USB-C/PD 控制器。" % net.get("name"),
                      _ev([net.get("name")], [label], [des], net.get("sheets")), "medium",
                      "受电端加 5.1kΩ 下拉（CC1、CC2 各自独立），或使用 PD 控制器。")
+        if ok_labels:
+            _add(out, "usbc-cc-ok", "info", "接口防护",
+                 "USB-C CC 已配置（%s）" % des,
+                 "引脚：%s；CC 下拉电阻：%s；控制器：%s。" % (
+                     "、".join(ok_labels), "、".join(ok_rd) or "无", "、".join(ok_ctrl) or "无"),
+                 _ev(ok_nets, ok_labels, [des] + ok_rd + ok_ctrl, ok_sheets), "high", "")
 
 
 def _rule_decoupling(ctx, out):

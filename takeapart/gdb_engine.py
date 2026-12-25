@@ -24,6 +24,59 @@ except Exception:  # pragma: no cover
 
 from . import lifecycle
 
+_win_helpers = None
+_win_helpers_lock = threading.Lock()
+
+
+def _win():
+    """模块级单次绑定 kernel32 与结构体（热路径避免重复 WinDLL 造成句柄/内存累积）。"""
+    global _win_helpers
+    if os.name != "nt":
+        return None
+    if _win_helpers is not None:
+        return _win_helpers
+    with _win_helpers_lock:
+        if _win_helpers is not None:
+            return _win_helpers
+        from ctypes import wintypes
+
+        class MODULEENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("th32ModuleID", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD), ("GlblcntUsage", wintypes.DWORD),
+                ("ProccntUsage", wintypes.DWORD), ("modBaseAddr", ctypes.POINTER(ctypes.c_byte)),
+                ("modBaseSize", wintypes.DWORD), ("hModule", wintypes.HMODULE),
+                ("szModule", wintypes.WCHAR * 256), ("szExePath", wintypes.WCHAR * 260),
+            ]
+
+        class _TE(ctypes.Structure):
+            _fields_ = [("dwSize", ctypes.c_uint32), ("cntUsage", ctypes.c_uint32),
+                        ("th32ThreadID", ctypes.c_uint32), ("th32OwnerProcessID", ctypes.c_uint32),
+                        ("tpBasePri", ctypes.c_long), ("tpDeltaPri", ctypes.c_long),
+                        ("dwFlags", ctypes.c_uint32)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Module32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
+        k32.Module32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
+        k32.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(_TE)]
+        k32.Thread32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(_TE)]
+        k32.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenThread.restype = wintypes.HANDLE
+        k32.ResumeThread.argtypes = [wintypes.HANDLE]
+        k32.ResumeThread.restype = wintypes.DWORD
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.DebugBreakProcess.argtypes = [wintypes.HANDLE]
+        k32.DebugBreakProcess.restype = wintypes.BOOL
+        k32.GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        k32.GetShortPathNameW.restype = wintypes.DWORD
+        _win_helpers = (k32, MODULEENTRY32W, _TE, wintypes.HANDLE(-1).value)
+    return _win_helpers
+
 
 # ----------------------------- MI parsing -----------------------------
 
@@ -195,8 +248,12 @@ def _win_short_path(path):
     if os.name != "nt":
         return path
     try:
+        wh = _win()
+        if wh is None:
+            return path
+        k32 = wh[0]
         buf = ctypes.create_unicode_buffer(4096)
-        n = ctypes.windll.kernel32.GetShortPathNameW(os.path.abspath(path), buf, 4096)
+        n = k32.GetShortPathNameW(os.path.abspath(path), buf, 4096)
         if n and buf.value:
             return buf.value
     except Exception:
@@ -702,21 +759,12 @@ class GdbSession:
         pid = pid or self.pid
         if not pid:
             return None
-        from ctypes import wintypes
-
-        class MODULEENTRY32W(ctypes.Structure):
-            _fields_ = [
-                ("dwSize", wintypes.DWORD), ("th32ModuleID", wintypes.DWORD),
-                ("th32ProcessID", wintypes.DWORD), ("GlblcntUsage", wintypes.DWORD),
-                ("ProccntUsage", wintypes.DWORD), ("modBaseAddr", ctypes.POINTER(ctypes.c_byte)),
-                ("modBaseSize", wintypes.DWORD), ("hModule", wintypes.HMODULE),
-                ("szModule", wintypes.WCHAR * 256), ("szExePath", wintypes.WCHAR * 260),
-            ]
-
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        wh = _win()
+        if wh is None:
+            return None
+        k32, MODULEENTRY32W, _te, invalid = wh
         snap = k32.CreateToolhelp32Snapshot(0x00000008 | 0x00000010, int(pid))
-        if not snap or snap == wintypes.HANDLE(-1).value:
+        if not snap or snap == invalid:
             return None
         me = MODULEENTRY32W()
         me.dwSize = ctypes.sizeof(MODULEENTRY32W)
@@ -786,18 +834,14 @@ class GdbSession:
     @staticmethod
     def _resume_all_threads(pid):
         try:
-            k32 = ctypes.windll.kernel32
+            wh = _win()
+            if wh is None:
+                return
+            k32, _mod, _TE, invalid = wh
             TH32CS_SNAPTHREAD = 0x4
             THREAD_SUSPEND_RESUME = 0x2
-
-            class _TE(ctypes.Structure):
-                _fields_ = [("dwSize", ctypes.c_uint32), ("cntUsage", ctypes.c_uint32),
-                            ("th32ThreadID", ctypes.c_uint32), ("th32OwnerProcessID", ctypes.c_uint32),
-                            ("tpBasePri", ctypes.c_long), ("tpDeltaPri", ctypes.c_long),
-                            ("dwFlags", ctypes.c_uint32)]
-
             snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
-            if not snap or snap == -1:
+            if not snap or snap == invalid:
                 return
             te = _TE()
             te.dwSize = ctypes.sizeof(_TE)
@@ -888,12 +932,14 @@ class GdbSession:
             ok = False
             if pid:
                 try:
-                    k32 = ctypes.windll.kernel32
-                    PROCESS_ALL = 0x1F0FFF
-                    h = k32.OpenProcess(PROCESS_ALL, False, pid)
-                    if h:
-                        ok = bool(k32.DebugBreakProcess(h))
-                        k32.CloseHandle(h)
+                    wh = _win()
+                    if wh is not None:
+                        k32 = wh[0]
+                        PROCESS_ALL = 0x1F0FFF
+                        h = k32.OpenProcess(PROCESS_ALL, False, pid)
+                        if h:
+                            ok = bool(k32.DebugBreakProcess(h))
+                            k32.CloseHandle(h)
                 except Exception:
                     ok = False
             if not ok:
@@ -1430,6 +1476,93 @@ class GdbSession:
         except Exception:
             return []
 
+    def _decode_flags(self, name, val_int):
+        low = (name or "").lower()
+        if low in ("eflags", "rflags"):
+            bits = ((0, "CF"), (2, "PF"), (4, "AF"), (6, "ZF"), (7, "SF"), (9, "IF"), (10, "DF"), (11, "OF"))
+            on = [lbl for bit, lbl in bits if val_int & (1 << bit)]
+            return "[" + (" ".join(on) if on else "0") + "]"
+        if low in ("cpsr", "xpsr", "psr"):
+            bits = ((31, "N"), (30, "Z"), (29, "C"), (28, "V"), (5, "T"))
+            on = [lbl for bit, lbl in bits if val_int & (1 << bit)]
+            return "[" + (" ".join(on) if on else "0") + "]"
+        return ""
+
+    def _enrich_regs(self, regs, modules, frames):
+        """为寄存器补充单步变化标记、标志位解码与轻量 Telescope 指针解引用预览。"""
+        prev = getattr(self, "_prev_reg_vals", None) or {}
+        cur_map = {}
+        frame_by_addr = {}
+        for fr in frames or []:
+            try:
+                fa = int(str(fr.get("addr") or "0"), 16)
+                if fa and fr.get("func") and fr.get("func") != "??":
+                    frame_by_addr[fa] = fr["func"]
+            except ValueError:
+                pass
+        prio = {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9",
+                "eax", "ebx", "ecx", "edx", "esi", "edi", "esp", "ebp",
+                "r0", "r1", "r2", "r3", "r4", "x0", "x1", "x2", "x3", "x4",
+                "a0", "a1", "a2", "a3", "sp", "lr", "ra"}
+        probed = {}
+        probes_left = 8
+        for r in regs:
+            nm = r["name"]
+            val_s = r["value"]
+            cur_map[nm] = val_s
+            r["changed"] = bool(prev and nm in prev and prev[nm] != val_s)
+            try:
+                v = int(val_s, 16) if str(val_s).startswith(("0x", "0X")) else int(val_s)
+            except ValueError:
+                continue
+            fl = self._decode_flags(nm, v)
+            if fl:
+                r["hint"] = fl
+                continue
+            if v < 0x1000:
+                continue
+            if v in frame_by_addr:
+                r["hint"] = f"→ {frame_by_addr[v]}"
+                continue
+            mod_label = ""
+            for m in modules or []:
+                lo, hi = int(m.get("from") or 0), int(m.get("to") or 0)
+                if lo and hi and lo <= v < hi:
+                    mbase = os.path.basename(str(m.get("name") or ""))
+                    if mbase:
+                        mod_label = f"{mbase}+0x{v - lo:x}"
+                    break
+            if nm.lower() in prio and probes_left > 0:
+                if v not in probed:
+                    probes_left -= 1
+                    snippet = ""
+                    try:
+                        payload = self.send(f"-data-read-memory-bytes {hex(v)} 40", timeout=1.2)
+                        blks = payload.get("memory") or []
+                        if blks and blks[0].get("contents"):
+                            raw = bytes.fromhex(blks[0]["contents"])
+                            ascii_run = bytearray()
+                            for b in raw:
+                                if 32 <= b < 127:
+                                    ascii_run.append(b)
+                                elif b in (9, 10, 13) and len(ascii_run) >= 3:
+                                    ascii_run.append(32)
+                                else:
+                                    break
+                            if len(ascii_run) >= 4:
+                                txt = ascii_run.decode("ascii", "ignore").strip()
+                                if len(txt) >= 3:
+                                    snippet = f'"{txt[:28]}"' + ("…" if len(txt) > 28 else "")
+                    except Exception:
+                        snippet = ""
+                    probed[v] = snippet
+                if probed.get(v):
+                    r["hint"] = "→ " + probed[v]
+                    continue
+            if mod_label:
+                r["hint"] = "→ " + mod_label
+        self._prev_reg_vals = cur_map
+
     def snapshot(self, force=False):
         with self._lock:
             base = {
@@ -1472,6 +1605,10 @@ class GdbSession:
             frames = self._fetch_frames()
             threads = self._fetch_threads()
             modules = self._fetch_modules()
+            try:
+                self._enrich_regs(regs, modules, frames)
+            except Exception:
+                pass
             pc = None
             regmap = {r["name"]: r["value"] for r in regs}
             for key in ("rip", "pc", "eip"):

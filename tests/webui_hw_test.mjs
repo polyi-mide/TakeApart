@@ -303,7 +303,7 @@ async function main() {
   const crossFw = path.join(CROSS_TMP, "demo_fw.bin");
   fs.writeFileSync(crossFw, Buffer.concat([
     Buffer.alloc(128),
-    Buffer.from("STM32F103C8T6 boot\0W25Q64JVSSIQ\0U-Boot 2023.10\0", "latin1"),
+    Buffer.from("STM32F103C8T6 boot\0W25Q64JVSSIQ\0U-Boot 2023.10\0IWDG\0timeout-sec=30\0", "latin1"),
     Buffer.alloc(256, 0xff),
   ]));
   await evaluate(`document.querySelector('#hwTabs button[data-hwtab="cross"]').click()`);
@@ -318,6 +318,7 @@ async function main() {
   const cross = await evaluate(`({
     summary: document.querySelector('#hwCrossSummary').textContent.trim(),
     text: document.querySelector('#hwCross').textContent.replace(/\\s+/g, ' ').trim().slice(0, 400),
+    hasThreat: (document.querySelector('#hwCross').textContent || '').includes('硬件威胁假设（含看门狗）'),
     hasExport: !!document.querySelector('#btnHwCrossExport'),
     hasRun: !!document.querySelector('#btnHwCrossRun')
   })`);
@@ -325,6 +326,7 @@ async function main() {
   if (!cross.hasExport || !cross.hasRun) throw new Error("cross controls missing");
   if (!cross.text.includes("STM32F1")) throw new Error("cross result missing firmware chip hint: " + cross.text.slice(0, 200));
   if (!cross.text.includes("U-Boot")) throw new Error("cross result missing firmware marker: " + cross.text.slice(0, 200));
+  if (!cross.hasThreat) throw new Error("cross result missing watchdog threat section");
   const crossApi = await fetch("http://127.0.0.1:8721/api/hw/cross", {
     method: "POST",
     headers: { "X-TakeApart-Token": TOKEN, "Content-Type": "application/json" },
@@ -334,11 +336,19 @@ async function main() {
   if (!crossApi.ok || !crossJson.firmware || !(crossJson.hints || []).length) {
     throw new Error("cross API failed: " + crossApi.status + " " + JSON.stringify(crossJson).slice(0, 200));
   }
+  if (!crossJson.surface || !crossJson.evidence || !Array.isArray(crossJson.mapping) || !Array.isArray(crossJson.next_steps)) {
+    throw new Error("cross API missing surface/evidence/mapping/next_steps: " + JSON.stringify(crossJson).slice(0, 300));
+  }
+  if (!crossJson.threats || !crossJson.threats.watchdog || !crossJson.threats.watchdog.fw_present
+      || !(crossJson.threats.hypotheses || []).length) {
+    throw new Error("cross API missing watchdog threats: " + JSON.stringify(crossJson.threats || {}).slice(0, 300));
+  }
   const crossMd = await fetch(`http://127.0.0.1:8721/api/hw/cross.md?firmware=${encodeURIComponent(crossFw)}`, {
     headers: { "X-TakeApart-Token": TOKEN },
   });
   const crossMdText = await crossMd.text();
   if (!crossMd.ok || !crossMdText.includes("软硬联动分析报告")) throw new Error("cross markdown export failed: " + crossMd.status);
+  if (!crossMdText.includes("## 硬件威胁假设（含看门狗）")) throw new Error("cross markdown missing threat section");
   console.log("    cross hints:", crossJson.hints.map((h) => h.kind + ":" + h.model).join(", "), "| md chars:", crossMdText.length);
 
   console.log("[6] stats tab + MCP/REA card");

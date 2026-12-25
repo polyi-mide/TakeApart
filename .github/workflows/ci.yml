@@ -38,8 +38,10 @@ jobs:
 
       - name: Syntax check (Python + JS)
         run: |
-          python -m py_compile takeapart/server.py takeapart/agent.py takeapart/emulator.py takeapart/emu_install.py takeapart/projects.py takeapart/hwaudit.py takeapart/chipdb.py takeapart/cross.py takeapart/fwhealth.py takeapart/session_auth.py takeapart/secretstore.py takeapart/desktop.py run.py
+          python -m py_compile takeapart/server.py takeapart/agent.py takeapart/emulator.py takeapart/emu_install.py takeapart/projects.py takeapart/hardware.py takeapart/hwaudit.py takeapart/chipdb.py takeapart/mmio_db.py takeapart/cross.py takeapart/hwthreat.py takeapart/firmware.py takeapart/fwhealth.py takeapart/gdb_engine.py takeapart/ghidra_worker.py takeapart/session_auth.py takeapart/secretstore.py takeapart/desktop.py run.py
           node --check web/js/app.js
+          node --check web/js/model.js
+          node --check web/js/features.js
 
       - name: PowerShell syntax check (init.ps1 / build.ps1 / scripts)
         shell: pwsh

@@ -503,10 +503,23 @@ _STRONG_SIGNALS = {
     "NTRST", "SRST", "VTREF", "UART", "USART", "MISO", "MOSI", "SCLK",
     "BOOTSEL", "BOOT0", "BOOT1", "SDA", "SCL", "RTS", "CTS",
 }
-# 这些前缀的网络名虽然带 TX/RX，但属于别的总线，不应算成调试串口
+# 这些前缀的网络名虽然带 TX/RX 或 RST，但属于高速差分/多媒体/外设子系统，不应算成调试串口或主控启动脚
 _BUS_EXCLUDE = {
-    "UART": ("CAN", "LIN", "RS485", "RS232", "USB", "SDIO"),
+    "UART": (
+        "CAN", "LIN", "RS485", "RS232", "USB", "SDIO", "ETH", "MDI", "RMII", "MII",
+        "GMAC", "RGMII", "SGMII", "XGMII", "QSGMII", "PCIE", "PCI", "SATA", "SAS",
+        "HDMI", "TMDS", "MIPI", "DSI", "CSI", "LVDS", "EDP", "DP", "I2S", "PCM",
+        "SPDIF", "SERDES", "JESD", "SFP", "XFI", "PHY",
+    ),
     "SPI": ("QSPI", "OSPI"),
+}
+_PERIPH_RESET_TOKENS = {
+    "SIM", "USIM", "CAM", "CAMERA", "MIPI", "CSI", "DSI", "TP", "TOUCH", "CTP",
+    "LCD", "LCM", "OLED", "DISP", "HDMI", "EDP", "ETH", "PHY", "GMAC", "RGMII",
+    "PCIE", "PCI", "SATA", "NVME", "M2", "USB", "HUB", "TYPEC", "PD", "WIFI",
+    "WLAN", "BT", "BLE", "4G", "5G", "LTE", "MODEM", "GPS", "GNSS", "AUDIO",
+    "CODEC", "I2S", "PA", "SPK", "AMP", "NPU", "FPGA", "SENSOR", "IMU", "NFC",
+    "RFID", "RC522", "MOTOR", "RELAY", "LED", "PANEL",
 }
 _BUS_SIGNAL_RE = re.compile(
     r"(?<![A-Z0-9])(UART|USART|SWDIO|SWCLK|SWO|JTAG|TCK|TMS|TDI|TDO|TRST|"
@@ -551,6 +564,158 @@ def _arch_hint(matched):
     return ""
 
 
+# 外部看门狗 / 带看门狗的监控 IC（型号只作线索，最终以数据手册为准）
+_WATCHDOG_IC_HINTS = (
+    "TPS3813", "TPS3820", "TPS3823", "TPS3824", "TPS3825", "TPS3828",
+    "TPS3850", "TPS3851", "TPS3852",
+    "MAX631", "MAX632", "MAX823", "MAX824", "MAX825",
+    "MAX6369", "MAX6370", "MAX6371", "MAX6372", "MAX6373", "MAX6374",
+    "MAX6746", "MAX6747",
+    "CAT823", "CAT824", "CAT825", "CAT1161",
+    "APX823", "APX824", "APX825",
+    "SP706", "SP708", "SP813",
+    "STM6823", "STM6824", "STM6825",
+    "MCP131", "MCP132", "MCP133", "MCP134", "MCP135",
+    "ADM6316", "ADM6317", "ADM6318", "ADM6326",
+    "XC6136", "XC6137",
+)
+# 仅复位/电压监控（不带看门狗）；若同时存在 WDI/WDO 网络才按看门狗处理
+_SUPERVISOR_IC_HINTS = (
+    "MAX803", "MAX809", "MAX810", "MAX811", "MAX812",
+    "STM809", "STM810", "STM811", "STM812",
+    "TPS3808", "TPS3809",
+    "MCP130", "APX803", "APX811",
+    "XC6108", "XC6118", "XC6119",
+    "BD4823", "BD4824", "BD4825", "BD4826", "BD4827", "BD4828",
+    "S-808", "S-809",
+    "NCP302", "NCP303",
+    "DS1233", "DS1813", "DS1818",
+    "MC33064", "MC33164", "TL7705",
+)
+
+# 板卡外围接口/功能器件：把「板上有哪些物理入口」映射成固件里可能对应的攻击面
+_IFACE_RULES = (
+    ("ethernet", "以太网 PHY", ("RTL8211", "RTL8201", "KSZ8081", "KSZ9031", "KSZ9021", "KSZ8041",
+                               "DP83848", "DP83822", "LAN8720", "LAN8742", "AR8031", "AR8035",
+                               "YT8511", "YT8521", "W5500", "ENC28J60", "DM9000")),
+    ("wifi_bt", "Wi-Fi / 蓝牙模块", ("ESP32", "ESP8266", "ESP8285", "RTL8723", "RTL8821", "RTL8822",
+                                   "RTL8852", "AP6212", "AP6236", "AP6255", "AP6256", "AP6275",
+                                   "AP6330", "AP6354", "AP6356", "AP6398", "CYW43455", "BCM43438",
+                                   "AIC8800", "MT7663", "QCA9377", "CC2640", "CC2541", "AW-CM")),
+    ("cellular", "蜂窝通信模块", ("EC20", "EC25", "EC200", "EC600", "EC800", "RM500", "RG500",
+                                 "SIM7600", "SIM800", "SIM7080", "BG96", "ML302",
+                                 "AIR724", "AIR780", "N58", "M5310", "ME909", "UC20", "MINI PCIE")),
+    ("can", "CAN 收发器", ("TJA1050", "TJA1051", "TJA1042", "TJA1044", "MCP2551", "MCP2515",
+                          "SN65HVD", "MAX3051", "SIT1050", "ISO1050", "TCAN33", "TCAN104")),
+    ("rs485", "RS-485 / RS-232 收发器", ("MAX485", "SP3485", "MAX3232", "SP3232", "MAX232",
+                                        "ADM2483", "MAX13487", "SN75176", "THVD1450", "SIT3485")),
+    ("debug_bridge", "USB 转串口 / 调试桥", ("CH340", "CH341", "CH343", "CH9102", "CP2102", "CP2104",
+                                            "CP2105", "FT232", "FT2232", "FT230", "FT4232", "PL2303")),
+    ("eeprom", "EEPROM", ("AT24C", "24C01", "24C02", "24C04", "24C08", "24C16", "24C32", "24C64",
+                         "24C128", "24C256", "24C512", "24LC", "FM24", "M24C", "BL24C")),
+    ("rtc", "RTC 实时时钟", ("HYM8563", "PCF8563", "PCF8523", "PCF85063", "DS1302", "DS1307",
+                            "DS1337", "DS1338", "DS3231", "RV3028", "RX8025", "ISL1208",
+                            "BQ32000", "SD3078", "BM8563")),
+    ("gpio_expander", "GPIO / IO 扩展", ("AW9523", "PCA9535", "PCA9555", "PCF8574", "PCF8575",
+                                        "TCA9535", "TCA9539", "TCA6408", "TCA6416", "MCP23017",
+                                        "MCP23S17", "XL9535", "CH422", "CH423")),
+    ("usb_pd", "USB Type-C / PD 控制器", ("FUSB302", "HUSB238", "IP2721", "STUSB4500", "TUSB320",
+                                         "WUSB3801", "CH224", "LDR60", "CYPD")),
+    ("level_shifter", "电平转换 / 总线缓冲", ("UM3204", "UM3208", "TXS0102", "TXS0104", "TXS0108",
+                                           "TXB0104", "TXB0108", "PCA9306", "LSF010", "RS0104", "RS0108")),
+    ("secure", "安全芯片 / 安全单元", ("ATECC508", "ATECC608", "OPTIGA", "STSAFE", "SE050", "SE051",
+                                      "A71CH", "SLB9645", "TPM2", "RJGT")),
+    ("rfid", "NFC / RFID 读卡芯片", ("PN532", "PN5180", "RC522", "MFRC522", "FM17550", "ST25R",
+                                     "CLRC663", "TRF7970", "PN7150", "PN7160", "ACR122", "RC663",
+                                     "FM11RF08", "MF1S50")),
+    ("gnss", "GNSS / GPS 模块", ("NEO-6M", "NEO-7M", "NEO-8M", "NEO-M8", "MAX-M8", "ATGM336H",
+                                 "ATGM332D", "L76", "L80", "SIM28", "SIM39", "UM220", "UM980",
+                                 "ZED-F9P", "M8030", "MT3333", "MT3339")),
+    ("sensor", "传感器（IMU / 环境 / 磁力计）", ("MPU6050", "MPU6500", "MPU9250", "ICM20602",
+                                              "ICM42688", "BMI160", "BMI270", "LSM6DS", "LSM303",
+                                              "LIS3DH", "ADXL345", "HMC5883", "QMC5883", "MMC5883",
+                                              "BME280", "BMP280", "SHT3", "AHT20")),
+    ("actuator", "继电器 / 电机驱动 / 执行器", ("ULN2003", "ULN2803", "L298", "L293", "TB6612",
+                                              "DRV8825", "DRV8833", "A4988", "BTS7960", "IRLZ44",
+                                              "RELAY", "SRD-05", "G5V", "JQC", "HF32F", "SRA-12",
+                                              "SOLENOID", "VALVE", "MOTOR")),
+    ("pmic", "电源管理 / PMIC", ("AXP192", "AXP223", "AXP288", "AXP305", "PMIC", "TPS65217",
+                                 "TPS65910", "DA9063", "RK806", "RK808", "RK809", "RK817", "RK818",
+                                 "RK860", "MT6323", "MT6357", "LP87524", "BD71847")),
+    ("watchdog", "看门狗 / 监控芯片", _WATCHDOG_IC_HINTS),
+    ("supervisor", "复位监控芯片", _SUPERVISOR_IC_HINTS),
+)
+
+_CONNECTOR_DES_RE = re.compile(
+    r"^(?:J|JP|CN|CON|P|H|XS|TP|TEST|TST|SW|KEY|BTN)\d", re.I)
+_INTERNAL_B2B_RE = re.compile(
+    r"(?:CON[-_]?B2B|B2B[MF]?\d{2,3}|BOARD[-_ ]?TO[-_ ]?BOARD|SO[-_]?DIMM|MXM\d?)", re.I)
+_NON_DEBUG_CONN_RE = re.compile(
+    r"(?:ANT[-_]?MHF|IPEX|U\.FL|CR1220|CR2032|CON[_-]?BATTERY|BATTERY[-_ ]?\d+MM)", re.I)
+_NON_IC_DES_RE = re.compile(
+    r"^(?:M|MH|H|FID|TP|TEST|TST|R|RN|RP|VR|C|EC|CP|TC|L|FB|FL|IND|D|TVS|ESD|ZD|"
+    r"Q|VT|MOS|LED|J|JP|CN|CON|P|XS|JK|USB|FPC|SW|KEY|BTN|K|F|FU|Y|X|XTAL|BT|BAT|ANT)\d*$", re.I)
+_SHORT_CHIP_HINTS = {"25Q", "25X", "MTK", "BCM", "AVR", "PIC", "NAND", "EMMC",
+                     "LPC", "N76", "W60", "MCF", "F1C", "CY8", "XMC"}
+
+
+def _is_som_b2b_comp(comp):
+    """是否为核心板板对板（B2B / SO-DIMM / MXM）内部高密连接器。"""
+    if not comp:
+        return False
+    blob = "%s %s" % (comp.get("comment") or "", comp.get("pattern") or "")
+    if _INTERNAL_B2B_RE.search(blob):
+        return True
+    pins = comp.get("pins") or []
+    sheet = str(comp.get("sheet") or "").lower()
+    if len(pins) >= 80 and "core" in sheet:
+        return True
+    return False
+
+
+def _is_exposed_designator(des, comp=None):
+    """位号是否属于连接器/排针/测试点/按键等可从板外直接接触的器件（排除核心板 B2B 座、射频天线座、纽扣电池座）。"""
+    if not _CONNECTOR_DES_RE.match(str(des or "").strip()):
+        return False
+    if comp:
+        if _is_som_b2b_comp(comp):
+            return False
+        blob = "%s %s" % (comp.get("comment") or "", comp.get("pattern") or "")
+        if _NON_DEBUG_CONN_RE.search(blob):
+            return False
+    return True
+
+
+def _find_interfaces(comps, exclude=()):
+    """按器件型号/封装识别网络、工业总线、调试桥、安全芯片等物理接口。"""
+    out = []
+    seen = set()
+    skip = {str(x) for x in exclude or ()}
+    for c in comps or []:
+        des = str(c.get("designator") or "")
+        if des and des in skip:
+            continue
+        blob = ("%s %s" % (c.get("comment") or "", c.get("pattern") or "")).upper()
+        if not blob.strip():
+            continue
+        for typ, label, hints in _IFACE_RULES:
+            hit = _hint_of(blob, hints)
+            if not hit:
+                continue
+            key = (typ, des)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "type": typ, "label": label, "designator": des,
+                "model": str(c.get("comment") or c.get("pattern") or hit).strip(),
+                "matched": hit,
+            })
+            break
+    out.sort(key=lambda x: (x["type"], x["designator"]))
+    return out[:60]
+
+
 def _net_tokens(name):
     return [t for t in re.split(r"[^A-Za-z0-9]+", str(name or "").upper()) if t]
 
@@ -581,16 +746,88 @@ def _match_bus(name):
                     keep.append(tok)  # UART1 -> 保留编号，用作分组名
             else:
                 keep.append(tok)
-        if found:
-            return bus, found, "_".join(keep)
+        if not found:
+            continue
+        # 外设专用复位线（如 SIM_RST、MIPI_CAM_RESET_L、TP_RST_L、PHY_RST）不算主控 BOOT/系统复位调试总线
+        if bus == "BOOT" and all(s in ("RST", "RESET") for s in found):
+            if any(tok in _PERIPH_RESET_TOKENS or any(tok.startswith(p) and tok[len(p):].isdigit()
+                                                      for p in ("CAM", "SIM", "TP", "PHY", "ETH", "USB", "LCD"))
+                   for tok in tokens):
+                continue
+        return bus, found, "_".join(keep)
     return None
+
+
+def _chip_hint_match(blob, hint):
+    """芯片/存储型号子串匹配：短记号要求词边界（如 25X 不能命中 'M3 125X200' 安装孔尺寸）。"""
+    if hint not in blob:
+        return False
+    if hint in ("25Q", "25X"):
+        return bool(re.search(r"(?<![A-Z0-9])" + re.escape(hint) + r"\d{2,3}", blob))
+    if hint in _SHORT_CHIP_HINTS:
+        return bool(re.search(r"(?<![A-Z0-9])" + re.escape(hint) + r"(?![A-RT-Z])", blob))
+    return True
 
 
 def _hint_of(blob, hints):
     for h in hints:
-        if h in blob:
+        if _chip_hint_match(blob, h):
             return h
     return ""
+
+
+def _infer_som_mcu(model, comps):
+    """底板（Carrier Board）场景：主控在核心板（SoM）上通过 B2B/金手指接入，从图纸名/工程名/核心板座推断主控。"""
+    b2b = [c for c in (comps or []) if _is_som_b2b_comp(c)]
+    sources = []
+    for s in ((model.get("sch_netlist") or {}).get("sheets") or []):
+        sources.append(str(s or ""))
+    for d in (model.get("documents") or []):
+        sources.append(str(d or ""))
+    summ = model.get("summary") or {}
+    for k in ("file", "title"):
+        if summ.get(k):
+            sources.append(str(summ[k]))
+    for c in b2b:
+        sources.append("%s %s %s" % (c.get("comment") or "", c.get("pattern") or "", c.get("sheet") or ""))
+    # Rockchip 典型引脚复用网络名特征（如 UART2_RX_M0_DEBUG + BOOT_SARADC_IN0 + GMAC1_RXD0）
+    net_blob = " ".join(str(n.get("name") or "") for n in (model.get("nets") or [])[:1200]).upper()
+    for src in sources:
+        prof = chipdb.lookup_mcu(src)
+        if prof and prof.get("matched_key"):
+            des = "/".join(sorted({str(c.get("designator") or "") for c in b2b if c.get("designator")})[:4]) or "SoM"
+            c0 = b2b[0] if b2b else {}
+            return [{
+                "designator": des,
+                "comment": "%s 核心板接口（%s）" % (prof.get("family") or prof["matched_key"],
+                                                 c0.get("comment") or "SoM/B2B"),
+                "pattern": c0.get("pattern") or "SoM",
+                "x": round(float(c0.get("x") or 0), 3),
+                "y": round(float(c0.get("y") or 0), 3),
+                "matched": prof["matched_key"],
+                "score": 2,
+                "som": True,
+                "profile": prof,
+                "arch": prof.get("arch_label") or _arch_hint(prof["matched_key"]),
+            }]
+    if b2b and "BOOT_SARADC" in net_blob and re.search(r"UART\d+_(?:RX|TX)_M\d", net_blob):
+        prof = chipdb.lookup_mcu("RK3588" if "GMAC1_" in net_blob else "RK3568")
+        if prof:
+            des = "/".join(sorted({str(c.get("designator") or "") for c in b2b if c.get("designator")})[:4]) or "SoM"
+            c0 = b2b[0]
+            return [{
+                "designator": des,
+                "comment": "%s 核心板接口（引脚复用特征推断）" % (prof.get("family") or "Rockchip"),
+                "pattern": c0.get("pattern") or "SoM",
+                "x": round(float(c0.get("x") or 0), 3),
+                "y": round(float(c0.get("y") or 0), 3),
+                "matched": prof.get("matched_key") or "RK35",
+                "score": 1,
+                "som": True,
+                "profile": prof,
+                "arch": prof.get("arch_label") or "ARM64",
+            }]
+    return []
 
 
 def analyze_debug(model):
@@ -651,12 +888,18 @@ def analyze_debug(model):
                 })
         g["nets"][name] = pads_out
 
+    comp_by_des = {}
+    for c in comps:
+        d = str(c.get("designator") or "").strip()
+        if d and d not in comp_by_des:
+            comp_by_des[d] = c
+
     buses = []
     for g in groups.values():
         signals = sorted(g["signals"])
         nets = [{"name": n, "pads": p} for n, p in sorted(g["nets"].items())]
         strong = any(s in _STRONG_SIGNALS for s in signals)
-        paired = (g["bus"] == "UART" and {"TX", "RX"} <= set(signals)) or \
+        paired = (g["bus"] == "UART" and bool({"TX", "TXD"} & set(signals)) and bool({"RX", "RXD"} & set(signals))) or \
                  (g["bus"] == "SWD" and {"SWDIO", "SWCLK"} <= set(signals)) or \
                  (g["bus"] == "JTAG" and {"TCK", "TMS"} <= set(signals))
         if strong or paired:
@@ -665,9 +908,11 @@ def analyze_debug(model):
             confidence = "medium"
         else:
             confidence = "low"
+        exposed = any(_is_exposed_designator(p.get("designator"), comp_by_des.get(p.get("designator")))
+                      for n in nets for p in (n.get("pads") or []))
         buses.append({
             "bus": g["bus"], "group": g["group"], "signals": signals,
-            "confidence": confidence, "nets": nets,
+            "confidence": confidence, "nets": nets, "exposed": exposed,
             "pad_total": sum(len(n["pads"]) for n in nets),
         })
     order = {b: i for i, (b, _s) in enumerate(_BUS_SIGNALS)}
@@ -678,14 +923,20 @@ def analyze_debug(model):
         for c in comps:
             comment = str(c.get("comment") or "")
             pattern = str(c.get("pattern") or "")
-            des = str(c.get("designator") or "")
-            blob = (comment + " " + pattern + " " + des).upper()
+            des = str(c.get("designator") or "").strip()
+            prefix = re.match(r"^([A-Za-z_]+)", des)
+            pstr = prefix.group(1).upper() if prefix else ""
+            if pstr and _NON_IC_DES_RE.match(des):
+                continue
+            blob = (comment + " " + pattern).upper()
             hit = _hint_of(blob, hints)
+            if not hit and not pstr:
+                hit = _hint_of(des.upper(), hints)
             if not hit:
                 continue
-            if hit in comment.upper():
+            if _chip_hint_match(comment.upper(), hit):
                 score = 3
-            elif hit in pattern.upper():
+            elif _chip_hint_match(pattern.upper(), hit):
                 score = 2
             else:
                 score = 1
@@ -717,11 +968,20 @@ def analyze_debug(model):
         if len(labels) >= 200:
             break
 
-    mcu = find_components(_MCU_HINTS)
+    iface_all = _find_interfaces([c for c in comps if not _NON_IC_DES_RE.match(str(c.get("designator") or "").strip())
+                                  or "MINI PCIE" in ("%s %s" % (c.get("comment") or "", c.get("pattern") or "")).upper()])
+    non_mcu = {x.get("designator") for x in iface_all
+               if x.get("type") in ("ethernet", "cellular", "can", "rs485", "debug_bridge",
+                                    "eeprom", "rtc", "gpio_expander", "usb_pd", "level_shifter",
+                                    "secure", "watchdog", "supervisor",
+                                    "rfid", "gnss", "sensor", "actuator", "pmic")}
+    mcu = [c for c in find_components(_MCU_HINTS) if c.get("designator") not in non_mcu]
     for item in mcu:
         prof = chipdb.lookup_mcu(item.get("comment")) or chipdb.lookup_mcu(item.get("pattern"))
         item["profile"] = prof
         item["arch"] = (prof or {}).get("arch_label") or _arch_hint(item.get("matched"))
+    if not mcu:
+        mcu = _infer_som_mcu(model, comps)
     flash = find_components(_FLASH_HINTS)
     for item in flash:
         cap = chipdb.decode_flash(item.get("comment")) or chipdb.decode_flash(item.get("pattern"))
@@ -730,6 +990,8 @@ def analyze_debug(model):
             item["capacity_label"] = cap["capacity_label"]
             item["flash_vendor"] = cap.get("vendor") or ""
             item["flash_series"] = cap.get("series") or ""
+    mcu_des = {c.get("designator") for c in mcu}
+    interfaces = [x for x in iface_all if x.get("designator") not in mcu_des]
 
     notes = []
     if not pads:
@@ -755,12 +1017,18 @@ def analyze_debug(model):
         notes.append("Flash 容量：" + "、".join(
             "%s %s → %s" % (c.get("designator") or "?", c.get("comment") or c.get("matched") or "",
                             c["capacity_label"]) for c in caps[:4]))
+    if interfaces:
+        notes.append("接口/功能器件：" + "、".join(
+            "%s %s（%s）" % (x.get("designator") or "?", x.get("label") or x.get("type"),
+                           x.get("model") or x.get("matched") or "")
+            for x in interfaces[:8]))
 
     return {
         "kind": model.get("kind") or "",
         "buses": buses[:40],
         "mcu": mcu,
         "flash": flash,
+        "interfaces": interfaces,
         "labels": labels,
         "notes": notes,
     }
@@ -774,6 +1042,12 @@ class HardwareEngine:
         self.model = {}
         self.preview_png = None
         self.svg_text = ""
+        self.active_view = ""
+        self._base_model = None
+        self._base_svg = ""
+        self._base_preview = None
+        self._pcb_cache = {}
+        self._sheet_svg_cache = {}
         self.error = ""
         self._lock = None
         self._debug_cache = None
@@ -786,6 +1060,12 @@ class HardwareEngine:
         self.model = {}
         self.preview_png = None
         self.svg_text = ""
+        self.active_view = ""
+        self._base_model = None
+        self._base_svg = ""
+        self._base_preview = None
+        self._pcb_cache = {}
+        self._sheet_svg_cache = {}
         self.error = ""
         self._debug_cache = None
         self._audit_cache = None
@@ -828,8 +1108,238 @@ class HardwareEngine:
         self.model = model
         self.preview_png = preview
         self.svg_text = svg or ""
+        self._base_model = model
+        self._base_svg = self.svg_text
+        self._base_preview = preview
+        self.active_view = "overview" if self.kind == "project" else self.kind
         self.error = ""
         return self.state()
+
+    def _available_views(self):
+        base = self._base_model or self.model or {}
+        if base.get("kind") != "project":
+            return []
+        views = [{"id": "overview", "kind": "project", "label": "工程总览"}]
+        for s in base.get("_sheets") or []:
+            nm = s.get("name") or ""
+            if nm:
+                views.append({
+                    "id": "sch:" + nm, "kind": "sch", "label": "原理图 · " + nm,
+                    "name": nm, "components": len(s.get("components") or []),
+                })
+        for pf in base.get("pcb_files") or []:
+            nm = pf.get("name") or ""
+            if nm:
+                views.append({
+                    "id": "pcb:" + nm, "kind": "pcb", "label": "PCB · " + nm,
+                    "name": nm, "size": pf.get("size") or 0,
+                })
+        return views
+
+    def _load_cached_pcb(self, pcb_path):
+        key = str(pcb_path)
+        if key in self._pcb_cache:
+            return self._pcb_cache[key]
+        ole = OleFileIO(key)
+        try:
+            pcb_model = self._load_pcb(Path(key), ole)
+            pcb_svg = _render_pcb(pcb_model)
+        finally:
+            try:
+                ole.close()
+            except Exception:
+                pass
+        if len(self._pcb_cache) >= 4:
+            self._pcb_cache.clear()
+        self._pcb_cache[key] = (pcb_model, pcb_svg)
+        return pcb_model, pcb_svg
+
+    def select_view(self, view_id):
+        """在 .PrjPcb 工程内切换：工程总览 / 指定原理图页 / 关联 PCB（保持整机网表供审查与联动共用）。"""
+        if not self.path or not self._base_model:
+            raise RuntimeError("尚未打开硬件工程")
+        base = self._base_model
+        vid = str(view_id or "").strip()
+        if not vid or vid == "overview" or base.get("kind") != "project":
+            self.model = base
+            self.svg_text = self._base_svg
+            self.preview_png = self._base_preview
+            self.active_view = "overview" if base.get("kind") == "project" else base.get("kind", "")
+            return self.state()
+        if vid.startswith("sch:"):
+            target = vid[4:].strip().lower()
+            sheet = next((s for s in (base.get("_sheets") or [])
+                          if str(s.get("name") or "").lower() == target), None)
+            if sheet is None:
+                raise RuntimeError("未找到原理图页：%s" % vid[4:])
+            sname = sheet["name"]
+            if sname not in self._sheet_svg_cache:
+                sw, sh = _sch_sheet_size(sheet.get("sheet_props") or {})
+                bbox = _sch_bbox(sheet["components"], sheet["wires"], sheet["labels"])
+                svg = _render_sch(sw, sh, sheet["components"], sheet["wires"],
+                                  sheet["labels"], sheet["texts"], sheet.get("sheet_props") or {},
+                                  bbox, harnesses=sheet.get("harnesses"),
+                                  signal_harnesses=sheet.get("signal_harnesses"),
+                                  ports=sheet.get("ports"))
+                prev = None
+                if sheet.get("path") and os.path.isfile(sheet["path"]):
+                    try:
+                        ole = OleFileIO(sheet["path"])
+                        try:
+                            prev = _extract_preview(ole)
+                        finally:
+                            ole.close()
+                    except Exception:
+                        prev = None
+                self._sheet_svg_cache[sname] = (svg, prev, bbox, sw, sh)
+            svg, prev, bbox, sw, sh = self._sheet_svg_cache[sname]
+            # 保留整机 sch_netlist 与 sch_texts，令审查和软硬联动不因切页丢失全局视野
+            sheet_nets = []
+            for n in (base.get("sch_netlist") or {}).get("nets") or []:
+                if sname in (n.get("sheets") or []):
+                    sheet_nets.append({"name": n.get("name") or "", "count": int(n.get("pin_total") or 0)})
+            m = dict(base)
+            m.update({
+                "kind": "sch",
+                "summary": {
+                    "type": "SCH", "file": sname,
+                    "sheet": "%s · %.1f × %.1f mm" % (_sp(sheet.get("sheet_props") or {}, "SHEETSTYLE", "Sheet"), sw, sh),
+                    "components": len(sheet["components"]),
+                    "wires": len(sheet["wires"]), "nets": len(sheet_nets),
+                },
+                "layers": [{"id": 1, "name": sname, "kind": "overlay", "color": "#8fd3a6"}],
+                "components": sheet["components"],
+                "nets": sheet_nets or base.get("nets", []),
+                "outline": bbox, "extents": _bbox_to_ext(bbox),
+                "stats": {
+                    "components": len(sheet["components"]), "wires": len(sheet["wires"]),
+                    "labels": len(sheet["labels"]), "nets": len(sheet_nets),
+                    "sheets": len(base.get("_sheets") or []),
+                },
+            })
+            self.model = m
+            self.svg_text = svg
+            self.preview_png = prev
+            self.active_view = "sch:" + sname
+            return self.state()
+        if vid.startswith("pcb:"):
+            target = vid[4:].strip().lower()
+            pf = next((x for x in (base.get("pcb_files") or [])
+                       if str(x.get("name") or "").lower() == target), None)
+            if pf is None or not os.path.isfile(pf.get("path") or ""):
+                raise RuntimeError("未找到关联 PCB 文件：%s" % vid[4:])
+            pcb_model, pcb_svg = self._load_cached_pcb(pf["path"])
+            m = dict(pcb_model)
+            if base.get("sch_netlist"):
+                m["sch_netlist"] = base["sch_netlist"]
+                m["sch_texts"] = base.get("sch_texts") or []
+                m["documents"] = base.get("documents") or []
+            self.model = m
+            self.svg_text = pcb_svg
+            self.preview_png = None
+            self.active_view = "pcb:" + pf["name"]
+            return self.state()
+        raise RuntimeError("未知视图：%s" % vid)
+
+    def locate(self, designator="", net=""):
+        """原理图 ↔ PCB 交叉探针：查询元件位号或网络在各页原理图及关联 PCB 上的精确坐标。"""
+        if not self.path:
+            raise RuntimeError("尚未打开硬件文件")
+        base = self._base_model or self.model or {}
+        des = str(designator or "").strip().upper()
+        net_q = str(net or "").strip().upper()
+        if not des and not net_q:
+            raise RuntimeError("请提供 designator 或 net")
+        # 解析网表别名（例如局部去重名 NET#2 -> 原网络名，或某元件引脚连到的网络）
+        net_aliases = {net_q} if net_q else set()
+        nl = (base.get("sch_netlist") or self.model.get("sch_netlist") or {})
+        for n in nl.get("nets") or []:
+            names_up = {str(n.get("name") or "").upper()} | {str(a or "").upper() for a in (n.get("aliases") or [])}
+            if net_q and net_q in names_up:
+                net_aliases |= {x for x in names_up if x}
+                # 去掉 #2 后缀的原始网络名以便在 PCB Nets6 中匹配
+                for x in list(net_aliases):
+                    if "#" in x:
+                        net_aliases.add(x.split("#", 1)[0])
+        sch_hits = []
+        sheets = list(base.get("_sheets") or [])
+        if not sheets and (self.model or {}).get("kind") == "sch":
+            sheets = [{"name": os.path.basename(self.path),
+                       "sheet_props": {}, "components": self.model.get("components") or [],
+                       "labels": []}]
+        for s in sheets:
+            sname = s.get("name") or ""
+            vid = ("sch:" + sname) if base.get("kind") == "project" else "sch"
+            if des:
+                for c in s.get("components") or []:
+                    if str(c.get("designator") or "").strip().upper() == des:
+                        sch_hits.append({
+                            "view": vid, "sheet": sname, "kind": "component",
+                            "designator": c.get("designator"), "comment": c.get("comment") or "",
+                            "x": c.get("x"), "y": c.get("y"),
+                            "x1": c.get("x1"), "y1": c.get("y1"), "x2": c.get("x2"), "y2": c.get("y2"),
+                        })
+            if net_aliases:
+                matched_pins = []
+                for n in nl.get("nets") or []:
+                    names_up = {str(n.get("name") or "").upper()} | {str(a or "").upper() for a in (n.get("aliases") or [])}
+                    if not (names_up & net_aliases) or sname not in (n.get("sheets") or [sname]):
+                        continue
+                    for p in n.get("pins") or []:
+                        if not p.get("sheet") or p.get("sheet") == sname:
+                            matched_pins.append(p)
+                if matched_pins:
+                    comp_map = {str(c.get("designator") or "").upper(): c for c in (s.get("components") or [])}
+                    p0 = matched_pins[0]
+                    c0 = comp_map.get(str(p0.get("designator") or "").upper()) or {}
+                    sch_hits.append({
+                        "view": vid, "sheet": sname, "kind": "net",
+                        "net": net, "pin_count": len(matched_pins),
+                        "designators": sorted({str(p.get("designator") or "") for p in matched_pins if p.get("designator")})[:12],
+                        "x": c0.get("x"), "y": c0.get("y"),
+                    })
+        pcb_hit = None
+        pcb_model = None
+        pcb_vid = ""
+        if (self.model or {}).get("kind") == "pcb":
+            pcb_model = self.model
+            pcb_vid = self.active_view or "pcb"
+        elif base.get("pcb_files"):
+            pf0 = base["pcb_files"][0]
+            if os.path.isfile(pf0.get("path") or "") and pf0.get("size", 0) > 64:
+                try:
+                    pcb_model, _ = self._load_cached_pcb(pf0["path"])
+                    pcb_vid = "pcb:" + pf0["name"]
+                except Exception:
+                    pcb_model = None
+        if pcb_model:
+            comp_by_idx = {c["index"]: c for c in (pcb_model.get("components") or []) if c.get("index") is not None}
+            comp_hit = None
+            if des:
+                comp_hit = next((c for c in (pcb_model.get("components") or [])
+                                 if str(c.get("designator") or "").strip().upper() == des), None)
+            pads_hit = []
+            for p in pcb_model.get("pads") or []:
+                c = comp_by_idx.get(p.get("component")) or {}
+                cdes = str(c.get("designator") or "").strip()
+                pnet = str(p.get("net_name") or "").strip()
+                if (des and cdes.upper() == des) or (net_aliases and pnet.upper() in net_aliases):
+                    pads_hit.append({
+                        "designator": cdes, "pad": p.get("name") or "",
+                        "net": pnet, "x": round(float(p.get("x") or 0), 3),
+                        "y": round(float(p.get("y") or 0), 3), "layer": p.get("layer"),
+                    })
+            if comp_hit or pads_hit:
+                cx = comp_hit["x"] if comp_hit else (sum(p["x"] for p in pads_hit) / len(pads_hit))
+                cy = comp_hit["y"] if comp_hit else (sum(p["y"] for p in pads_hit) / len(pads_hit))
+                pcb_hit = {
+                    "view": pcb_vid,
+                    "designator": comp_hit.get("designator") if comp_hit else "",
+                    "layer": comp_hit.get("layer") if comp_hit else "",
+                    "x": round(float(cx or 0), 3), "y": round(float(cy or 0), 3),
+                    "pad_count": len(pads_hit), "pads": pads_hit[:40],
+                }
+        return {"designator": designator, "net": net, "sch": sch_hits[:30], "pcb": pcb_hit}
 
     def state(self):
         # 读取时先取快照：/api/hw/close 可能并发把 path 清空
@@ -872,6 +1382,9 @@ class HardwareEngine:
             "extents": m.get("extents", {}),
             "stats": m.get("stats", {}),
             "documents": m.get("documents", []),
+            "views": self._available_views(),
+            "active_view": self.active_view,
+            "has_netlist": bool(m.get("sch_netlist")),
             "has_preview": bool(self.preview_png),
             "has_svg": bool(self.svg_text),
             "warnings": m.get("warnings", []),
@@ -894,8 +1407,11 @@ class HardwareEngine:
         path = self.path
         if not path:
             raise RuntimeError("尚未打开硬件文件")
-        if self._debug_cache is None:
-            self._debug_cache = analyze_debug(self.model)
+        target_model = self.model
+        # 在工程总览下若有主 PCB 且尚未切到单页，用工程模型（或融合主 PCB 焊盘坐标）输出完整接口信息
+        if self._debug_cache is None or getattr(self, "_debug_view", None) != self.active_view:
+            self._debug_cache = analyze_debug(target_model)
+            self._debug_view = self.active_view
         out = dict(self._debug_cache)
         out["path"] = path
         out["name"] = os.path.basename(path)
@@ -1355,7 +1871,10 @@ class HardwareEngine:
         preview = _extract_preview(ole)
         if preview is None:
             warnings.append("没有内嵌预览图，使用简化矢量图；复杂图形可能与 Altium 显示略有差异")
-        svg = _render_sch(sheet_w, sheet_h, components, wires, labels, texts, sheet_props, bbox)
+        svg = _render_sch(sheet_w, sheet_h, components, wires, labels, texts, sheet_props, bbox,
+                          harnesses=data.get("harnesses"),
+                          signal_harnesses=data.get("signal_harnesses"),
+                          ports=data.get("ports"))
         netlist = build_sch_netlist([data])
         warnings.extend(netlist.get("warnings") or [])
         nets = _nets_from_netlist(netlist)
@@ -2045,8 +2564,21 @@ def build_sch_netlist(sheets):
             if pwr.get("name"):
                 attach.append((float(pwr.get("x") or 0), float(pwr.get("y") or 0), "power", str(pwr["name"])))
         for port in sheet.get("ports") or []:
-            if port.get("name"):
-                attach.append((float(port.get("x") or 0), float(port.get("y") or 0), "port", str(port["name"])))
+            if not port.get("name"):
+                continue
+            px = float(port.get("x") or 0)
+            py = float(port.get("y") or 0)
+            pw = float(port.get("width") or 0)
+            if port.get("harness_type"):
+                continue  # Signal Harness 端口代表多芯线束束口，不把各芯导线短接成同一电气节点
+            attach.append((px, py, "port", str(port["name"])))
+            if pw > 0.01:
+                attach.append((px + pw, py, "port", str(port["name"])))
+        for hc_idx, hc in enumerate(sheet.get("harnesses") or []):
+            for e in hc.get("entries") or []:
+                if e.get("name"):
+                    attach.append((float(e.get("x") or 0), float(e.get("y") or 0), "harness_entry",
+                                   {"hc": hc_idx, "name": str(e["name"])}))
         for off in sheet.get("offsheet") or []:
             if off.get("name"):
                 attach.append((float(off.get("x") or 0), float(off.get("y") or 0), "offsheet", str(off["name"])))
@@ -2077,7 +2609,8 @@ def build_sch_netlist(sheets):
         def cluster(k):
             r = uf.find(k)
             return clusters.setdefault(r, {"pins": [], "labels": [], "power": [], "ports": [],
-                                           "offsheet": [], "entries": [], "no_erc": False})
+                                           "offsheet": [], "entries": [], "harness_entries": [],
+                                           "no_erc": False})
 
         for x, y, kind, payload in attach:
             c = cluster(_pkey(x, y))
@@ -2093,8 +2626,61 @@ def build_sch_netlist(sheets):
                 c["offsheet"].append(payload)
             elif kind == "entry":
                 c["entries"].append(payload)
+            elif kind == "harness_entry":
+                c["harness_entries"].append(payload)
             elif kind == "no_erc":
                 c["no_erc"] = True
+
+        # Signal Harness 束口拓扑：把本页 Signal Harness 粗线、Harness Connector 鼻端与 Harness Port 连成束，
+        # 使每个 Harness Connector 获得束标识（Port 名称与 HarnessType），供跨页按 (束标识, Entry 名) 一一配对。
+        hc_bundles = {}
+        harnesses_here = sheet.get("harnesses") or []
+        if harnesses_here:
+            huf = _UF()
+            hsegs = []
+            for sh in sheet.get("signal_harnesses") or []:
+                pts = sh.get("points") or []
+                for i in range(len(pts) - 1):
+                    x1, y1 = float(pts[i][0]), float(pts[i][1])
+                    x2, y2 = float(pts[i + 1][0]), float(pts[i + 1][1])
+                    ka, kb = _pkey(x1, y1), _pkey(x2, y2)
+                    huf.union(ka, kb)
+                    hsegs.append((x1, y1, x2, y2, ka))
+            # 某些图纸用普通导线或直接贴靠连接 Harness Connector 鼻端与 Port
+            for x1, y1, x2, y2, ka in segs:
+                huf.union(ka, _pkey(x2, y2))
+            hgrid = _SegGrid(hsegs + segs)
+            hport_pts = []
+            for port in sheet.get("ports") or []:
+                ht = str(port.get("harness_type") or "").strip()
+                nm = str(port.get("name") or "").strip()
+                if not (ht or nm):
+                    continue
+                px, py, pw = float(port.get("x") or 0), float(port.get("y") or 0), float(port.get("width") or 0)
+                keys_b = [k for k in (nm.upper(), ht.upper()) if k]
+                for pt_x in ((px, px + pw) if pw > 0.01 else (px,)):
+                    pk = _pkey(pt_x, py)
+                    huf.find(pk)
+                    for sk in hgrid.near(pt_x, py):
+                        huf.union(pk, sk)
+                    hport_pts.append((pk, keys_b))
+            for hc_idx, hc in enumerate(harnesses_here):
+                nx, ny = float(hc.get("nose_x") or 0), float(hc.get("nose_y") or 0)
+                nk = _pkey(nx, ny)
+                huf.find(nk)
+                for sk in hgrid.near(nx, ny):
+                    huf.union(nk, sk)
+                bkeys = []
+                ht = str(hc.get("harness_type") or "").strip().upper()
+                if ht:
+                    bkeys.append(ht)
+                nr = huf.find(nk)
+                for pk, pkeys in hport_pts:
+                    if huf.find(pk) == nr:
+                        for k in pkeys:
+                            if k not in bkeys:
+                                bkeys.append(k)
+                hc_bundles[hc_idx] = bkeys
 
         # 同页内：同名网络标号 / 端口 / 电源 / 跨页连接器 / Sheet Entry 视为同一网络
         # （Altium 按网络名连接；不同页的局部网络要到全局阶段再区分）
@@ -2113,6 +2699,7 @@ def build_sch_netlist(sheets):
         local_nets = []
         root_to_local = {}
         entry_map = {}
+        harness_entry_list = []
         for r, c in clusters.items():
             gr = uf2.find(r)
             li = root_to_local.get(gr)
@@ -2131,8 +2718,14 @@ def build_sch_netlist(sheets):
             for e in c["entries"]:
                 ln["entries"].append(str(e["name"]))
                 entry_map[(e["symbol"], str(e["name"]).upper())] = li
+            for he in c["harness_entries"]:
+                ename = str(he.get("name") or "").strip().upper()
+                for bk in hc_bundles.get(he.get("hc"), ()):
+                    if bk and ename:
+                        harness_entry_list.append((bk, ename, li))
         sheet_local.append(local_nets)
         entry_maps.append(entry_map)
+        sheet["_harness_entries_resolved"] = harness_entry_list
 
     guf = _UF()
 
@@ -2151,18 +2744,29 @@ def build_sch_netlist(sheets):
                     else:
                         owner[key] = gnode(si, li)
 
-    # 平坦设计（工程里没有 Sheet Symbol）：网络标号跨页同名相连
+    # 平坦设计（工程里没有 Sheet Symbol）：网络标号与普通 Port 跨页同名相连
     has_hierarchy = any(sheet.get("sheet_symbols") for sheet in sheets)
     if not has_hierarchy:
-        owner = {}
-        for si, local_nets in enumerate(sheet_local):
-            for li, ln in enumerate(local_nets):
-                for name in ln["labels"]:
-                    key = name.upper()
-                    if key in owner:
-                        guf.union(gnode(si, li), owner[key])
-                    else:
-                        owner[key] = gnode(si, li)
+        for kind in ("labels", "ports"):
+            owner = {}
+            for si, local_nets in enumerate(sheet_local):
+                for li, ln in enumerate(local_nets):
+                    for name in ln[kind]:
+                        key = name.upper()
+                        if key in owner:
+                            guf.union(gnode(si, li), owner[key])
+                        else:
+                            owner[key] = gnode(si, li)
+
+    # Signal Harness 跨页配对：相同 (束名/HarnessType, Entry 名) 在不同页的线束入口一一连通
+    h_owner = {}
+    for si, sheet in enumerate(sheets):
+        for bk, ename, li in sheet.pop("_harness_entries_resolved", ()):
+            hk = (bk, ename)
+            if hk in h_owner:
+                guf.union(gnode(si, li), h_owner[hk])
+            else:
+                h_owner[hk] = gnode(si, li)
 
     # 层次连接：父页 Sheet Symbol 的 Sheet Entry ↔ 子页同名 Port
     by_base = {}
@@ -2324,14 +2928,22 @@ def _sch_tree(ole):
     if ole.exists("Additional"):
         try:
             add = []
-            for typ, payload in _sch_records(ole.openstream("Additional")):
+            for k, (typ, payload) in enumerate(_sch_records(ole.openstream("Additional"))):
+                if k == 0:
+                    pr0 = _sch_props(payload)
+                    if "RECORD" not in pr0:
+                        add.append(None)
+                        continue
                 add.append({"props": _sch_props(payload), "children": []})
-            objs.extend(add)
             for j, obj in enumerate(add):
-                if "RECORD" not in obj["props"]:
+                if not obj or "RECORD" not in obj["props"]:
                     continue
-                idx = _sint(obj["props"], "OWNERINDEX", -1) + 1
-                owner = objs[idx] if 0 <= idx < len(objs) and objs[idx] and objs[idx] is not obj else sheet
+                if _sbool(obj["props"], "OWNERINDEXADDITIONALLIST"):
+                    idx = _sint(obj["props"], "OWNERINDEX", 0) + 1
+                    owner = add[idx] if 0 <= idx < len(add) and add[idx] and add[idx] is not obj else sheet
+                else:
+                    idx = _sint(obj["props"], "OWNERINDEX", -1) + 1
+                    owner = objs[idx] if 0 <= idx < len(objs) and objs[idx] and objs[idx] is not obj else sheet
                 if owner:
                     owner["children"].append(obj)
         except Exception:
@@ -2340,9 +2952,10 @@ def _sch_tree(ole):
 
 
 def _sch_connectivity(roots):
-    """提取连通性图元：导线、网络标号、电源端口、端口、跨页连接器、节点、No ERC、层次图符。"""
+    """提取连通性图元：导线、网络标号、电源端口、端口、跨页连接器、线束（Signal Harness）、节点、No ERC、层次图符。"""
     out = {"netlabels": [], "power": [], "ports": [], "offsheet": [], "junctions": [],
-           "no_erc": [], "sheet_symbols": [], "text_values": [], "params": []}
+           "no_erc": [], "sheet_symbols": [], "harnesses": [], "signal_harnesses": [],
+           "text_values": [], "params": []}
     seen_entries = set()
     for obj in _walk(roots):
         p = obj["props"]
@@ -2362,9 +2975,54 @@ def _sch_connectivity(roots):
         elif rec == 18:
             name = _sp(p, "NAME") or _sp(p, "TEXT")
             if name:
-                out["ports"].append({"name": name,
-                                     "x": _sxy(p, "LOCATION.X", "LOCATION.X_FRAC"),
-                                     "y": _sxy(p, "LOCATION.Y", "LOCATION.Y_FRAC")})
+                out["ports"].append({
+                    "name": name,
+                    "x": _sxy(p, "LOCATION.X", "LOCATION.X_FRAC"),
+                    "y": _sxy(p, "LOCATION.Y", "LOCATION.Y_FRAC"),
+                    "width": _sxy(p, "WIDTH", "WIDTH_FRAC"),
+                    "height": _sxy(p, "HEIGHT", "HEIGHT_FRAC") or (10.0 * SCH_UNIT_MM),
+                    "harness_type": _sp(p, "HARNESSTYPE"),
+                })
+        elif rec == 215:
+            hx = _sxy(p, "LOCATION.X", "LOCATION.X_FRAC")
+            hy = _sxy(p, "LOCATION.Y", "LOCATION.Y_FRAC")
+            hw = _sxy(p, "XSIZE", "XSIZE_FRAC")
+            hh = _sxy(p, "YSIZE", "YSIZE_FRAC")
+            hside = _sint(p, "HARNESSCONNECTORSIDE", 0)
+            prim = _sxy(p, "PRIMARYCONNECTIONPOSITION", "PRIMARYCONNECTIONPOSITION_FRAC")
+            htype = ""
+            hentries = []
+            for child in (obj.get("children") or []):
+                cp = child["props"]
+                crec = _sint(cp, "RECORD", -1)
+                if crec == 217 and not htype:
+                    htype = _sp(cp, "TEXT") or _sp(cp, "NAME")
+                elif crec == 216:
+                    en = _sp(cp, "NAME") or _sp(cp, "TEXT")
+                    if en:
+                        eside = _sint(cp, "SIDE", 0)
+                        try:
+                            dist = float(_sp(cp, "DISTANCEFROMTOP", "0") or 0) * 10.0 * SCH_UNIT_MM
+                        except Exception:
+                            dist = 0.0
+                        hentries.append({
+                            "name": en,
+                            "x": hx + (hw if eside == 1 else 0.0),
+                            "y": hy - dist,
+                            "side": eside,
+                        })
+            out["harnesses"].append({
+                "x": hx, "y": hy, "w": hw, "h": hh, "side": hside,
+                "nose_x": hx + (hw if hside == 1 else 0.0), "nose_y": hy - prim,
+                "harness_type": htype, "entries": hentries,
+            })
+        elif rec == 218:
+            n = _sint(p, "LOCATIONCOUNT", 0)
+            pts = [(_sxy(p, "X%d" % i, "X%d_FRAC" % i),
+                    _sxy(p, "Y%d" % i, "Y%d_FRAC" % i))
+                   for i in range(1, min(n, 2000) + 1)]
+            if len(pts) >= 2:
+                out["signal_harnesses"].append({"points": pts})
         elif rec == 19:
             name = _sp(p, "TEXT") or _sp(p, "NAME")
             if name:
@@ -2436,7 +3094,7 @@ def _sch_sheet_data(path, ole):
     components = _sch_components(roots)
     wires, labels, texts = _sch_wires_labels(roots)
     conn = _sch_connectivity(roots)
-    data = {"name": os.path.basename(str(path)), "sheet_props": sheet_props,
+    data = {"name": os.path.basename(str(path)), "path": str(path), "sheet_props": sheet_props,
             "components": components, "wires": wires, "labels": labels, "texts": texts}
     data.update(conn)
     return data
@@ -2471,7 +3129,8 @@ def _sch_audit_texts(sheets):
     return out[:4000]
 
 
-def _render_sch(w, h, components, wires, labels, texts, sheet_props, bbox=None):
+def _render_sch(w, h, components, wires, labels, texts, sheet_props, bbox=None,
+                harnesses=None, signal_harnesses=None, ports=None):
     if bbox and bbox.get("x2", 0) > bbox.get("x1", 0) and bbox.get("y2", 0) > bbox.get("y1", 0):
         x1, y1, x2, y2 = bbox["x1"], bbox["y1"], bbox["x2"], bbox["y2"]
         pad = max(2.0, max(x2 - x1, y2 - y1) * 0.06)
@@ -2487,6 +3146,9 @@ def _render_sch(w, h, components, wires, labels, texts, sheet_props, bbox=None):
                '</pattern></defs>')
     out.append('<style>.hwsvg{background:#0e1417}.hwsvg text{font-family:Consolas,monospace}'
                '.hwsvg .wire{stroke:#8fd3a6;stroke-width:.35;fill:none}'
+               '.hwsvg .harnesswire{stroke:#5da8e8;stroke-width:.85;fill:none;stroke-linecap:round}'
+               '.hwsvg .harnessbox{fill:#142330;fill-opacity:.72;stroke:#5da8e8;stroke-width:.32}'
+               '.hwsvg .portbox{fill:#242117;stroke:#e8d96a;stroke-width:.28}'
                '.hwsvg .symline{stroke:#d8bc68;stroke-width:.3;fill:none;stroke-linecap:round;stroke-linejoin:round}'
                '.hwsvg .symfill{fill:#d8bc68;fill-opacity:.32;stroke:#d8bc68;stroke-width:.25;stroke-linejoin:round}'
                '.hwsvg .compbox{fill:#1b2a30;stroke:#d8bc68;stroke-width:.28}'
@@ -2503,6 +3165,29 @@ def _render_sch(w, h, components, wires, labels, texts, sheet_props, bbox=None):
     # 原理图坐标原点在左下角，SVG 原点在左上角
     def Y(y):
         return h - y
+    for sh in (signal_harnesses or []):
+        pts = sh["points"]
+        d = "M %.3f %.3f" % (pts[0][0], Y(pts[0][1]))
+        for x, y in pts[1:]:
+            d += " L %.3f %.3f" % (x, Y(y))
+        out.append('<path class="harnesswire" d="%s"/>' % d)
+    for hc in (harnesses or []):
+        hx, hy, hw, hh = hc["x"], hc["y"], max(1.0, hc["w"]), max(1.0, hc["h"])
+        out.append('<rect class="harnessbox" x="%.3f" y="%.3f" width="%.3f" height="%.3f" rx=".6"/>' %
+                   (hx, Y(hy), hw, hh))
+        if hc.get("harness_type"):
+            out.append('<text class="lbl" fill="#7fc2f7" x="%.3f" y="%.3f">%s</text>' %
+                       (hx + 0.5, Y(hy) - 0.7, _esc(hc["harness_type"])))
+        for he in hc.get("entries") or []:
+            tx = he["x"] + (0.6 if he.get("side") == 0 else -1.8)
+            out.append('<text class="pinnum" fill="#9bcaf2" x="%.3f" y="%.3f">%s</text>' %
+                       (tx, Y(he["y"]) + 0.45, _esc(he["name"])))
+    for pt in (ports or []):
+        pw = float(pt.get("width") or 0)
+        ph = float(pt.get("height") or 2.54)
+        if pw > 0.2:
+            out.append('<rect class="portbox" x="%.3f" y="%.3f" width="%.3f" height="%.3f" rx=".4"/>' %
+                       (pt["x"], Y(pt["y"]) - ph / 2, pw, ph))
     for wire in wires:
         pts = wire["points"]
         d = "M %.3f %.3f" % (pts[0][0], Y(pts[0][1]))
@@ -2572,17 +3257,50 @@ def _render_sch(w, h, components, wires, labels, texts, sheet_props, bbox=None):
     return "".join(out)
 
 
+def _resolve_proj_doc(base: Path, rel: str):
+    p = (base / rel.replace("\\", "/")).resolve() if not os.path.isabs(rel) else Path(rel)
+    if p.is_file():
+        return p
+    want = os.path.basename(rel.replace("\\", "/")).lower()
+    search_dirs = [base]
+    if base.parent and base.parent != base:
+        for sub in ("SCH", "PCB", "sch", "pcb", "Schematic", "Layout"):
+            d = base.parent / sub
+            if d.is_dir() and d not in search_dirs:
+                search_dirs.append(d)
+    for d in search_dirs:
+        try:
+            for q in d.iterdir():
+                if q.is_file() and q.name.lower() == want:
+                    return q
+        except OSError:
+            continue
+    return None
+
+
 # ------------------------------------------------------------------ project
 def _load_project_impl(path):
     text = Path(path).read_text(encoding="utf-8", errors="replace")
     docs = []
+    seen_docs = set()
     base = Path(path).parent
+    section = ""
     for line in text.splitlines():
         line = line.strip()
-        if "=" in line and not line.startswith("["):
-            _, v = line.split("=", 1)
-            if v.lower().endswith((".schdoc", ".pcbdoc", ".pcblib", ".schlib")):
-                docs.append(v)
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            continue
+        if "=" in line and not line.startswith(";"):
+            k, v = line.split("=", 1)
+            k_low = k.strip().lower()
+            v = v.strip()
+            # 只提取真正的 DocumentPath=... 条目，排除 Configuration_Item* 等打印配置行
+            if k_low != "documentpath" and not section.startswith("document"):
+                continue
+            if k_low == "documentpath" and v.lower().endswith((".schdoc", ".pcbdoc", ".pcblib", ".schlib")):
+                if v not in seen_docs:
+                    seen_docs.add(v)
+                    docs.append(v)
     if not docs:
         try:
             docs = [p.name for p in sorted(base.iterdir())
@@ -2591,21 +3309,24 @@ def _load_project_impl(path):
             docs = []
     warnings = []
     parsed = []
+    pcb_files = []
     for rel in docs:
-        if not rel.lower().endswith(".schdoc"):
+        low = rel.lower()
+        if low.endswith(".pcbdoc"):
+            rp = _resolve_proj_doc(base, rel)
+            if rp is not None:
+                try:
+                    sz = rp.stat().st_size
+                except OSError:
+                    sz = 0
+                pcb_files.append({"name": rp.name, "path": str(rp), "size": sz})
             continue
-        p = base / rel.replace("\\", "/")
-        if not p.is_file():
-            # 工程里常见相对路径大小写/子目录差异：按文件名在工程目录下兜底查找
-            want = os.path.basename(rel.replace("\\", "/")).lower()
-            try:
-                cand = [q for q in base.iterdir() if q.is_file() and q.name.lower() == want]
-            except OSError:
-                cand = []
-            if not cand:
-                warnings.append("工程引用的原理图不存在：%s" % rel)
-                continue
-            p = cand[0]
+        if not low.endswith(".schdoc"):
+            continue
+        p = _resolve_proj_doc(base, rel)
+        if p is None:
+            warnings.append("工程引用的原理图不存在：%s" % rel)
+            continue
         try:
             ole = OleFileIO(str(p))
             try:
@@ -2617,6 +3338,8 @@ def _load_project_impl(path):
                     pass
         except Exception as e:
             warnings.append("解析 %s 失败：%s" % (rel, e))
+    # 主 PCB（体积最大）排在前面，便于交叉探针默认对齐主电路板
+    pcb_files.sort(key=lambda x: (-int(x.get("size") or 0), x.get("name") or ""))
     netlist = build_sch_netlist(parsed) if parsed else {"sheets": [], "nets": [], "stats": {}, "warnings": []}
     warnings.extend(netlist.get("warnings") or [])
     components = []
@@ -2629,13 +3352,15 @@ def _load_project_impl(path):
     nets = _nets_from_netlist(netlist)
     stats = {
         "documents": len(docs), "sheets": len(parsed),
+        "pcbs": len(pcb_files),
         "components": len(components), "nets": len(nets),
         "pins": int((netlist.get("stats") or {}).get("pins") or 0),
         "wires": sum(len(s.get("wires") or []) for s in parsed),
         "labels": sum(len(s.get("labels") or []) for s in parsed),
     }
     summary = {
-        "type": "PROJECT", "documents": len(docs), "sheets": len(parsed),
+        "type": "PROJECT", "file": os.path.basename(str(path)),
+        "documents": len(docs), "sheets": len(parsed), "pcbs": len(pcb_files),
         "components": len(components), "nets": len(nets),
     }
     model = {
@@ -2643,25 +3368,29 @@ def _load_project_impl(path):
         "layers": [], "components": components, "nets": nets, "outline": [],
         "extents": {"x1": 0, "y1": 0, "x2": 1, "y2": 1},
         "stats": stats, "warnings": warnings, "documents": docs,
+        "pcb_files": pcb_files, "_sheets": parsed,
         "sch_netlist": netlist, "sch_texts": _sch_audit_texts(parsed),
     }
     rows = []
     for s in parsed:
-        rows.append("%s · 器件 %d · 导线 %d · 标签 %d" % (
+        rows.append("[原理图] %s · 器件 %d · 导线 %d · 线束 %d" % (
             s.get("name") or "?", len(s.get("components") or []),
-            len(s.get("wires") or []), len(s.get("labels") or [])))
+            len(s.get("wires") or []), len(s.get("harnesses") or [])))
+    for pf in pcb_files:
+        rows.append("[PCB] %s · %.1f KB" % (pf["name"], (pf.get("size") or 0) / 1024.0))
     if not rows:
         rows = list(docs) or ["工程中没有找到原理图/PCB 文档"]
-    h = 110 + 22 * min(len(rows), 24)
+    h = 120 + 22 * min(len(rows), 28)
     parts = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 %d" data-coord="none">' % h,
              '<rect width="800" height="%d" fill="#0e1417"/>' % h,
-             '<text x="30" y="48" fill="#e8d96a" font-family="Consolas" font-size="24">Altium 工程</text>',
-             '<text x="30" y="78" fill="#9fb7a8" font-family="Consolas" font-size="13">'
-             + _esc("%d 个文档 · %d 页原理图 · %d 个器件 · %d 个网络" % (
-                 len(docs), len(parsed), len(components), len(nets))) + '</text>']
-    for i, row in enumerate(rows[:24]):
-        parts.append('<text x="30" y="%d" fill="#8fd3a6" font-family="Consolas" font-size="13">%s</text>'
-                     % (106 + i * 22, _esc(row)))
+             '<text x="30" y="46" fill="#e8d96a" font-family="Consolas" font-size="22">Altium 多页工程（上方下拉可切换任意原理图页或关联 PCB）</text>',
+             '<text x="30" y="76" fill="#9fb7a8" font-family="Consolas" font-size="13">'
+             + _esc("%d 个工程文档 · %d 页原理图 · %d 块 PCB · %d 个器件 · %d 个整机网络" % (
+                 len(docs), len(parsed), len(pcb_files), len(components), len(nets))) + '</text>']
+    for i, row in enumerate(rows[:28]):
+        col = "#7fc2f7" if row.startswith("[PCB]") else "#8fd3a6"
+        parts.append('<text x="30" y="%d" fill="%s" font-family="Consolas" font-size="13">%s</text>'
+                     % (106 + i * 22, col, _esc(row)))
     parts.append('</svg>')
     return model, None, "".join(parts)
 

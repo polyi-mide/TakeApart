@@ -6,6 +6,7 @@ Uses local sample fixtures when present; skips those cases otherwise.
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -459,7 +460,7 @@ from takeapart import chipdb
 
 p = chipdb.lookup_mcu("STM32F103C8T6")
 assert p and p["proc"] == "ARM:ARMv7-M" and p["base"] == "0x08000000" and "Cortex-M3" in p["core"], p
-assert chipdb.lookup_mcu("ESP32-C3")["proc"] == "riscv" and "RISC-V" in chipdb.lookup_mcu("ESP32-C3")["arch_label"]
+assert chipdb.lookup_mcu("ESP32-C3")["proc"] == "riscv32" and "RISC-V" in chipdb.lookup_mcu("ESP32-C3")["arch_label"]
 assert chipdb.lookup_mcu("ESP32-WROOM-32")["proc"] == "XTENSA"
 assert chipdb.lookup_mcu("RP2040")["base"] == "0x10000000"
 assert chipdb.lookup_mcu("NRF52832")["base"] == "0x00000000"
@@ -478,7 +479,21 @@ dbg2 = analyze_debug(model)
 assert dbg2["mcu"][0]["profile"]["proc"] == "ARM:ARMv7-M", dbg2["mcu"][0]
 assert dbg2["flash"][0]["capacity_bytes"] == 8 * 1024 * 1024 and dbg2["flash"][0]["capacity_label"] == "8 MB"
 assert any("MCU 档案" in n for n in dbg2["notes"]) and any("Flash 容量" in n for n in dbg2["notes"]), dbg2["notes"]
-print("    STM32F103C8T6 ->", p["core"], p["proc"], p["base"], "| W25Q64 ->", f["capacity_label"])
+assert dbg2["buses"][0]["exposed"] is True  # UART 网络连到 J1 排针
+iface_model = {
+    "kind": "sch", "nets": [], "pads": [], "texts": [], "layers": [],
+    "components": [
+        {"index": 0, "designator": "U1", "comment": "RTL8211E", "pattern": "QFN48"},
+        {"index": 1, "designator": "U2", "comment": "CH340C", "pattern": "SOP16"},
+        {"index": 2, "designator": "U3", "comment": "ATECC608A", "pattern": "SOIC8"},
+        {"index": 3, "designator": "U4", "comment": "TJA1050", "pattern": "SOIC8"},
+    ],
+}
+dbg3 = analyze_debug(iface_model)
+assert not dbg3["mcu"], dbg3["mcu"]  # PHY/串口桥/安全芯片/收发器不能误判成 MCU
+assert {x["type"] for x in dbg3["interfaces"]} == {"ethernet", "debug_bridge", "secure", "can"}, dbg3["interfaces"]
+print("    STM32F103C8T6 ->", p["core"], p["proc"], p["base"], "| W25Q64 ->", f["capacity_label"],
+      "| interfaces:", sorted(x["type"] for x in dbg3["interfaces"]))
 
 print("[13] hardware-software cross analysis")
 with tempfile.TemporaryDirectory() as td:
@@ -490,6 +505,7 @@ with tempfile.TemporaryDirectory() as td:
     root = td / "rootfs"
     (root / "etc" / "init.d").mkdir(parents=True)
     (root / "etc" / "shadow").write_text("root::19000:0:99999:7:::\n", encoding="utf-8")
+    (root / "etc" / "inittab").write_text("::respawn:/sbin/getty -L ttyS0 115200 vt100\n", encoding="utf-8")
     (root / "etc" / "init.d" / "rcS").write_text("telnetd -l /bin/sh\n", encoding="utf-8")
     (root / "etc" / "app.conf").write_text("password=SuperSecret123\n", encoding="utf-8")
     HW.path = str(td / "synthetic.PcbDoc")
@@ -516,8 +532,18 @@ with tempfile.TemporaryDirectory() as td:
     assert joint and joint[0]["severity"] == "high" and "调试" in joint[0]["title"], [r["title"] for r in joint]
     assert any("硬编码凭据" in r["title"] for r in joint), [r["title"] for r in joint]
     assert res["summary"]["high"] >= 1 and res["summary"]["total"] == len(res["risks"]), res["summary"]
+    # 新增：硬件攻击面 / 固件证据 / 软硬对应 / 下一步
+    surf = res["surface"]
+    assert surf["debug"] and any(b["exposed"] for b in surf["debug"]), surf["debug"]
+    assert surf["flags"]["has_uart"] and surf["flags"]["has_swd_jtag"], surf["flags"]
+    assert surf["storage"] and surf["storage"][0]["capacity_label"] == "8 MB", surf["storage"]
+    assert any(c["value"].startswith("ttyS") for c in res["evidence"]["console"]), res["evidence"]["console"]
+    assert any(x["value"] == "telnetd" for x in res["evidence"]["services"]), res["evidence"]["services"]
+    assert any(m["rule"] == "map-uart-console" for m in res["mapping"]), res["mapping"]
+    assert res["next_steps"], res["next_steps"]
     md = HW.cross_markdown(str(fw), str(root))
     assert "# TakeApart 软硬联动分析报告" in md and "STM32F103C8T6" in md and "联合风险" in md, md[:300]
+    assert "## 硬件攻击面" in md and "## 固件证据" in md and "## 软硬对应" in md and "## 建议下一步" in md, md[:500]
     # 同一参数命中缓存（返回同一对象副本）；改参数后重新分析
     res_again = HW.cross(str(fw), str(root))
     assert res_again["summary"] == res["summary"]
@@ -560,6 +586,311 @@ with tempfile.TemporaryDirectory() as td:
     print("    suggested:", sug["proc"], sug["base"], "| matches:", sorted(pairs),
           "| fit:", res["fit"]["firmware_label"], "/", res["fit"]["capacity_label"],
           "| risks:", res["summary"])
+
+print("[14] cross: hardware interface -> firmware attack surface mapping")
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    comps2 = [
+        {"designator": "U1", "comment": "STM32F103C8T6", "pattern": "LQFP48", "sheet": SHEET},
+        {"designator": "U2", "comment": "W25Q64JVSSIQ", "pattern": "SOIC8", "sheet": SHEET},
+        {"designator": "U3", "comment": "RTL8211E", "pattern": "QFN48", "sheet": SHEET},
+        {"designator": "U4", "comment": "CH340C", "pattern": "SOP16", "sheet": SHEET},
+        {"designator": "U5", "comment": "ATECC608A", "pattern": "SOIC8", "sheet": SHEET},
+        {"designator": "J1", "comment": "Header 4", "pattern": "HDR1X4", "sheet": SHEET},
+        {"designator": "J2", "comment": "RJ45", "pattern": "RJ45", "sheet": SHEET},
+    ]
+    nets2 = [
+        _net("3V3", [("U1", 1, "VDD")], power=True),
+        _net("GND", [("U1", 2, "GND")], power=True),
+        _net("BOOT0", [("U1", 3, "BOOT0"), ("J1", 1, "1")]),
+        _net("UART1_TX", [("U1", 4, "TX"), ("J1", 2, "2")]),
+        _net("UART1_RX", [("U1", 5, "RX"), ("J1", 3, "3")]),
+        _net("SWDIO", [("U1", 6, "SWDIO"), ("J1", 4, "4")]),
+        _net("SWCLK", [("U1", 7, "SWCLK"), ("J1", 4, "4")]),
+        _net("SPI1_CLK", [("U1", 8, "PA5"), ("U2", 1, "CLK"), ("J1", 4, "4")]),
+        _net("SPI1_CS", [("U1", 9, "PA4"), ("U2", 2, "CS#")]),
+        _net("ETH_TX+", [("U3", 1, "TX+"), ("J2", 1, "1")]),
+        _net("ETH_RX+", [("U3", 2, "RX+"), ("J2", 2, "2")]),
+        _net("USB_DP", [("U4", 1, "D+")]),
+        _net("USB_DM", [("U4", 2, "D-")]),
+        _net("I2C1_SDA", [("U1", 10, "PB7"), ("U5", 1, "SDA")]),
+    ]
+    model2 = {"kind": "sch", "components": comps2,
+              "nets": [{"name": n["name"], "count": n["pin_total"]} for n in nets2],
+              "sch_netlist": {"sheets": [SHEET], "nets": nets2,
+                              "stats": {"sheets": 1, "nets": len(nets2),
+                                        "pins": sum(n["pin_total"] for n in nets2)}},
+              "sch_texts": []}
+    fw2 = td / "fw2.bin"
+    fw2.write_bytes(b"\x00" * 32 + b"STM32F103C8T6 W25Q64JVSSIQ\nconsole=ttyS0,115200\n"
+                    b"bootargs=console=ttyS0,115200 root=/dev/mtdblock3\nsecure boot enabled\n")
+    root2 = td / "rootfs2"
+    (root2 / "etc" / "init.d").mkdir(parents=True)
+    (root2 / "etc" / "inittab").write_text("::respawn:/sbin/getty -L ttyS0 115200 vt100\n", encoding="utf-8")
+    (root2 / "etc" / "init.d" / "rcS").write_text("httpd -p 80\ntelnetd -l /bin/sh\n", encoding="utf-8")
+    (root2 / "etc" / "app.conf").write_text("password=SuperSecret123\n", encoding="utf-8")
+    HW.path = str(td / "board2.SchDoc")
+    HW.kind = "sch"
+    HW.model = model2
+    HW._debug_cache = None
+    HW._audit_cache = None
+    HW._cross_cache = {}
+    res5 = HW.cross(str(fw2), str(root2))
+    flags = res5["surface"]["flags"]
+    assert flags["has_ethernet"] and flags["has_network"] and flags["has_usb"], flags
+    assert flags["has_debug_bridge"] and flags["has_secure_element"], flags
+    types = {x["type"] for x in res5["surface"]["interfaces"]}
+    assert {"ethernet", "debug_bridge", "secure"} <= types, types
+    rules = {r["rule"] for r in res5["risks"] if r["source"] == "joint"}
+    assert "joint-uart-console" in rules, rules
+    assert "joint-network-services" in rules, rules
+    assert "joint-secure-element-plaintext" in rules, rules
+    map_rules = {m["rule"] for m in res5["mapping"]}
+    assert {"map-uart-console", "map-network", "map-secure"} <= map_rules, map_rules
+    # 架构不一致：ARM 板 + x86-64 ELF 固件
+    elf = bytearray(128)
+    elf[:4] = b"\x7fELF"
+    elf[4] = 2  # ELF64
+    elf[5] = 1  # LE
+    struct.pack_into("<H", elf, 18, 62)  # x86-64
+    bad = td / "x86.elf"
+    bad.write_bytes(bytes(elf))
+    HW._cross_cache = {}
+    res6 = HW.cross(str(bad), "")
+    assert res6["evidence"]["arch"]["match"] is False, res6["evidence"]["arch"]
+    assert any(r["rule"] == "joint-arch-mismatch" for r in res6["risks"]), [r["rule"] for r in res6["risks"]]
+    print("    interfaces:", sorted(types), "| joint rules:", sorted(rules),
+          "| arch mismatch ok")
+
+print("[15] watchdog threat hypotheses: hw + fw + lockout + exposed")
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    comps3 = [
+        {"designator": "U1", "comment": "STM32F103C8T6", "pattern": "LQFP48", "sheet": SHEET},
+        {"designator": "U2", "comment": "W25Q64JVSSIQ", "pattern": "SOIC8", "sheet": SHEET},
+        {"designator": "U6", "comment": "TPS3823-33DBVR", "pattern": "SOT23-5", "sheet": SHEET},
+        {"designator": "J1", "comment": "Header 4", "pattern": "HDR1X4", "sheet": SHEET},
+    ]
+    nets3 = [
+        _net("3V3", [("U1", 1, "VDD"), ("U6", 1, "VDD")], power=True),
+        _net("GND", [("U1", 2, "GND"), ("U6", 2, "GND")], power=True),
+        _net("WDI", [("U1", 9, "PA0"), ("U6", 3, "WDI"), ("J1", 1, "1")]),
+        _net("WDO", [("U6", 5, "WDO"), ("U1", 4, "NRST")]),
+        _net("UART1_TX", [("U1", 5, "TX"), ("J1", 2, "2")]),
+        _net("UART1_RX", [("U1", 6, "RX"), ("J1", 3, "3")]),
+        _net("SWDIO", [("U1", 7, "SWDIO"), ("J1", 4, "4")]),
+        _net("SWCLK", [("U1", 8, "SWCLK"), ("J1", 4, "4")]),
+    ]
+    model3 = {"kind": "sch", "components": comps3,
+              "nets": [{"name": n["name"], "count": n["pin_total"]} for n in nets3],
+              "sch_netlist": {"sheets": [SHEET], "nets": nets3,
+                              "stats": {"sheets": 1, "nets": len(nets3),
+                                        "pins": sum(n["pin_total"] for n in nets3)}},
+              "sch_texts": []}
+    fw3 = td / "fw3.bin"
+    fw3.write_bytes(b"\x00" * 32
+                    + b"STM32F103C8T6\x00W25Q64JVSSIQ\x00IWDG\x00HAL_IWDG_Refresh\x00"
+                    + b"timeout-sec=30\x00max_attempts=3\x00lockout\x00")
+    root3 = td / "rootfs3"
+    (root3 / "etc" / "init.d").mkdir(parents=True)
+    (root3 / "etc" / "init.d" / "rcS").write_text(
+        "echo 1 > /dev/watchdog\nwatchdogd -T 30\n", encoding="utf-8")
+    (root3 / "etc" / "app.conf").write_text("max_attempts=3\nlockout=1\n", encoding="utf-8")
+    HW.path = str(td / "board3.SchDoc")
+    HW.kind = "sch"
+    HW.model = model3
+    HW._debug_cache = None
+    HW._audit_cache = None
+    HW._cross_cache = {}
+    res7 = HW.cross(str(fw3), str(root3))
+    wd = res7["threats"]["watchdog"]
+    assert wd["present"] is True and wd["fw_present"] is True and wd["state"] == "hw+fw", wd
+    assert wd["reset_link"] is True and wd["exposed"] is True, wd
+    assert wd["wdi_pin"] and wd["wdi_pin"]["label"].startswith("U1.9"), wd["wdi_pin"]
+    assert any(x["designator"] == "U6" for x in wd["external_ics"]), wd["external_ics"]
+    assert res7["surface"]["flags"]["has_watchdog"] is True, res7["surface"]["flags"]
+    assert any(x["type"] == "watchdog" for x in res7["surface"]["interfaces"]), res7["surface"]["interfaces"]
+    assert any("timeout-sec=30" in x for x in wd["timeout_hints"]), wd["timeout_hints"]
+    hyps = {h["id"]: h for h in res7["threats"]["hypotheses"]}
+    assert {"wd-reverse-patch-feed", "wd-physical-bypass",
+            "wd-bruteforce-lockout", "wd-dos-feed-path"} <= set(hyps), sorted(hyps)
+    assert "逆向" in hyps["wd-reverse-patch-feed"]["techniques"]
+    assert "爆破" in hyps["wd-bruteforce-lockout"]["techniques"]
+    assert hyps["wd-reverse-patch-feed"]["steps"] and hyps["wd-physical-bypass"]["steps"]
+    rules7 = {r["rule"] for r in res7["risks"] if r["source"] == "joint"}
+    assert {"joint-watchdog-bypass", "joint-watchdog-exposed", "joint-auth-reset"} <= rules7, sorted(rules7)
+    assert any(m["rule"] == "map-watchdog" for m in res7["mapping"]), [m["rule"] for m in res7["mapping"]]
+    assert any("看门狗" in s for s in res7["next_steps"]), res7["next_steps"]
+    md7 = HW.cross_markdown(str(fw3), str(root3))
+    assert "## 硬件威胁假设（含看门狗）" in md7 and "逆向：定位并 patch 看门狗" in md7, md7[:400]
+    # 仅硬件：有看门狗、无固件线索 → 验证隐藏喂狗
+    HW._cross_cache = {}
+    res8 = HW.cross("", "")
+    wd8 = res8["threats"]["watchdog"]
+    assert wd8["present"] is True and wd8["fw_present"] is False and wd8["state"] == "hw-only", wd8
+    ids8 = {h["id"] for h in res8["threats"]["hypotheses"]}
+    assert "wd-verify-feed" in ids8, sorted(ids8)
+    # 仅固件：无外部看门狗、固件出现 IWDG → 内部/软件看门狗假设
+    HW.model = {"kind": "pcb", "nets": [], "pads": [], "texts": [], "components": [], "layers": []}
+    HW._debug_cache = None
+    HW._cross_cache = {}
+    res9 = HW.cross(str(fw3), "")
+    wd9 = res9["threats"]["watchdog"]
+    assert wd9["present"] is False and wd9["fw_present"] is True and wd9["state"] == "fw-only", wd9
+    ids9 = {h["id"] for h in res9["threats"]["hypotheses"]}
+    assert "wd-fw-only" in ids9, sorted(ids9)
+    print("    watchdog:", wd["state"], "| wdi:", wd["wdi_pin"]["label"],
+          "| hyps:", sorted(hyps), "| joint:", sorted(rules7))
+
+print("[16] more hardware-implied threat hypotheses (boot/flash/usb/fieldbus/rfid/cellular/gnss/sensor/actuator/keypad/pmic/backup/otp)")
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    comps4 = [
+        {"designator": "U1", "comment": "STM32F103C8T6", "pattern": "LQFP48", "sheet": SHEET},
+        {"designator": "U2", "comment": "W25Q64JVSSIQ", "pattern": "SOIC8", "sheet": SHEET},
+        {"designator": "U3", "comment": "TJA1050", "pattern": "SOIC8", "sheet": SHEET},
+        {"designator": "U4", "comment": "PN532", "pattern": "QFN40", "sheet": SHEET},
+        {"designator": "U5", "comment": "SIM7600", "pattern": "LGA", "sheet": SHEET},
+        {"designator": "U6", "comment": "NEO-6M", "pattern": "MODULE", "sheet": SHEET},
+        {"designator": "U7", "comment": "MPU6050", "pattern": "QFN24", "sheet": SHEET},
+        {"designator": "U8", "comment": "ULN2003", "pattern": "SOIC16", "sheet": SHEET},
+        {"designator": "U9", "comment": "AXP192", "pattern": "QFN", "sheet": SHEET},
+        {"designator": "J1", "comment": "Header 6", "pattern": "HDR1X6", "sheet": SHEET},
+        {"designator": "J2", "comment": "USB-C", "pattern": "TYPEC16", "sheet": SHEET},
+        {"designator": "J3", "comment": "KEYPAD", "pattern": "HDR1X4", "sheet": SHEET},
+    ]
+    nets4 = [
+        _net("3V3", [("U1", 1, "VDD"), ("U9", 1, "VIN")], power=True),
+        _net("GND", [("U1", 2, "GND"), ("U9", 2, "GND")], power=True),
+        _net("BOOT0", [("U1", 3, "BOOT0"), ("J1", 1, "1")]),
+        _net("UART1_TX", [("U1", 4, "TX"), ("J1", 2, "2")]),
+        _net("UART1_RX", [("U1", 5, "RX"), ("J1", 3, "3")]),
+        _net("SPI1_CLK", [("U1", 6, "PA5"), ("U2", 4, "CLK"), ("J1", 4, "4")]),
+        _net("SPI1_CS", [("U1", 7, "PA4"), ("U2", 1, "CS#")]),
+        _net("CAN_TX", [("U1", 8, "PA12"), ("U3", 1, "TXD")]),
+        _net("CAN_RX", [("U1", 9, "PA11"), ("U3", 4, "RXD")]),
+        _net("I2C1_SDA", [("U1", 10, "PB7"), ("U4", 1, "SDA"), ("U7", 1, "SDA"), ("U9", 3, "SDA")]),
+        _net("I2C1_SCL", [("U1", 11, "PB6"), ("U4", 2, "SCL"), ("U7", 2, "SCL"), ("U9", 4, "SCL")]),
+        _net("USB_DP", [("U1", 12, "PA12"), ("J2", 1, "D+")]),
+        _net("USB_DM", [("U1", 13, "PA11"), ("J2", 2, "D-")]),
+        _net("KEY_ROW0", [("U1", 14, "PB0"), ("J3", 1, "1")]),
+        _net("KEY_COL0", [("U1", 15, "PB1"), ("J3", 2, "2")]),
+        _net("VBAT", [("U1", 16, "VBAT")]),
+        _net("EFUSE", [("U1", 17, "EFUSE")]),
+    ]
+    model4 = {"kind": "sch", "components": comps4,
+              "nets": [{"name": n["name"], "count": n["pin_total"]} for n in nets4],
+              "sch_netlist": {"sheets": [SHEET], "nets": nets4,
+                              "stats": {"sheets": 1, "nets": len(nets4),
+                                        "pins": sum(n["pin_total"] for n in nets4)}},
+              "sch_texts": []}
+    fw4 = td / "fw4.bin"
+    fw4.write_bytes(
+        b"\x00" * 32
+        + b"STM32F103C8T6\x00W25Q64JVSSIQ\x00console=ttyS0,115200\x00fastboot\x00"
+        + b"socketcan\x00canopen\x00MIFARE\x00NFC\x00AT+CMGS\x00IMSI\x00"
+        + b"GPRMC\x00NMEA\x00MPU6050\x00accel\x00relay\x00motor\x00"
+        + b"PMIC\x00brownout\x00keypad\x00max_attempts=3\x00lockout\x00"
+        + b"vbat\x00backup\x00EFUSE\x00secure boot enabled\x00readout protection\x00")
+    root4 = td / "rootfs4"
+    (root4 / "etc" / "init.d").mkdir(parents=True)
+    (root4 / "etc" / "init.d" / "rcS").write_text("telnetd -l /bin/sh\n", encoding="utf-8")
+    HW.path = str(td / "board4.SchDoc")
+    HW.kind = "sch"
+    HW.model = model4
+    HW._debug_cache = None
+    HW._audit_cache = None
+    HW._cross_cache = {}
+    res10 = HW.cross(str(fw4), str(root4))
+    flags10 = res10["surface"]["flags"]
+    assert flags10["has_rfid"] and flags10["has_gnss"] and flags10["has_sensor"], flags10
+    assert flags10["has_actuator"] and flags10["has_pmic"] and flags10["has_can"], flags10
+    assert flags10["has_keypad"] and flags10["has_backup"] and flags10["has_otp"], flags10
+    types10 = {x["type"] for x in res10["surface"]["interfaces"]}
+    assert {"rfid", "gnss", "sensor", "actuator", "pmic", "can", "cellular"} <= types10, types10
+    ids10 = {h["id"] for h in res10["threats"]["hypotheses"]}
+    expected10 = {
+        "uart-console-access", "boot-download-bypass", "flash-dump-patch", "usb-download-mode",
+        "fieldbus-inject", "rfid-clone-replay", "cellular-at-injection", "gnss-spoof",
+        "sensor-spoof", "actuator-force", "keypad-bruteforce", "pmic-glitch",
+        "vbatt-retention", "otp-fuse-bypass",
+    }
+    assert expected10 <= ids10, sorted(ids10)
+    hyp10 = {h["id"]: h for h in res10["threats"]["hypotheses"]}
+    assert hyp10["rfid-clone-replay"]["pairing"] == "both", hyp10["rfid-clone-replay"]
+    assert hyp10["boot-download-bypass"]["pairing"] == "both", hyp10["boot-download-bypass"]
+    rules10 = {r["rule"] for r in res10["risks"] if r["source"] == "joint"}
+    assert {"joint-uart-console", "joint-boot-download", "joint-flash-exposed"} <= rules10, sorted(rules10)
+    map10 = {m["rule"] for m in res10["mapping"]}
+    assert {"map-rfid", "map-gnss", "map-sensor", "map-actuator", "map-pmic",
+            "map-keypad", "map-backup", "map-otp"} <= map10, sorted(map10)
+    md10 = HW.cross_markdown(str(fw4), str(root4))
+    assert "## 硬件威胁假设（含看门狗）" in md10 and "NFC/RFID" in md10 and "PMIC" in md10, md10[:400]
+    print("    types:", sorted(types10), "| hyps:", sorted(ids10))
 HW.reset()
+
+print("[17] Signal Harness netlist, 1-hop reachability, cross-probing & raw MMIO scan")
+from takeapart import mmio_db
+import struct
+
+# 合成 Signal Harness 双页子图：Core 页通过 Harness Connector (RECORD=215/216/218) + Port(RECORD=18)
+# 连到 Peripheral 页同名 Port，再经串阻 R10 (1-hop) 连到外露排针 J9
+_h_sheet_a = {
+    "name": "Core.SchDoc",
+    "components": [
+        {"designator": "U1", "comment": "STM32F407VGT6", "pattern": "LQFP100",
+         "pins": [_pin("1", "USART1_TX", 100, 100)]},
+    ],
+    "wires": [{"points": [(100, 100), (120, 100)]}],
+    "signal_harnesses": [{"points": [(140, 100), (160, 100)]}],
+    "harnesses": [
+        {"nose_x": 140, "nose_y": 100, "harness_type": "DBG_BUS",
+         "entries": [{"name": "UART_TX", "x": 120, "y": 100}]},
+    ],
+    "ports": [{"name": "DBG_PORT", "harness_type": "DBG_BUS", "x": 160, "y": 100, "width": 0}],
+    "netlabels": [], "power": [], "offsheet": [], "junctions": [], "no_erc": [], "sheet_symbols": [],
+}
+_h_sheet_b = {
+    "name": "Peripherals.SchDoc",
+    "components": [
+        {"designator": "R10", "comment": "22R", "pattern": "0402",
+         "pins": [_pin("1", "1", 40, 100), _pin("2", "2", 60, 100)]},
+        {"designator": "J9", "comment": "Header 1x3", "pattern": "HDR1X3",
+         "pins": [_pin("1", "1", 80, 100)]},
+    ],
+    "wires": [{"points": [(60, 100), (80, 100)]}],
+    "signal_harnesses": [{"points": [(10, 100), (20, 100)]}],
+    "harnesses": [
+        {"nose_x": 20, "nose_y": 100, "harness_type": "DBG_BUS",
+         "entries": [{"name": "UART_TX", "x": 40, "y": 100}]},
+    ],
+    "ports": [{"name": "DBG_PORT", "harness_type": "DBG_BUS", "x": 10, "y": 100, "width": 0}],
+    "netlabels": [{"name": "MCU_DBG_TX", "x": 70, "y": 100}],
+    "power": [], "offsheet": [], "junctions": [], "no_erc": [], "sheet_symbols": [],
+}
+_h_nl = build_sch_netlist([_h_sheet_a, _h_sheet_b])
+_tx_nets = [n for n in _h_nl["nets"] if any(p["designator"] == "U1" for p in n["pins"])]
+assert _tx_nets and any(p["designator"] == "R10" for p in _tx_nets[0]["pins"]), _h_nl
+_h_comps = _h_sheet_a["components"] + _h_sheet_b["components"]
+_h_model = {
+    "kind": "project",
+    "components": _h_comps,
+    "nets": [{"name": n["name"], "count": n["pin_total"]} for n in _h_nl["nets"]],
+    "sch_netlist": _h_nl,
+    "sch_texts": [],
+}
+_h_audit = hwaudit.audit_schematic(_h_model)
+assert any(f["rule"] == "debug-exposed" and "J9" in (f.get("evidence", {}).get("components") or [])
+           for f in _h_audit["findings"]), _h_audit["findings"]
+
+# 合成 STM32 裸机固件：Cortex-M 向量表 + 字面量池指向 GPIOA (0x40020014) 与 USART1 (0x40011004)
+_fake_fw = bytearray(256)
+struct.pack_into("<II", _fake_fw, 0, 0x20020000, 0x08000041)
+struct.pack_into("<II", _fake_fw, 0x80, 0x40020014, 0x40011004)
+_mm = mmio_db.scan_raw_mmio(bytes(_fake_fw), "STM32F407VGT6", base=0x08000000)
+assert _mm["vector_table"] and _mm["vector_table"]["reset_handler"] == "0x08000040", _mm
+_pnames = {h["peripheral"] for h in _mm["hits"]}
+assert {"GPIOA", "USART1"} <= _pnames, _mm
+print("    Signal Harness + 1-hop reachability -> J9 exposed; raw MMIO ->", sorted(_pnames))
 
 print("HW SMOKE: PASS")
