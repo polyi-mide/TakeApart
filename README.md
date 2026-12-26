@@ -176,7 +176,7 @@ vendor/
 
 - 所有路径均相对项目根解析；挪动整个 `TakeApart` 目录后直接双击 `TakeApart.exe`（或 `start.bat`）继续用。
 - GDB 检测顺序：`vendor/gdb/gdb.exe`（优先）→ 设置里保存的 `gdb_cmd`。设置页可改，也可填远程 `target remote`。
-- **许可证**：TakeApart 自身代码为 MIT（见根目录 `LICENSE`）；Ghidra 为 Apache-2.0、JDK 为 GPLv2+CE、GDB 为 GPLv3+，完整清单与源码获取说明见 `THIRD-PARTY-NOTICES.md`，许可证全文在 `LICENSES/`。包内不含 IDA Pro / Hex-Rays 任何组件，整包可公开分发。
+- **许可证**：TakeApart 自身代码为 MIT + Commons Clause 1.0（见根目录 `LICENSE`：允许使用、修改与再分发，但不得借本软件对外售卖/牟利，公司内部使用不受限）；Ghidra 为 Apache-2.0、JDK 为 GPLv2+CE、GDB 为 GPLv3+，完整清单与源码获取说明见 `THIRD-PARTY-NOTICES.md`，许可证全文在 `LICENSES/`。包内不含 IDA Pro / Hex-Rays 任何组件，整包可公开分发。
 - 中文路径：JVM 的 classpath 不允许非 ASCII 字符（Ghidra 会设置 `-Djava.system.class.loader`），所以程序启动时会在 `%LOCALAPPDATA%\TakeApart\ascii-root` 建立指向项目根的目录联接，并以 ASCII 路径启动静态分析 worker；JPype 的 `org.jpype.jar` 也会复制到 `%LOCALAPPDATA%\TakeApart\jpype-support`。这些目录仅本机存在，删除项目后可用 `rmdir` 清理。
 
 ## 资源占用与退出释放
@@ -341,7 +341,7 @@ GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest` 上跑**不�
 
 ## 许可证
 
-- **TakeApart 自身代码**：MIT，全文见根目录 `LICENSE`。
+- **TakeApart 自身代码**：MIT + Commons Clause 1.0（允许使用、修改与再分发，但不得借本软件对外售卖/牟利；公司内部使用不受限），全文见根目录 `LICENSE`。
 - **第三方组件**：完整清单、版权人、许可证与再分发说明见 `THIRD-PARTY-NOTICES.md`；GPLv3、LGPLv3、LGPL-2.1、Apache-2.0、MIT、BSD、PSF、zlib、ncurses、GCC Runtime Exception 等许可证全文在 `LICENSES/`。
 - **GDB 17.2（GPLv3+）**：许可证文本 `vendor/gdb/COPYING`，对应源码获取地址与同目录 DLL 清单见 `vendor/gdb/README-LICENSE.md`。
 - **Temurin JDK 25（GPLv2+CE）**：许可证与第三方声明在 `vendor/jdk/legal/`、`vendor/jdk/NOTICE`；源码见 Adoptium / OpenJDK。

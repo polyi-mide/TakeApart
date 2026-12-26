@@ -163,7 +163,7 @@ vendor/
 
 - All paths resolve relative to the project root; move the `TakeApart` folder freely.
 - GDB detection: `vendor/gdb/gdb.exe` first, then the `gdb_cmd` setting (which only accepts `gdb.exe` / `gdb`).
-- **Licenses**: TakeApart is MIT (`LICENSE`); Ghidra is Apache-2.0, JDK is GPLv2+CE, GDB is GPLv3+ — see `THIRD-PARTY-NOTICES.md` and `LICENSES/`. No IDA Pro / Hex-Rays component is included; the whole bundle can be redistributed.
+- **Licenses**: TakeApart is MIT + Commons Clause 1.0 (`LICENSE` — free to use, modify and redistribute, but not to sell or profit from the Software itself; internal company use is unrestricted); Ghidra is Apache-2.0, JDK is GPLv2+CE, GDB is GPLv3+ — see `THIRD-PARTY-NOTICES.md` and `LICENSES/`. No IDA Pro / Hex-Rays component is included; the whole bundle can be redistributed.
 - **Resource use and cleanup on exit**: the main process joins a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) at startup. Closing the window / Ctrl+C runs a bounded shutdown (agent, local LLM, GDB + debuggee, MCP, debug decompiler, Ghidra worker in parallel, ~9 s cap); even on crash or a forced kill from Task Manager the kernel terminates every child (Ghidra worker + JVM, gdb and the debuggee, llama-server, MCP node trees, Edge window, conhost) when the job handle closes.
 - **Adaptive JVM heap + OOM retry**: the static-analysis worker sizes its JVM heap from physical RAM and file size (small files: max(2 GB, 25% of RAM), capped at 4 GB; files over 16 MB: max(4 GB, 40% of RAM); overall cap min(50% of RAM, 8 GB)). If auto-analysis still hits `OutOfMemoryError: Java heap space`, the parent restarts the worker with a 1.5× larger heap (up to 2 retries, capped at 8 GB) and retries automatically, restoring the default heap after success; only if that is still not enough does it fail with a hint to override via the `TAKEAPART_JVM_XMX` environment variable (e.g. `8g`). G1 is configured to return unused heap when idle (`MaxHeapFreeRatio=30`, `G1PeriodicGCInterval=60000`, `-ShrinkHeapInSteps`). The static toolbar has a **Close target** button that shuts the Ghidra worker down so its JVM memory is released immediately; switching to a different static target also shuts the old worker down first (reopening the same path still reuses the warm JVM), preventing Ghidra native memory/metaspace from accumulating across repeated opens.
 - **Temp files and project dirs**: stdin-debug output temp files and GDB temp copies are deleted at session end/exit; `data/db/projects/p<pid>_*` is removed on project close, worker exit or server shutdown; leftovers from a previous crash (`takeapart_out_*`, dead-pid project dirs) are cleaned on the next start / next sample open.
@@ -256,7 +256,7 @@ The static and dynamic core paths need `vendor/` (Ghidra/JDK/GDB), which GitHub-
 
 ## License
 
-- **TakeApart**: MIT (`LICENSE`).
+- **TakeApart**: MIT + Commons Clause 1.0 (free to use, modify and redistribute, but no selling or profiting from the Software itself; internal company use is unrestricted; see `LICENSE`).
 - **Third-party components**: see `THIRD-PARTY-NOTICES.md`; full license texts are in `LICENSES/`. No IDA Pro, Hex-Rays decompiler or other commercially licensed files are included.
 
 ## Threat model
