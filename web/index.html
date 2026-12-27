@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TakeApart · 逆向工作台</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23151a21'/%3E%3Cpath d='M8 21l5-10 3 6 2-3 6 7z' fill='%235cc98a'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/css/probe.css">
 <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
@@ -205,6 +206,7 @@
         <span id="gdbPath" class="mono small dim" title="GDB 命令">自动检测…</span>
         <span class="grow"></span>
         <span id="dbgStatus" class="chip gray">未连接</span>
+        <button id="btnProbe" class="ghost small" aria-expanded="false" aria-controls="probePanel">硬件探针 · SWD</button>
         <button id="btnAttach" class="ghost small" title="附加到已运行的进程">附加进程</button>
       </div>
       <div class="row">
@@ -226,6 +228,32 @@
       </div>
     </div>
 
+    <section id="probePanel" class="hidden" aria-label="硬件探针连接器">
+      <div class="row" id="probeSetup">
+        <label>服务<select id="probeKind"></select></label>
+        <label id="probeAdapterRow">探针<select id="probeAdapter"><option value="stlink">ST-Link</option><option value="cmsis-dap">DAP-Link / CMSIS-DAP</option></select></label>
+        <label id="probeChipRow">板上芯片<select id="probeChip"></select></label>
+        <label><span id="probeTargetLabel">目标</span><input id="probeTarget" spellcheck="false" maxlength="64"></label>
+        <label>SWD · kHz<input id="probeSpeed" type="number" min="10" max="10000" value="1000"></label>
+        <label>GDB 端口<input id="probePort" type="number" min="1024" max="65533" value="3333"></label>
+        <button id="probeRefresh" class="ghost">重新检测</button>
+      </div>
+      <div id="probeSymbols" class="row">
+        <input id="probeElf" class="grow" spellcheck="false" placeholder="ARM ELF 路径（可选，仅加载符号，留空也可连接）">
+        <button id="probeCurrent" class="ghost">用当前文件</button>
+        <button id="probeConnect">连接并复位暂停</button>
+      </div>
+      <div id="probeHint" class="dim small"></div>
+      <button id="probeCancel" class="ghost small hidden">取消连接</button>
+      <div id="probeMessage" role="status"></div>
+      <div id="probeWatch" class="row hidden">
+        <label>外设寄存器<input id="probeAddr" placeholder="0x… 32 位地址" spellcheck="false"></label>
+        <button id="probeRead" class="ghost">开始观察</button>
+        <output class="mono" id="probeValue"></output>
+        <span class="dim small grow">暂停时每秒读取一次，请避开读后清零寄存器</span>
+        <button id="probeDisconnect" class="ghost danger">断开探针</button>
+      </div>
+    </section>
     <div class="dbggrid">
       <aside class="dbgcol">
         <div class="card">
@@ -439,6 +467,7 @@
           <div id="hwPaneDebug" class="pane">
             <div class="row hwtools">
               <span id="hwDebugSummary" class="dim small grow"></span>
+              <button id="btnHwProbe" class="ghost small" title="在动态调试页按本板芯片配置 SWD，不会自动复位">连接 SWD 探针</button>
               <button id="btnHwBom" class="ghost small" title="把当前元件导出为 CSV（位号/型号/封装/坐标）">导出 BOM</button>
             </div>
             <div id="hwDebug" class="list"></div>
@@ -900,6 +929,7 @@
 </div>
 
 <script src="/static/js/app.js"></script>
+<script src="/static/js/probe.js"></script>
 <script src="/static/js/model.js"></script>
 <script src="/static/js/features.js"></script>
 </body>

@@ -5,7 +5,6 @@ command at a Linux/WSL gdb or use `target remote` for ELF/pwn work).
 """
 
 import ctypes
-import hashlib
 import os
 import re
 import shlex
@@ -23,6 +22,7 @@ except Exception:  # pragma: no cover
     capstone = None
 
 from . import lifecycle
+from .runtime_paths import directory_alias, runtime_dir
 
 _win_helpers = None
 _win_helpers_lock = threading.Lock()
@@ -265,50 +265,34 @@ def _is_ascii(s):
     return all(ord(c) < 128 for c in s)
 
 
-def gdb_safe_path(path):
-    """MinGW gdb opens files with the ANSI codepage, so non-ASCII paths fail.
-    Build an ASCII alias (8.3 name, then junction, then temp copy)."""
+def _gdb_path(path, *, copy=False):
+    """Return the usable path and ownership of any copy made for this load."""
     path = os.path.abspath(path)
     if os.name != "nt" or _is_ascii(path):
-        return path
-    short = _win_short_path(path)
-    if _is_ascii(short):
-        return short
-    parent, name = os.path.split(path)
-    digest = hashlib.md5(parent.encode("utf-8")).hexdigest()[:10]
-    link = os.path.join(tempfile.gettempdir(), f"takeapart_{digest}")
-    if not os.path.exists(link):
-        try:
-            subprocess.run(
-                ["cmd", "/c", "mklink", "/J", link, parent],
-                capture_output=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except Exception:
-            pass
-    candidate = os.path.join(link, name)
-    if os.path.exists(candidate) and _is_ascii(candidate):
-        return candidate
-    # last resort: copy the binary to an ASCII temp path
+        return path, False
+    if not copy:
+        short = _win_short_path(path)
+        if _is_ascii(short) and os.path.isfile(short) and os.path.samefile(short, path):
+            return short, False
+        parent, name = os.path.split(path)
+        if _is_ascii(name):
+            try:
+                alias = directory_alias(parent) / name
+                if alias.samefile(path):
+                    return str(alias), False
+            except (OSError, RuntimeError):
+                pass
+    ext = os.path.splitext(path)[1]
+    if not re.fullmatch(r"\.[a-zA-Z0-9]{1,12}", ext):
+        ext = ".bin"
+    fd, dst = tempfile.mkstemp(prefix="gdb-", suffix=ext, dir=runtime_dir())
+    os.close(fd)
     try:
-        tmpdir = os.path.join(tempfile.gettempdir(), "takeapart_files")
-        os.makedirs(tmpdir, exist_ok=True)
-        ext = os.path.splitext(name)[1]
-        dst = os.path.join(tmpdir, f"target_{digest}{ext}")
-        shutil.copy2(path, dst)
-        return dst
+        shutil.copyfile(path, dst)
     except Exception:
-        return path
-
-
-def _is_temp_copy(path):
-    """gdb_safe_path 退路生成的临时副本（位于 <temp>/takeapart_files 下）可随时删除。"""
-    try:
-        tmp = os.path.abspath(tempfile.gettempdir())
-        return os.path.normcase(os.path.dirname(os.path.abspath(path))) == \
-            os.path.normcase(os.path.join(tmp, "takeapart_files"))
-    except Exception:
-        return False
+        os.unlink(dst)
+        raise
+    return dst, True
 
 
 # ----------------------------- gdb session -----------------------------
@@ -338,6 +322,7 @@ class GdbSession:
         self.stop_seq = 0
         self.file_path = ""
         self.remote = ""
+        self._probe = False
         self.arch = "x86-64"
         self.breakpoints = {}
         self.modules = []
@@ -473,7 +458,7 @@ class GdbSession:
                 if payload.get("id"):
                     self.thread_id = str(payload.get("id"))
             elif klass == "thread-group-started":
-                if payload.get("pid"):
+                if payload.get("pid") and not self.remote:  # 远端 PID 不属于本机
                     self.pid = int(payload.get("pid"))
             elif klass == "thread-group-exited":
                 self.running = False
@@ -497,18 +482,23 @@ class GdbSession:
             self._log(text)
             return
 
-    def _reader_loop(self):
+    def _reader_loop(self, proc):
         try:
-            for line in self.proc.stdout:
+            for line in proc.stdout:
+                if self.proc is not proc:
+                    return
                 self._ingest(line.rstrip("\r\n"))
         except Exception as e:
             self._log(f"[gdb] reader error: {e}")
         finally:
             with self._io_cv:
-                self.running = False
-                if self.active:
-                    self._log("[gdb] 调试器进程已退出")
                 self._io_cv.notify_all()
+            # Wake send() before taking the session lock. A replacement session
+            # may already own the UI by the time this reader gets the lock.
+            with self._lock:
+                if self.proc is proc:
+                    self._log("[gdb] 调试器进程已退出")
+                    self._shutdown_locked()
 
     def _require(self):
         if not self.proc or self.proc.poll() is not None:
@@ -560,14 +550,21 @@ class GdbSession:
             return list(self.console)[-count:] if count else []
 
     # ---------- lifecycle ----------
-    def start(self, gdb_cmd):
+    def start(self, gdb_cmd, *, probe=False):
         with self._lock:
             if self.proc and self.proc.poll() is None and self.active:
                 return {"already": True}
             self._shutdown_locked()
+            self._probe = False
+            self.remote = ""
+            self.file_path = ""
+            self._gdb_cmd = gdb_cmd
+            self._ascii_path = ""
             argv = _split_command(gdb_cmd)
             if not argv:
                 raise RuntimeError("GDB 命令为空")
+            if probe:
+                argv += ["-nx", "-iex", "set auto-load off"]
             argv += ["--interpreter=mi2", "-q"]
             try:
                 self.proc = subprocess.Popen(
@@ -594,7 +591,7 @@ class GdbSession:
                 self._awaiting = None
             self.console.clear()
             self.console_seq = 0
-            self._reader = threading.Thread(target=self._reader_loop, name="gdb-reader", daemon=True)
+            self._reader = threading.Thread(target=self._reader_loop, args=(self.proc,), name="gdb-reader", daemon=True)
             self._reader.start()
         for cmd in ("-gdb-set confirm off", "-gdb-set pagination off",
                     "-gdb-set mi-async on", "-gdb-set width 0",
@@ -605,45 +602,70 @@ class GdbSession:
                 pass
         return {"already": False}
 
-    def load(self, path, remote="", arch="x86-64"):
+    def load(self, path, remote="", arch="x86-64", *, probe=False):
         with self._lock:
             self._require()
-            self._cleanup_attach()
-            self.file_path = os.path.abspath(path)
-            self.remote = (remote or "").strip()
-            self.arch = arch or "x86-64"
-            self.exited = False
-            self.stopped = False
-            self.running = False
-            self.pid = None
-            self.stop_reason = ""
-            self.breakpoints = {}
-            self.modules = []
-            self._snap = None
-            self._snap_seq = -1
-            self._prev_reg_vals = {}
+            # GDB can retain symbols and a live inferior after rejecting a file.
+            # Replace a populated session before assigning any new target state.
+            if self.remote or self.file_path or self.pid or self._attach:
+                self._shutdown_locked()
+                self.start(self._gdb_cmd, probe=probe)
+            try:
+                return self._load_locked(path, remote, arch, probe)
+            except Exception:
+                self._shutdown_locked()
+                raise
+
+    def _load_locked(self, path, remote, arch, probe):
+        self._probe = probe
+        self.file_path = "" if probe and not path else os.path.abspath(path)
+        self.remote = (remote or "").strip()
+        self.arch = arch or "x86-64"
+        self.exited = False
+        self.stopped = False
+        self.running = False
+        self.pid = None
+        self.stop_reason = ""
+        self.breakpoints = {}
+        self.modules = []
+        self._snap = None
+        self._snap_seq = -1
+        self._prev_reg_vals = {}
+        if probe and not path:
+            self.send("-gdb-set architecture arm")
+        else:
             self._log(f"[takeapart] 载入 {self.file_path}")
             if not os.path.exists(self.file_path):
                 raise RuntimeError(f"文件不存在: {self.file_path}")
-            old_tmp = getattr(self, "_ascii_temp", "")
-            target = gdb_safe_path(self.file_path)
-            if old_tmp and old_tmp != target:
-                self._remove_temp(old_tmp)
-            self._ascii_path = target
-            self._ascii_temp = target if _is_temp_copy(target) else ""
-            self.send(f"-file-exec-and-symbols {_mi_cstr(target)}", timeout=60)
+            target, owned = _gdb_path(self.file_path)
             try:
-                self.send("-break-delete", timeout=10)
+                try:
+                    self.send(f"-file-exec-and-symbols {_mi_cstr(target)}", timeout=60)
+                except RuntimeError as exc:
+                    if owned or target == self.file_path or "No such file" not in str(exc):
+                        raise
+                    # Some MinGW builds resolve the junction to its Unicode path.
+                    target, owned = _gdb_path(self.file_path, copy=True)
+                    self.send(f"-file-exec-and-symbols {_mi_cstr(target)}", timeout=60)
             except Exception:
-                pass
-            if self.remote:
-                self._log(f"[takeapart] 连接远程目标 {self.remote}")
-                self.send(f"-target-select remote {self.remote}", timeout=30)
-                self.stopped = True
-                self.running = False
-                self.stop_seq += 1
-                self.stop_reason = "connected"
-            return {"file": self.file_path, "remote": self.remote, "arch": self.arch}
+                if owned:
+                    self._remove_temp(target)
+                raise
+            self._ascii_path = target
+            self._ascii_temp = target if owned else ""
+        try:
+            self.send("-break-delete", timeout=10)
+        except Exception:
+            pass
+        if self.remote:
+            self._log(f"[takeapart] 连接远程目标 {self.remote}")
+            self.send(f"-target-select remote {self.remote}", timeout=30)
+            self.stopped = True
+            self.running = False
+            self.stop_seq += 1
+            self.stop_reason = "connected"
+        self._require()
+        return {"file": self.file_path, "remote": self.remote, "arch": self.arch}
 
     def run(self, args="", cwd="", stop_at_main=True, stdin_file=""):
         with self._lock:
@@ -759,6 +781,8 @@ class GdbSession:
 
     def _image_base(self, pid=None):
         if os.name != "nt":
+            return None
+        if self.remote:
             return None
         pid = pid or self.pid
         if not pid:
@@ -932,7 +956,7 @@ class GdbSession:
             if not self.running:
                 return {"was_running": False}
             stopped_before = self.stop_seq
-            pid = self.pid
+            pid = None if self.remote else self.pid
             ok = False
             if pid:
                 try:
@@ -1027,8 +1051,10 @@ class GdbSession:
 
     def _shutdown_locked(self):
         self._cleanup_attach()
-        inferior = self.pid if (self.pid and not self.exited) else None
         proc = self.proc
+        inferior = None
+        if proc and proc.poll() is None and not self.remote and not self.exited:
+            inferior = self.pid
         if proc and proc.poll() is None:
             try:
                 proc.stdin.write("-gdb-exit\n")
@@ -1046,7 +1072,14 @@ class GdbSession:
         tmp = getattr(self, "_ascii_temp", "")
         self._ascii_temp = ""
         self._remove_temp(tmp)
+        self._reset_session()
+
+    def _reset_session(self):
         self.proc = None
+        self.file_path = ""
+        self._ascii_path = ""
+        self.remote = ""
+        self._probe = False
         self.active = False
         self.running = False
         self.stopped = False
@@ -1089,7 +1122,7 @@ class GdbSession:
                 except OSError:
                     pass
         proc = self.proc
-        pid = self.pid
+        pid = self.pid if proc and proc.poll() is None and not self.remote else None
         if proc is not None:
             lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
             self._close_proc_pipes(proc)
@@ -1098,25 +1131,8 @@ class GdbSession:
         tmp = getattr(self, "_ascii_temp", "")
         self._ascii_temp = ""
         self._remove_temp(tmp)
-        self.proc = None
-        self.active = False
-        self.running = False
-        self.stopped = False
-        self.exited = False
-        self.pid = None
-        with self._io_cv:
-            self._results.clear()
-            self._awaiting = None
-        self.breakpoints = {}
-        self.modules = []
-        self._reg_names = None
-        self._prev_reg_vals = {}
-        self._snap = None
-        self._snap_seq = -1
-        self.thread_id = ""
-        self.frame_level = 0
+        self._reset_session()
 
-    # ---------- breakpoints ----------
     def _store_bkpt(self, b):
         if not isinstance(b, dict):
             return None
@@ -1291,6 +1307,8 @@ class GdbSession:
     def attach_pid(self, pid):
         with self._lock:
             self._require()
+            if self.remote:
+                raise RuntimeError("远程会话不能附加本机进程，请先加载本地程序")
             if not getattr(self, "_ascii_path", ""):
                 raise RuntimeError("请先“加载”目标程序（用于符号与断点），再附加进程")
             pid = int(pid)
@@ -1528,7 +1546,7 @@ class GdbSession:
                 "r0", "r1", "r2", "r3", "r4", "x0", "x1", "x2", "x3", "x4",
                 "a0", "a1", "a2", "a3", "sp", "lr", "ra"}
         probed = {}
-        probes_left = 8
+        probes_left = 0 if self._probe else 8  # 不自动解引用可能指向读清零外设的寄存器
         for r in regs:
             nm = r["name"]
             val_s = r["value"]
@@ -1588,6 +1606,8 @@ class GdbSession:
 
     def snapshot(self, force=False):
         with self._lock:
+            if self.proc and self.proc.poll() is not None:
+                self._shutdown_locked()
             base = {
                 "active": bool(self.active),
                 "running": bool(self.running),
