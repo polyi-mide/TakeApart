@@ -53,7 +53,7 @@ def _kernel32():
     return _k32
 
 
-def install_job_object():
+def install_job_object(*, process_memory_limit=0):
     """把当前进程放进 kill-on-close 的 Job；幂等，任何失败都静默忽略。"""
     global _job_handle
     if os.name != "nt" or _job_handle:
@@ -116,6 +116,9 @@ def install_job_object():
                 return False
             info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
             info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if process_memory_limit:
+                info.BasicLimitInformation.LimitFlags |= 0x100  # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+                info.ProcessMemoryLimit = process_memory_limit
             ok = k32.SetInformationJobObject(
                 job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                 ctypes.byref(info), ctypes.sizeof(info))

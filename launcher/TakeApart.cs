@@ -29,6 +29,7 @@ static class Program
     {
         return File.Exists(Path.Combine(root, "vendor\\python\\pythonw.exe"))
             && Directory.Exists(Path.Combine(root, "vendor\\python\\Lib\\site-packages\\fastapi"))
+            && File.Exists(Path.Combine(root, "vendor\\python\\Lib\\site-packages\\pypdf\\__init__.py"))
             && File.Exists(Path.Combine(root, "takeapart\\desktop.py"));
     }
 

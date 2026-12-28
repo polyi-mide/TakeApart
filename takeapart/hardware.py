@@ -857,6 +857,26 @@ def analyze_debug(model):
             sch_pins.setdefault(str(net.get("name") or ""), []).append(p)
 
     groups = {}
+    if model.get("kind") == "pinout":
+        for c in comps:
+            for pin in (c.get("pins") or []):
+                pname = str(pin.get("name") or c.get("comment") or "").strip()
+                hit = _match_bus(pname)
+                if not hit:
+                    continue
+                bus, signals, prefix = hit
+                key = (bus, prefix or bus)
+                g = groups.setdefault(key, {"bus": bus, "group": key[1], "signals": {}, "nets": {}})
+                for sig in signals:
+                    g["signals"][sig] = True
+                g["nets"].setdefault(pname, []).append({
+                    "designator": c.get("designator") or "",
+                    "pad": pin.get("number") or "",
+                    "x": 0.0, "y": 0.0,
+                    "layer": "PDF P%s" % (c.get("page") or "?"),
+                    "hole": 0.0,
+                    "pin_name": pin.get("detail") or "",
+                })
     for net in model.get("nets") or []:
         name = str(net.get("name") or "")
         hit = _match_bus(name)
@@ -1048,6 +1068,7 @@ class HardwareEngine:
         self._base_svg = ""
         self._base_preview = None
         self._pcb_cache = {}
+        self._pcb_locate_cache = {}
         self._sheet_svg_cache = {}
         self.error = ""
         self._lock = None
@@ -1068,6 +1089,7 @@ class HardwareEngine:
         self._base_svg = ""
         self._base_preview = None
         self._pcb_cache = {}
+        self._pcb_locate_cache = {}
         self._sheet_svg_cache = {}
         self.error = ""
         self._debug_cache = None
@@ -1081,11 +1103,29 @@ class HardwareEngine:
         if not p.is_file():
             raise RuntimeError("文件不存在：%s" % p)
         suffix = p.suffix.lower()
-        self.reset()
-        if suffix not in (".schdoc", ".pcbdoc", ".pcblib", ".schlib", ".prjpcb"):
-            raise RuntimeError("暂不支持 %s；请选择 .SchDoc / .PcbDoc / .PcbLib / .PrjPcb" % (suffix or "该类型"))
+        if suffix == ".kicad_pro":
+            sch_cand = p.with_suffix(".kicad_sch")
+            pcb_cand = p.with_suffix(".kicad_pcb")
+            if sch_cand.is_file():
+                p = sch_cand
+                suffix = ".kicad_sch"
+            elif pcb_cand.is_file():
+                p = pcb_cand
+                suffix = ".kicad_pcb"
+            else:
+                raise RuntimeError("KiCad 工程同目录下未找到同名的 .kicad_sch 或 .kicad_pcb 文件")
+        extra = suffix in (".kicad_sch", ".kicad_pcb", ".pdf")
+        if not extra:
+            self.reset()
+        if not extra and suffix not in (".schdoc", ".pcbdoc", ".pcblib", ".schlib", ".prjpcb"):
+            raise RuntimeError("暂不支持 %s；请选择 Altium、KiCad (.kicad_sch/.kicad_pcb/.kicad_pro) 或 PDF 引脚表" % (suffix or "该类型"))
         try:
-            if suffix == ".prjpcb":
+            if extra:
+                from .hw_import import load
+                model, svg = load(p)
+                self.reset()
+                preview = None
+            elif suffix == ".prjpcb":
                 model, preview, svg = self._load_project(p)
             else:
                 ole = OleFileIO(str(p))
@@ -1145,20 +1185,61 @@ class HardwareEngine:
         key = str(pcb_path)
         if key in self._pcb_cache:
             return self._pcb_cache[key]
-        ole = OleFileIO(key)
-        try:
-            pcb_model = self._load_pcb(Path(key), ole)
-            pcb_svg = _render_pcb(pcb_model)
-        finally:
+        if key.lower().endswith(".kicad_pcb"):
+            from .hw_import import load as load_hw_import
+            pcb_model, pcb_svg = load_hw_import(Path(key))
+        else:
+            ole = OleFileIO(key)
             try:
-                ole.close()
-            except Exception:
-                pass
+                pcb_model = self._load_pcb(Path(key), ole)
+                pcb_svg = _render_pcb(pcb_model)
+            finally:
+                try:
+                    ole.close()
+                except Exception:
+                    pass
         # 单块多层大 PCB 的图元与矢量 SVG 可占上百 MB，只保留当前活跃的 1 块 PCB 缓存
         if len(self._pcb_cache) >= 1:
             self._pcb_cache.clear()
         self._pcb_cache[key] = (pcb_model, pcb_svg)
         return pcb_model, pcb_svg
+
+    def _load_pcb_locate_index(self, pcb_path):
+        """轻量提取 PCB 元件与焊盘坐标（跳过 Tracks6/Polygons6/Regions6 及几十 MB 的整板 SVG 渲染），
+        专供原理图 ↔ PCB 交叉探针毫秒级低内存查询。"""
+        key = str(pcb_path)
+        if key in self._pcb_cache:
+            full_m, _ = self._pcb_cache[key]
+            return {"components": full_m.get("components") or [], "pads": full_m.get("pads") or []}
+        if key in self._pcb_locate_cache:
+            return self._pcb_locate_cache[key]
+        if key.lower().endswith(".kicad_pcb"):
+            from .hw_import import load as load_hw_import
+            km, _ = load_hw_import(Path(key))
+            lite = {"components": km.get("components") or [], "pads": km.get("pads") or []}
+            if len(self._pcb_locate_cache) >= 2:
+                self._pcb_locate_cache.clear()
+            self._pcb_locate_cache[key] = lite
+            return lite
+        ole = OleFileIO(key)
+        try:
+            nets = self._pcb_nets(ole)
+            components = self._pcb_components(ole)
+            pads = self._pcb_pads(ole, {}, [])
+        finally:
+            try:
+                ole.close()
+            except Exception:
+                pass
+        net_names = [n["name"] for n in nets]
+        for pad in pads:
+            raw = pad.get("net", -1)
+            pad["net_name"] = net_names[raw + 1] if isinstance(raw, int) and 0 <= raw + 1 < len(net_names) else ""
+        if len(self._pcb_locate_cache) >= 2:
+            self._pcb_locate_cache.clear()
+        lite = {"components": components, "pads": pads}
+        self._pcb_locate_cache[key] = lite
+        return lite
 
     def select_view(self, view_id):
         """在 .PrjPcb 工程内切换：工程总览 / 指定原理图页 / 关联 PCB（保持整机网表供审查与联动共用）。"""
@@ -1167,12 +1248,17 @@ class HardwareEngine:
         base = self._base_model
         vid = str(view_id or "").strip()
         if not vid or vid == "overview" or base.get("kind") != "project":
+            # 切回工程总览时释放重量级整板 PCB 走线/铜皮/SVG 缓存
+            self._pcb_cache.clear()
             self.model = base
             self.svg_text = self._base_svg
             self.preview_png = self._base_preview
             self.active_view = "overview" if base.get("kind") == "project" else base.get("kind", "")
             return self.state()
         if vid.startswith("sch:"):
+            # 从 PCB 视图切回原理图页时立即释放几十 MB 的整板 PCB 图元与 SVG
+            if self._pcb_cache:
+                self._pcb_cache.clear()
             target = vid[4:].strip().lower()
             sheet = next((s for s in (base.get("_sheets") or [])
                           if str(s.get("name") or "").lower() == target), None)
@@ -1181,7 +1267,9 @@ class HardwareEngine:
             sname = sheet["name"]
             if sname not in self._sheet_svg_cache:
                 sw, sh = _sch_sheet_size(sheet.get("sheet_props") or {})
-                bbox = _sch_bbox(sheet["components"], sheet["wires"], sheet["labels"])
+                bbox = _sch_bbox(sheet["components"],
+                                 sheet["wires"] + (sheet.get("signal_harnesses") or []),
+                                 sheet["labels"] + [dict(name=t["text"], **t) for t in (sheet.get("texts") or [])])
                 svg = _render_sch(sw, sh, sheet["components"], sheet["wires"],
                                   sheet["labels"], sheet["texts"], sheet.get("sheet_props") or {},
                                   bbox, harnesses=sheet.get("harnesses"),
@@ -1197,7 +1285,7 @@ class HardwareEngine:
                             ole.close()
                     except Exception:
                         prev = None
-                while len(self._sheet_svg_cache) >= 6:
+                while len(self._sheet_svg_cache) >= 3:
                     self._sheet_svg_cache.pop(next(iter(self._sheet_svg_cache)), None)
                 self._sheet_svg_cache[sname] = (svg, prev, bbox, sw, sh)
             svg, prev, bbox, sw, sh = self._sheet_svg_cache[sname]
@@ -1316,7 +1404,7 @@ class HardwareEngine:
             pf0 = base["pcb_files"][0]
             if os.path.isfile(pf0.get("path") or "") and pf0.get("size", 0) > 64:
                 try:
-                    pcb_model, _ = self._load_cached_pcb(pf0["path"])
+                    pcb_model = self._load_pcb_locate_index(pf0["path"])
                     pcb_vid = "pcb:" + pf0["name"]
                 except Exception:
                     pcb_model = None
@@ -1360,7 +1448,7 @@ class HardwareEngine:
             outline = outline[:20000]
         net_counts = {}
         layer_counts = {}
-        for key in ("tracks", "vias", "arcs", "fills", "pads", "regions", "polygons"):
+        for key in ("tracks", "vias", "arcs", "fills", "pads", "regions", "polygons", "graphics"):
             for p in m.get(key) or []:
                 name = p.get("net_name") or ""
                 if name:
@@ -1431,7 +1519,7 @@ class HardwareEngine:
         if not path:
             raise RuntimeError("尚未打开硬件文件")
         if not (self.model or {}).get("sch_netlist"):
-            raise RuntimeError("原理图审查需要打开 .SchDoc 或 .PrjPcb 工程（当前文件不是原理图）")
+            raise RuntimeError("审查需要带网表的原理图或工程")
         if self._audit_cache is None:
             from . import hwaudit
             self._audit_cache = hwaudit.audit_schematic(self.model)
@@ -1497,9 +1585,17 @@ class HardwareEngine:
                 return (m.group(1).upper(), int(m.group(2)), des)
             return ("~", 0, des)
 
-        comps.sort(key=sort_key)
+        if self.kind != "pinout":
+            comps.sort(key=sort_key)
         buf = io.StringIO()
         writer = csv.writer(buf, lineterminator="\n")
+        if (self.model or {}).get("kind") == "pinout":
+            writer.writerow(["页码", "引脚号", "引脚名", "封装", "其他列"])
+            for c in comps:
+                for pin in c["pins"]:
+                    writer.writerow([c["page"], cell(pin["number"]), cell(pin["name"]),
+                                     cell(pin.get("package")), cell(pin["detail"])])
+            return "\ufeff" + buf.getvalue()
         writer.writerow(["位号", "型号/值", "封装", "层", "X(mm)", "Y(mm)", "旋转(度)"])
         for c in comps[:20000]:
             writer.writerow([
@@ -2148,7 +2244,9 @@ def _render_pcb(m):
         col = "#f0b45a" if lid == 74 else _layer_color(lid)
         body = _pad_svg(p, X, Y, col)
         cname = comp_des.get(p.get("component"), "")
-        if cname:
+        if p.get("kicad_pad"):
+            body = '<g data-comp="%s" data-net="%s">%s</g>' % (_esc(cname), _esc(p.get("net_name", "")), body)
+        elif cname:
             body = '<g data-comp="%s">%s</g>' % (_esc(cname), body)
         add(lid, body)
     # Texts6 已包含真实丝印/装配文字（含位号、型号、引脚号与 .Designator 等特殊字符串）：
@@ -2529,7 +2627,7 @@ def _pin_sort_key(pin):
     return (s, 0, "")
 
 
-def build_sch_netlist(sheets):
+def build_sch_netlist(sheets, *, case_sensitive=False, annotate=False):
     """从多页原理图提取结果构建整机网表。
 
     sheets 每项字段：name、components（含 pins[{name,number,x,y}]）、wires[{points}]、
@@ -2690,6 +2788,16 @@ def build_sch_netlist(sheets):
                                 bkeys.append(k)
                 hc_bundles[hc_idx] = bkeys
 
+        if annotate:
+            # Keep references until the final (deduplicated) net names are known.
+            for wire in sheet["wires"]:
+                cluster(_pkey(*wire["points"][0])).setdefault("objects", []).append(wire)
+            for comp in sheet["components"]:
+                for pin in comp["pins"]:
+                    cluster(_pkey(pin["x2"], pin["y2"])).setdefault("objects", []).append(pin)
+            for label in sheet["netlabels"] + sheet["power"]:
+                cluster(_pkey(label["x"], label["y"])).setdefault("objects", []).append(label)
+
         # 同页内：同名网络标号 / 端口 / 电源 / 跨页连接器 / Sheet Entry 视为同一网络
         # （Altium 按网络名连接；不同页的局部网络要到全局阶段再区分）
         uf2 = _UF()
@@ -2699,7 +2807,7 @@ def build_sch_netlist(sheets):
             names_here = list(c["labels"]) + list(c["power"]) + list(c["ports"]) + list(c["offsheet"]) \
                 + [str(e.get("name") or "") for e in c["entries"] if e.get("name")]
             for name in names_here:
-                key = name.upper()
+                key = name if case_sensitive else name.upper()
                 if key in owner:
                     uf2.union(r, owner[key])
                 else:
@@ -2717,6 +2825,8 @@ def build_sch_netlist(sheets):
                 local_nets.append({"pins": [], "labels": [], "power": [], "ports": [],
                                    "offsheet": [], "entries": [], "no_erc": False})
             ln = local_nets[li]
+            if annotate:
+                ln.setdefault("objects", []).extend(c.get("objects", []))
             ln["pins"].extend(c["pins"])
             ln["labels"].extend(c["labels"])
             ln["power"].extend(c["power"])
@@ -2746,7 +2856,7 @@ def build_sch_netlist(sheets):
         for si, local_nets in enumerate(sheet_local):
             for li, ln in enumerate(local_nets):
                 for name in ln[kind]:
-                    key = name.upper()
+                    key = name if case_sensitive else name.upper()
                     if key in owner:
                         guf.union(gnode(si, li), owner[key])
                     else:
@@ -2760,7 +2870,7 @@ def build_sch_netlist(sheets):
             for si, local_nets in enumerate(sheet_local):
                 for li, ln in enumerate(local_nets):
                     for name in ln[kind]:
-                        key = name.upper()
+                        key = name if case_sensitive else name.upper()
                         if key in owner:
                             guf.union(gnode(si, li), owner[key])
                         else:
@@ -2818,6 +2928,8 @@ def build_sch_netlist(sheets):
             g = groups.setdefault(root, {"pins": [], "labels": [], "power": [], "ports": [],
                                          "offsheet": [], "entries": [], "no_erc": False,
                                          "sheets": set()})
+            if annotate:
+                g.setdefault("objects", []).extend(ln["objects"])
             g["pins"].extend(ln["pins"])
             g["labels"].extend(ln["labels"])
             g["power"].extend(ln["power"])
@@ -2881,6 +2993,10 @@ def build_sch_netlist(sheets):
         used[base] = n + 1
         if n:
             net["name"] = "%s#%d" % (base, n + 1)
+    if annotate:
+        for group, net in zip(groups.values(), nets):
+            for obj in group["objects"]:
+                obj["net_name"] = net["name"]
     nets.sort(key=lambda n: (0 if n["power"] else 1, n["name"].upper()))
     if len(nets) > _SCH_MAX_NETS:
         warnings.append("网络数量超过上限 %d，仅保留前 %d 个" % (_SCH_MAX_NETS, _SCH_MAX_NETS))
@@ -3201,7 +3317,8 @@ def _render_sch(w, h, components, wires, labels, texts, sheet_props, bbox=None,
         d = "M %.3f %.3f" % (pts[0][0], Y(pts[0][1]))
         for x, y in pts[1:]:
             d += " L %.3f %.3f" % (x, Y(y))
-        out.append('<path class="wire" d="%s"/>' % d)
+        attr = ' data-net="%s"' % _esc(wire["net_name"]) if wire.get("net_name") else ""
+        out.append('<path class="wire"%s d="%s"/>' % (attr, d))
     for c in components:
         x1, y1, x2, y2 = c["x1"], c["y1"], c["x2"], c["y2"]
         label = c.get("designator") or c.get("pattern") or "?"
@@ -3231,8 +3348,9 @@ def _render_sch(w, h, components, wires, labels, texts, sheet_props, bbox=None,
             out.append('<rect class="compbox" x="%.3f" y="%.3f" width="%.3f" height="%.3f"/>' %
                        (x1, Y(y2), max(0.8, x2 - x1), max(0.8, y2 - y1)))
         for pin in c.get("pins", []):
-            out.append('<line class="pin" x1="%.3f" y1="%.3f" x2="%.3f" y2="%.3f"/>' %
-                       (pin["x"], Y(pin["y"]), pin["x2"], Y(pin["y2"])))
+            attr = ' data-net="%s"' % _esc(pin["net_name"]) if pin.get("net_name") else ""
+            out.append('<line class="pin"%s x1="%.3f" y1="%.3f" x2="%.3f" y2="%.3f"/>' %
+                       (attr, pin["x"], Y(pin["y"]), pin["x2"], Y(pin["y2"])))
             num = pin.get("number") or ""
             if num:
                 mx, my = (pin["x"] + pin["x2"]) / 2, (pin["y"] + pin["y2"]) / 2
@@ -3257,7 +3375,7 @@ def _render_sch(w, h, components, wires, labels, texts, sheet_props, bbox=None,
         out.append('</g>')
     for l in labels:
         out.append('<text class="lbl" data-net="%s" x="%.3f" y="%.3f">%s</text>' %
-                   (_esc(l["name"]), l["x"], Y(l["y"]) - 0.5, _esc(l["name"])))
+                   (_esc(l.get("net_name") or l["name"]), l["x"], Y(l["y"]) - 0.5, _esc(l["name"])))
     for t in texts:
         out.append('<text class="lbl" x="%.3f" y="%.3f">%s</text>' % (t["x"], Y(t["y"]) - 0.5, _esc(t["text"][:80])))
     out.append('</g>')
@@ -3371,13 +3489,18 @@ def _load_project_impl(path):
         "documents": len(docs), "sheets": len(parsed), "pcbs": len(pcb_files),
         "components": len(components), "nets": len(nets),
     }
+    audit_texts = _sch_audit_texts(parsed)
+    # 网表与审查文本构建完毕后，丢弃单页原理图中仅供连通性计算使用的临时图元，降低多页工程常驻内存
+    for s in parsed:
+        for transient_key in ("junctions", "no_erc", "sheet_symbols", "offsheet", "text_values", "params"):
+            s.pop(transient_key, None)
     model = {
         "kind": "project", "summary": summary,
         "layers": [], "components": components, "nets": nets, "outline": [],
         "extents": {"x1": 0, "y1": 0, "x2": 1, "y2": 1},
         "stats": stats, "warnings": warnings, "documents": docs,
         "pcb_files": pcb_files, "_sheets": parsed,
-        "sch_netlist": netlist, "sch_texts": _sch_audit_texts(parsed),
+        "sch_netlist": netlist, "sch_texts": audit_texts,
     }
     rows = []
     for s in parsed:

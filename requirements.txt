@@ -8,6 +8,7 @@ anyio==4.16.0
 capstone==5.0.9
 pywebview==6.2.1
 pythonnet==3.2.1
+pypdf==6.21.4
 
 # 静态分析内核（Ghidra + PyGhidra）由 scripts\fetch-ghidra.ps1 首次下载安装，版本与 SHA-256 写死在脚本里：
 #   Ghidra 12.2（build 20261016） / Temurin JDK 25.0.5.1+2

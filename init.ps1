@@ -214,7 +214,7 @@ function Ensure-Python {
     $site = Join-Path $pyDir "Lib\site-packages"
     New-Item -ItemType Directory -Force -Path $site | Out-Null
 
-    $probe = "import fastapi, uvicorn, capstone, pydantic, webview, clr_loader, pythonnet"
+    $probe = "import fastapi, uvicorn, capstone, pydantic, webview, clr_loader, pythonnet; from pypdf import PdfReader"
     $ready = ((Run-Native $py @("-c", $probe) -Quiet) -eq 0)
     if ($ready -and -not $Force) {
         Say "Python 依赖已就绪"
