@@ -27,6 +27,7 @@ exit /b 0
 if not exist "%~dp0vendor\python\pythonw.exe" exit /b 1
 if not exist "%~dp0vendor\python\Lib\site-packages\fastapi" exit /b 1
 if not exist "%~dp0vendor\python\Lib\site-packages\pypdf\__init__.py" exit /b 1
+if not exist "%~dp0vendor\python\Lib\site-packages\pypdf-7.2.0.dist-info\METADATA" exit /b 1
 exit /b 0
 :initfailed
 echo.

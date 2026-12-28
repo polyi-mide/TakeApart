@@ -54,7 +54,7 @@ TakeApart 自身代码以 **MIT + Commons Clause 1.0** 许可证发布（见根�
 | pydantic_core 2.50.5 | MIT | Pydantic 贡献者 |
 | pyghidra 3.2.0 | Apache-2.0 | DC3 / NSA Ghidra 团队 |
 | pythonnet 3.2.1 | MIT | Python.NET 贡献者 |
-| pypdf 6.21.4 | BSD-3-Clause | Mathieu Fenniak 及 pypdf 贡献者（PDF 引脚表文字提取） |
+| pypdf 7.2.0 | BSD-3-Clause | Mathieu Fenniak 及 pypdf 贡献者（PDF 引脚表文字提取） |
 | pywebview 6.2.1 | BSD-3-Clause | Roman Sirokov |
 | starlette 1.10.0 | BSD-3-Clause | Tom Christie |
 | typing_extensions 4.16.0 | PSF-2.0 | Guido van Rossum 等 |
