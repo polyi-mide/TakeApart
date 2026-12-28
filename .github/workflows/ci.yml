@@ -38,10 +38,12 @@ jobs:
 
       - name: Syntax check (Python + JS)
         run: |
-          python -m py_compile takeapart/server.py takeapart/agent.py takeapart/emulator.py takeapart/emu_install.py takeapart/projects.py takeapart/hardware.py takeapart/hwaudit.py takeapart/chipdb.py takeapart/mmio_db.py takeapart/cross.py takeapart/hwthreat.py takeapart/firmware.py takeapart/fwhealth.py takeapart/gdb_engine.py takeapart/ghidra_worker.py takeapart/session_auth.py takeapart/secretstore.py takeapart/desktop.py run.py
-          node --check web/js/app.js
-          node --check web/js/model.js
-          node --check web/js/features.js
+          python -m compileall -q -x '_vendor' takeapart tests run.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($file in Get-ChildItem web/js/*.js, tests/*.cjs, tests/*.mjs) {
+            node --check $file.FullName
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
 
       - name: PowerShell syntax check (init.ps1 / build.ps1 / scripts)
         shell: pwsh
@@ -98,3 +100,55 @@ jobs:
           path: data/*.log
           if-no-files-found: ignore
           retention-days: 7
+
+  integration:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install bundled Python, OpenSSL, GDB, Ghidra and JDK
+        run: .\init.ps1 -SkipNode -SkipLauncher
+
+      - name: Install multiarch debugger and verify integration prerequisites
+        run: |
+          .\vendor\python\python.exe scripts/fetch_emu.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($file in @("ghidra/support/analyzeHeadless.bat", "jdk/bin/java.exe",
+                              "python/libcrypto-3.dll", "gdb/libzstd.dll", "gdb/gdb.exe",
+                              "gdb/multiarch/gdb-multiarch.exe")) {
+            if (!(Test-Path "vendor/$file")) { throw "Missing vendor/$file" }
+          }
+          "$PWD\vendor\python" >> $env:GITHUB_PATH
+
+      - name: Firmware images and offline fscrypt
+        run: python tests/smoke_fw_images.py
+
+      - name: KiCad and PDF import
+        run: python tests/smoke_hw_import.py
+
+      - name: Device tree and SVD with Ghidra
+        run: python tests/smoke_hwmap.py
+
+      - name: Full pipeline and report export
+        run: python tests/smoke_pipeline.py
+
+      - name: SWD bridge with simulated probe
+        run: python tests/smoke_probe.py
+
+      - name: Debugger and worker lifecycle
+        run: python tests/smoke_runtime_fixes.py
+
+      - name: Install Playwright for Microsoft Edge
+        run: npm install --no-save --no-package-lock --ignore-scripts playwright@1.62.1
+
+      - name: Firmware UI in Edge
+        run: node tests/smoke_fw_ui.cjs
+
+      - name: Probe UI in Edge
+        run: node tests/smoke_probe_ui.cjs
