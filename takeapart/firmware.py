@@ -6,6 +6,7 @@ import io
 import json
 import lzma
 import math
+import mmap
 import os
 import shutil
 import struct
@@ -18,7 +19,7 @@ import zlib
 from collections import Counter
 from pathlib import Path
 
-from . import rootfs
+from . import fwcontainers, rootfs
 
 MAX_SCAN = 512 * 1024 * 1024
 MAX_HITS = 300
@@ -77,6 +78,9 @@ SIGNATURES = [
     ("fat", "FAT12/16", b"FAT12", 0x36, None),
     ("fat", "FAT12/16", b"FAT16", 0x36, None),
     ("fat", "FAT32", b"FAT32", 0x52, None),
+    ("rkfw", "Rockchip RKFW (update.img)", b"RKFW", 0, None),
+    ("rkaf", "Rockchip RKAF", b"RKAF", 0, None),
+    ("android_sparse", "Android Sparse", b"\x3a\xff\x26\xed", 0, None),
     ("uimage", "uImage (U-Boot)", b"\x27\x05\x19\x56", 0, None),
     ("dtb", "Device Tree Blob", b"\xd0\x0d\xfe\xed", 0, None),
     ("android_boot", "Android boot.img", b"ANDROID!", 0, None),
@@ -127,33 +131,18 @@ def _pe_ok(data, pos, read_abs=None):
 
 
 def _jffs2_ok(data, pos, little):
-    if pos + 8 > len(data):
+    if pos + 12 > len(data):
         return False
-    endian = "little" if little else "big"
-    nodetype = int.from_bytes(data[pos + 2:pos + 4], endian)
-    if (nodetype & 0xFF00) != 0xE000:
-        return False
-    totlen = int.from_bytes(data[pos + 4:pos + 8], endian)
-    return 8 <= totlen <= len(data) - pos and not (totlen & 3)
+    typ, length, crc = struct.unpack_from(("<" if little else ">") + "HII", data, pos + 2)
+    return (typ in (0xe001, 0xe002, 0x2003, 0x2004, 0x2006, 0xe008, 0xe009)
+            and length >= 12 and zlib.crc32(data[pos:pos + 8], 0xffffffff) ^ 0xffffffff == crc)
 
 
-def _hit_size(data, kind, off):
-    try:
-        if kind == "uimage" and off + 64 <= len(data):
-            body, = struct.unpack_from(">I", data, off + 12)
-            return 64 + body
-        if kind == "squashfs" and off + 0x30 <= len(data):
-            le = data[off:off + 4] == b"hsqs"
-            used, = struct.unpack_from(("<" if le else ">") + "Q", data, off + 0x28)
-            return min(used, len(data) - off)
-        if kind == "ext" and off + 0x400 + 0x1C <= len(data):
-            blocks, = struct.unpack_from("<I", data, off + 0x400 + 0x4)
-            log_bs, = struct.unpack_from("<I", data, off + 0x400 + 0x18)
-            bs = 1024 << min(log_bs, 6)
-            return min(blocks * bs, len(data) - off)
-    except Exception:
-        pass
-    return 0
+def _fit_header(head):
+    if len(head) < 40 or head[:4] != b"\xd0\x0d\xfe\xed":
+        return False
+    total, tree = struct.unpack_from(">II", head, 4)
+    return 40 <= tree < total and b"\0\0\0\x01images\0" in head[tree:total]
 
 
 def _entropy(data):
@@ -255,6 +244,86 @@ class _FileWindow:
             self._f = None
 
 
+class _ImageWindow:
+    """Read-only mapping; slices return bytes, so no views outlive the file."""
+    def __init__(self, f, offset, length):
+        self.start = offset % mmap.ALLOCATIONGRANULARITY
+        self.length = length
+        self.mapping = mmap.mmap(f.fileno(), self.start + length, access=mmap.ACCESS_READ,
+                                 offset=offset - self.start)
+
+    def __len__(self):
+        return self.length
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self.length)
+            return self.mapping[self.start + start:self.start + stop:step]
+        if not 0 <= key < self.length:
+            raise IndexError
+        return self.mapping[self.start + key]
+
+    def find(self, value, pos=0):
+        result = self.mapping.find(value, self.start + pos)
+        return result - self.start if result >= 0 else -1
+
+
+def _candidate_ok(kind, buf, off, read_abs=None):
+    """Validate short signatures before applying the per-format hit quota."""
+    left = len(buf) - off
+    if kind == "ext":
+        sb = off + 1024
+        return (left >= 2048 and struct.unpack_from("<I", buf, sb + 24)[0] <= 6
+                and all(struct.unpack_from("<I", buf, sb + n)[0] for n in (0, 4, 32, 40)))
+    if kind == "elf":
+        return (left >= 52 and buf[off+4] in (1, 2) and buf[off+5] in (1, 2)
+                and buf[off+6] == 1)
+    if kind == "lz4":
+        return (left >= 7 and buf[off+4] & 0xc2 == 0x40
+                and buf[off+5] in (0x40, 0x50, 0x60, 0x70))
+    if kind == "uimage":
+        if left < 64:
+            return False
+        header = bytearray(buf[off:off+64])
+        expected, = struct.unpack_from(">I", header, 4)
+        header[4:8] = bytes(4)
+        return zlib.crc32(header) == expected
+    if kind == "bzip2":
+        return (left >= 10 and 49 <= buf[off+3] <= 57
+                and buf[off+4:off+10] in (b"1AY&SY", b"\x17\x72\x45\x38\x50\x90"))
+    if kind == "gzip":
+        if left < 18 or buf[off+3] & 0xe0:
+            return False
+        try:
+            dec = zlib.decompressobj(31)
+            size = 131072 if buf[off+3] & 0x1c else 4096
+            sample = read_abs(off, size) if read_abs else buf[off:off+size]
+            return bool(dec.decompress(sample, 4096) or dec.eof)
+        except zlib.error:
+            return False
+    return True
+
+
+def _scan_notice(result, length, offset):
+    # An embedded stream or a magic-only match cannot explain the whole
+    # window. Only trust a checked header/decoder at the window start.
+    checked = {"gzip", "bzip2", "uimage", "elf", "ext", "lz4"}
+    if "engine" in result:
+        checked.update(("zlib", "xz", "lzma"))
+    else:
+        checked.update(("pe", "jffs2", "fit"))
+    hits = result["hits"]
+    suspect = (length >= 65536 and result["entropy"] >= 7.99
+               and not any(h["offset"] == offset and h["kind"] in checked for h in hits))
+    result["suspected_encrypted"] = suspect
+    result["notice"] = ""
+    if suspect:
+        detail = ("扫描命中仅供参考，候选片段不能确认整个扫描范围的格式。"
+                  if hits else "当前范围内未识别出可靠的固件结构。")
+        result["notice"] = ("疑似加密或高度压缩。" + detail
+                            + "如文件已加密，请先用原配工具解密，再扫描解密后的镜像。")
+
+
 def scan_firmware(path: str, offset: int = 0):
     p = Path(path)
     if not p.is_file():
@@ -327,21 +396,30 @@ def scan_firmware(path: str, offset: int = 0):
                         off = pos - anchor
                         if off < 0 or gpos - anchor >= window:
                             continue
+                        if not _candidate_ok(kind, buf, off, read_abs):
+                            continue
                         if kind == "pe" and not _pe_ok(buf, pos, read_abs=read_abs):
                             continue
                         if kind == "tar" and off + 0x120 > len(buf):
                             continue
                         if kind == "elf":
                             label = _elf_label(buf, pos)
-                        hit_key = (offset + gpos - anchor, kind)
+                        actual, title = kind, label
+                        if kind == "dtb" and _fit_header(buf[pos:pos + 4096]):
+                            actual, title = "fit", "U-Boot FIT (.itb)"
+                        if kind == "ubifs":
+                            if buf[pos + 20:pos + 21] != b"\x06":
+                                continue
+                            title = "UBIFS (裸卷)"
+                        hit_key = (offset + gpos - anchor, actual)
                         if hit_key in seen:
                             continue
                         seen.add(hit_key)
                         hits.append({
                             "offset": offset + gpos - anchor,
-                            "kind": kind,
-                            "label": label,
-                            "size": _hit_size(buf, kind, off),
+                            "kind": actual,
+                            "label": title,
+                            "size": min(size - hit_key[0], _declared_size(buf, actual, off)),
                         })
                         got += 1
                         found_counts[idx] = got
@@ -367,6 +445,7 @@ def scan_firmware(path: str, offset: int = 0):
         "hits": hits[:MAX_HITS],
         "hit_truncated": capped or len(hits) > MAX_HITS,
     }
+    _scan_notice(result, window, offset)
     with _SCAN_LOCK:
         if len(_SCAN_CACHE) >= _SCAN_CACHE_MAX:
             _SCAN_CACHE.pop(next(iter(_SCAN_CACHE)))
@@ -406,6 +485,8 @@ def deep_scan_firmware(path: str, offset: int = 0, size: int = DEFAULT_DEEP,
         raise RuntimeError("偏移超出文件范围")
     started = time.time()
     hits = fwmagic.scan(data, base_offset=offset, max_hits=max_hits)
+    capped = len(hits) >= max_hits
+    hits = [h for h in hits if _candidate_ok(h["kind"], data, h["offset"] - offset)]
     elapsed = round(time.time() - started, 2)
     end = offset + len(data)
     result = {
@@ -417,12 +498,13 @@ def deep_scan_firmware(path: str, offset: int = 0, size: int = DEFAULT_DEEP,
         "truncated": end < total,
         "entropy": _entropy(data),
         "hits": hits,
-        "hit_truncated": len(hits) >= max_hits,
+        "hit_truncated": capped,
         "engine": "binwalk 2.4.3 (Kali 魔数库)",
         "signatures": fwmagic.signature_count(),
         "elapsed": elapsed,
         "cached": False,
     }
+    _scan_notice(result, len(data), offset)
     with _DEEP_LOCK:
         if len(_DEEP_CACHE) >= _DEEP_CACHE_MAX:
             _DEEP_CACHE.pop(next(iter(_DEEP_CACHE)))
@@ -706,10 +788,13 @@ def _stream_decompress(kind, f, dst, note):
         note = _note_add(note, f"解压结果超过 {MAX_UNPACK // (1024 * 1024)} MB，已截断")
     if leftover:
         note = _note_add(note, f"压缩流后还有 {leftover} 字节")
-    return total, note
+    if not truncated and not d.eof:
+        truncated = True
+        note = _note_add(note, "压缩流提前结束")
+    return total, note, truncated
 
 
-def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
+def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0, *, fscrypt_key=None):
     p = Path(path)
     if not p.is_file():
         raise RuntimeError(f"文件不存在: {p}")
@@ -725,11 +810,27 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
         raise RuntimeError("偏移超出文件范围")
     if not kind:
         for k, _label, magic, anchor, _ in SIGNATURES:
-            if head.startswith(magic):
+            if k == "gzip" and head.startswith(magic) and len(head) >= 4 and head[3] & 0x1c:
+                with p.open("rb") as f:
+                    f.seek(offset)
+                    head = f.read(min(131072, limit))
+            if head.startswith(magic, anchor) and _candidate_ok(k, head, 0):
                 kind = k
                 break
         if not kind and head[257:262] == b"ustar":
             kind = "tar"
+    if not kind and not declared and available >= 65536:
+        with p.open("rb") as f:
+            f.seek(offset)
+            sample = f.read(min(available, 262144))
+        if _entropy(sample) >= 7.99:
+            raise RuntimeError("疑似加密或高度压缩，未识别出可解包格式。请先解密或明确选择原始数据范围。")
+    if kind == "sparse":
+        kind = "android_sparse"
+    if kind == "ext4":
+        kind = "ext"
+    if kind == "dtb" and _fit_header(head):
+        kind = "fit"
     if kind in ("tar", "zip", "cpio"):
         want = min(limit, available)
         with p.open("rb") as f:
@@ -745,37 +846,69 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
     stem = p.stem.replace(" ", "_")[:40] or "firmware"
     note = ""
     image_need = _declared_size(head, kind, 0)
-    if rootfs.can_unpack(kind):
-        need = min(limit, image_need or limit, available)
-        with p.open("rb") as f:
-            f.seek(offset)
-            blob = f.read(need)
+    if kind in fwcontainers.KINDS:
         base = _unique_dir(out_dir, stem, offset, kind)
         try:
-            stats = rootfs.unpack(blob, kind, base)
+            with p.open("rb") as f:
+                view = fwcontainers.View(f, offset, min(declared, available) if declared > 0 else available)
+                result = fwcontainers.unpack(view, kind, base)
+                result["source"] = str(p)
+                return result
+        except Exception:
+            shutil.rmtree(base, ignore_errors=True)
+            raise
+    mapped = kind in ("ext", "squashfs", "ubifs", "jffs2")
+    if mapped:
+        limit = min(available, declared if declared > 0 else available)
+        if min(limit, image_need or limit) > rootfs.MAX_IMAGE:
+            raise RuntimeError("文件系统超过 16 GiB 上限")
+    if rootfs.can_unpack(kind):
+        need = min(limit, image_need or limit, available)
+        base = _unique_dir(out_dir, stem, offset, kind)
+        try:
+            with p.open("rb") as f:
+                if mapped:
+                    view = _ImageWindow(f, offset, need)
+                    try:
+                        stats = rootfs.unpack(view, kind, base, fscrypt_key=fscrypt_key)
+                    finally:
+                        view.mapping.close()
+                else:
+                    f.seek(offset)
+                    stats = rootfs.unpack(f.read(need), kind, base)
         except rootfs.UnsupportedRootfs as e:
             shutil.rmtree(base, ignore_errors=True)
+            if fscrypt_key is not None or (mapped and need > rootfs.image_budget(out_dir)):
+                raise
             note = _note_add(note, f"根文件系统解包暂不支持：{e}；已切出镜像文件")
         except rootfs.RootfsError as e:
             shutil.rmtree(base, ignore_errors=True)
+            if fscrypt_key is not None or (mapped and need > rootfs.image_budget(out_dir)):
+                raise
             note = _note_add(note, f"根文件系统解包失败：{e}；已切出镜像文件")
+        except Exception:
+            shutil.rmtree(base, ignore_errors=True)
+            raise
         else:
             return {"path": str(base), "size": stats.get("size", 0),
                     "files": stats.get("files", 0), "kind": kind,
                     "source": str(path), "offset": offset,
                     "note": stats.get("note", ""), "dir": True,
                     "dirs": stats.get("dirs", 0), "links": stats.get("links", 0),
+                    "skipped": stats.get("skipped", 0),
                     "compression": stats.get("compression", "")}
 
     if declared > 0 and available < min(declared, MAX_SCAN):
         note = _note_add(note, "文件在声明大小前结束")
     dst = out_dir / f"{stem}_{offset:08x}.{_carve_ext(kind)}"
     out_len = 0
+    truncated = declared > available
     try:
         if kind in ("gzip", "zlib", "bzip2", "xz", "lzma"):
             with p.open("rb") as f:
                 f.seek(offset)
-                out_len, note = _stream_decompress(kind, f, dst, note)
+                out_len, note, incomplete = _stream_decompress(kind, f, dst, note)
+                truncated |= incomplete
         elif kind == "uimage":
             body = 0
             if len(head) >= 64:
@@ -788,15 +921,17 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
                 raise RuntimeError("uImage 头不完整")
             payload = blob[64:64 + body]
             if len(payload) < body:
+                truncated = True
                 note = _note_add(note, f"头部声明 {body} 字节，实际截断")
             with open(dst, "wb") as out:
                 out.write(payload)
             out_len = len(payload)
         elif kind in ("squashfs", "ext", "fat", "ubifs", "jffs2", "cramfs", "ubi",
                       "android_boot", "trx"):
-            if kind in ("ubifs", "jffs2", "ubi"):
+            if kind == "ubi":
                 note = _note_add(note, "根文件系统解包暂不支持该格式，已切出镜像文件")
             need = min(image_need or limit, limit, available)
+            truncated |= need < (image_need or declared or available)
             with p.open("rb") as f:
                 f.seek(offset)
                 out_len = _stream_copy(f, dst, need)
@@ -804,9 +939,13 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
             raise RuntimeError("zstd 解压需要额外依赖，请先提取原始数据再用 zstd 解压")
         else:
             need = min(limit, available)
+            truncated |= need < (declared or available)
+            if not kind or kind == "raw":
+                note = _note_add(note, "仅复制原始字节，未解包或解密")
             with p.open("rb") as f:
                 f.seek(offset)
                 out_len = _stream_copy(f, dst, need)
+            truncated |= out_len < need
     except RuntimeError:
         raise
     except Exception as e:
@@ -816,7 +955,9 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0):
             pass
         raise RuntimeError(f"{kind} 解压失败: {e}")
 
-    return {"path": str(dst), "size": out_len, "files": 1, "kind": kind,
+    if truncated:
+        note = _note_add(note, f"输出已截断，仅写入 {out_len} 字节，请缩小提取范围或分段提取")
+    return {"path": str(dst), "size": out_len, "files": 1, "kind": kind, "truncated": truncated,
             "source": str(p), "offset": offset, "note": note, "dir": False}
 
 

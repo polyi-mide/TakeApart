@@ -132,7 +132,23 @@ def _kind(desc):
     return "raw"
 
 
+def _lrzip_ok(data, off):
+    # LRZI alone is a four-byte binwalk signature. Require a complete
+    # 24-byte lrzip header and at least some payload in this scan window.
+    if len(data) - off <= 24 or data[off:off+4] != b"LRZI":
+        return False
+    h = data[off:off+24]
+    if h[4] != 0 or not 1 <= h[5] <= 7 or h[21] > 1:
+        return False
+    if h[5] < 7:
+        return h[14:16] == bytes(2) and h[22] <= 1 and h[23] == 0
+    return (h[14] <= 1 and h[15] == 0 and h[22] in (0, 1, 3)
+            and h[23] <= 1 and (h[14] == 1 or h[23] == 1))
+
+
 def _os9_ok(desc, data_len, off):
+    if re.search(r"(?:Revision|Group ID|User ID):\s*-\d", desc):
+        return False
     m = re.search(r"Size:\s*(-?\d+)", desc)
     if not m:
         return True
@@ -266,6 +282,8 @@ def scan(data, base_offset=0, max_hits=400):
         if any(g in low for g in _WEAK):
             continue
         if kind in ("zlib", "gzip", "bzip2", "xz", "lzma") and not _decompress_ok(kind, data, off):
+            continue
+        if low.startswith("lrzip compressed") and not _lrzip_ok(data, off):
             continue
         if desc.startswith("Microware OS-9") and not _os9_ok(desc, len(data), off):
             continue
