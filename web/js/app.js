@@ -539,7 +539,7 @@ async function onOpened(meta) {
   }
   try {
     S.settings.last_path = meta.path;
-    await api("/api/settings", { method: "POST", body: { gdb_cmd: S.settings.gdb_cmd || "", remote: S.settings.remote || "", last_path: meta.path } });
+    await api("/api/settings", { method: "POST", body: { last_path: meta.path } });
   } catch (e) { /* ignore */ }
   setOpenBusy(false);
 }
@@ -1326,6 +1326,7 @@ function renderDebug(st, force) {
   const prevStop = S.debug && S.debug.stop_seq;
   const prevFile = S.debug && S.debug.file;
   S.debug = st;
+  window.renderProbe?.(st);
   if (prevFile !== st.file) {
     S.dbgCur = 0;
     S.dbgPseudoSig = "";
@@ -1750,6 +1751,7 @@ async function emuConnect() {
       method: "POST",
       body: { path: st.elf, remote, arch: st.gdb_arch || "" },
     });
+    S.settings.remote = loaded.remote;
     S.dbgCur = 0;
     S.dbgPseudoSig = "";
     S.dbgDisasmSig = "";
@@ -1864,6 +1866,7 @@ function wireEvents() {
         method: "POST",
         body: { path, remote: $("#dbgRemote").value.trim(), arch: "" },
       });
+      S.settings.remote = st.remote;
       S.dbgCur = 0;
       S.dbgPseudoSig = "";
       S.dbgDisasmSig = "";

@@ -36,7 +36,7 @@ from .emulator import EmulatorManager, elf_info
 from . import emu_install
 from .projects import ProjectStore
 from .fwhealth import analyze_rootfs
-from . import lifecycle
+from . import lifecycle, probe
 from . import modelfmt
 from . import session_auth
 
@@ -49,6 +49,7 @@ SETTINGS_PATH = DATA / "config.json"
 
 static = StaticEngine(DATA)
 gdb = GdbSession()
+bridge = probe.Probe()
 dbg_decomp = DebugDecompiler(static, DATA)
 hw = HardwareEngine(DATA)
 mcp = McpManager(DATA, BASE)
@@ -102,6 +103,7 @@ def shutdown_all(deadline=9.0):
             ("agent", agent.stop),
             ("local-llm", agent.local.shutdown),
             ("emulator", emu.stop),
+            ("probe", bridge.stop),
             ("gdb", gdb.shutdown),
             ("mcp", lambda: mcp.stop_all(permanent=True)),
             ("debug-decomp", dbg_decomp.shutdown),
@@ -418,7 +420,7 @@ class CommentReq(BaseModel):
 
 class LoadReq(BaseModel):
     path: str
-    remote: str = ""
+    remote: Optional[str] = None
     arch: str = ""
 
 
@@ -478,7 +480,7 @@ class EvalReq(BaseModel):
 
 class SettingsReq(BaseModel):
     gdb_cmd: str = ""
-    remote: str = ""
+    remote: Optional[str] = None
     last_path: str = ""
 
 
@@ -1436,6 +1438,13 @@ def fs_list(path: str = ""):
 @app.get("/api/debug/state")
 def debug_state(force: int = 0):
     snap = _guard(gdb.snapshot, bool(force))
+    if bridge.remote and snap.get("remote") == bridge.remote:
+        snap["probe_entry"] = bridge.entry
+        proc = bridge.proc
+        if proc is not None and proc.poll() is not None:
+            snap["probe_error"] = "探针服务已退出，正在释放调试会话"
+    elif bridge.fault and not snap.get("active"):
+        snap["probe_fault"] = bridge.fault
     snap["delta"] = DELTA["value"]
     if snap.get("stopped") and not snap.get("exited") and DELTA["value"] is None:
         meta = static.meta
@@ -1470,8 +1479,72 @@ def debug_state(force: int = 0):
     return snap
 
 
+class ProbeReq(BaseModel):
+    kind: str
+    target: str
+    adapter: str = "stlink"
+    port: int = 3333
+    speed: int = 1000
+    path: str = ""
+
+
+@app.get("/api/debug/probe")
+def probe_info():
+    try:
+        mcus = hw.debug().get("mcu", []) if hw.path else []
+    except RuntimeError:
+        mcus = []
+    return {"tools": probe.detect(), "gdb": _find_gdb_multiarch(),
+            "targets": probe.suggestions(mcus), "remote": bridge.remote}
+
+
+@app.get("/api/debug/probe/register")
+def probe_register(addr: int):
+    if not 0 <= addr <= 0xfffffffc or addr % 4:
+        raise HTTPException(400, "请输入 4 字节对齐的 32 位地址")
+    with bridge.lock, gdb._lock:
+        if not bridge.proc or bridge.proc.poll() is not None or gdb.remote != bridge.remote:
+            raise HTTPException(409, "探针已断开")
+        if not gdb.stopped or gdb.running or gdb.exited:
+            return {"value": None}
+        data = _guard(gdb.mem_read, hex(addr), 4)
+        if data["size"] != 4:
+            raise HTTPException(502, "未读到完整的 32 位寄存器")
+        return {"value": "0x" + bytes.fromhex(data["hex"])[::-1].hex().upper()}
+
+
+@app.post("/api/debug/probe/cancel")
+def probe_cancel():
+    return {"cancelled": bridge.cancel()}
+
+
+@app.post("/api/debug/probe")
+def probe_connect(req: ProbeReq):
+    # A state poll may observe GDB exit just before the server releases its port.
+    if not bridge.lock.acquire(timeout=3.0):
+        raise HTTPException(409, "正在处理另一个调试请求")
+    try:
+        try:
+            snap = bridge.connect(gdb, _find_gdb_multiarch(), req)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except (RuntimeError, OSError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        _reset_delta()
+        return snap
+    finally:
+        bridge.lock.release()
+
+
 @app.post("/api/debug/load")
 def debug_load(req: LoadReq):
+    with bridge.lock:
+        if bridge.proc:
+            raise HTTPException(409, "请先结束硬件探针调试")
+        return _debug_load(req)
+
+
+def _debug_load(req):
     cfg = _load_settings()
     # 启动哪个 GDB 只由设置页决定（且服务端校验必须是 gdb 可执行文件），请求体不能指定；
     # 本地 x86/x64 用内置 gdb.exe，远程/跨架构目标按 arch/remote 切 gdb-multiarch。
@@ -1479,7 +1552,7 @@ def debug_load(req: LoadReq):
     if not path or not os.path.exists(path):
         raise HTTPException(status_code=404, detail=f"文件不存在: {req.path}")
     arch = req.arch or _arch_from_meta(static.meta)
-    remote = req.remote or cfg.get("remote", "")
+    remote = (cfg.get("remote", "") if req.remote is None else req.remote).strip()
     gdb_cmd = _gdb_for_target(cfg.get("gdb_cmd") or _detect_gdb(), arch, remote)
     _reset_delta()
     try:
@@ -1487,11 +1560,11 @@ def debug_load(req: LoadReq):
             gdb.stop_session()
         gdb.start(gdb_cmd)
         gdb.last_cmd = gdb_cmd
-        gdb.load(path, req.remote or cfg.get("remote", ""), arch)
+        gdb.load(path, remote, arch)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-    if req.remote:
-        cfg["remote"] = req.remote.strip()
+    if req.remote is not None:
+        cfg["remote"] = remote
     _save_settings(cfg)
     return gdb.snapshot()
 
@@ -1618,7 +1691,10 @@ def proc_list():
 @app.post("/api/debug/attach")
 def debug_attach(req: AttachReq):
     try:
-        return gdb.attach_pid(req.pid)
+        with bridge.lock:
+            if bridge.proc:
+                raise RuntimeError("请先结束硬件探针调试")
+            return gdb.attach_pid(req.pid)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1657,8 +1733,13 @@ def debug_eval(req: EvalReq):
 
 @app.post("/api/debug/stop")
 def debug_stop():
+    bridge.cancel()
     try:
-        return gdb.stop_session()
+        with bridge.lock:
+            try:
+                return gdb.stop_session()
+            finally:
+                bridge.stop()
     finally:
         _reset_delta()
         # 动态反编译可能为另一个目标起过私有 Ghidra worker，调试结束时一并释放

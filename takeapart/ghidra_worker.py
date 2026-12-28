@@ -1781,6 +1781,7 @@ def main():
     _start_parent_watchdog(parent_pid, worker, log)
     HANDLERS.update({
         "ping": worker.cmd_ping,
+        "init_jvm": lambda args: worker._ensure_jvm(str(args.get("xmx") or "")),
         "open": worker.cmd_open,
         "close": worker.cmd_close,
         "save": worker.cmd_save,

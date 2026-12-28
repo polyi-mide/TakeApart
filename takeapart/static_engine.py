@@ -7,7 +7,6 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -15,6 +14,7 @@ import uuid
 from pathlib import Path
 
 from . import lifecycle
+from .runtime_paths import directory_alias, runtime_dir
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 WORKER = Path(__file__).resolve().parent / "ghidra_worker.py"
@@ -130,53 +130,9 @@ def _is_oom_error(message):
             or "GC overhead limit exceeded" in text)
 
 
-_ASCII_ROOT = None
-
-
 def ascii_root() -> Path:
-    """返回一个纯 ASCII 的项目根路径。
-
-    JVM 的 classpath 不允许出现非 ASCII 字符，Ghidra 的安装目录、JDK、
-    site-packages（org.jpype.jar）都在项目内，所以项目路径带中文时
-    会建一个目录联接指向项目根，并以联接路径启动 worker。
-    联接每次启动都会校验，项目整体搬移后自动重建。
-    """
-    global _ASCII_ROOT
-    if _ASCII_ROOT is not None:
-        return _ASCII_ROOT
-    base = BASE_DIR
-    if str(base).isascii():
-        _ASCII_ROOT = base
-        return base
-    parent = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "TakeApart"
-    link = parent / "ascii-root"
-    try:
-        if link.exists():
-            same = False
-            try:
-                same = os.path.samefile(link, base)
-            except OSError:
-                same = False
-            if not same:
-                try:
-                    os.rmdir(link)
-                except OSError as e:
-                    raise RuntimeError(f"ASCII 联接点位置被占用: {link}（{e}）")
-        if not link.exists():
-            parent.mkdir(parents=True, exist_ok=True)
-            proc = subprocess.run(
-                ["cmd", "/c", "mklink", "/J", str(link), str(base)],
-                capture_output=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            if proc.returncode != 0 or not link.exists():
-                msg = (proc.stderr or proc.stdout or b"").decode("mbcs", "ignore").strip()
-                raise RuntimeError(msg or "mklink 失败")
-    except RuntimeError:
-        raise
-    except Exception as e:
-        raise RuntimeError(f"无法为中文安装路径创建 ASCII 联接点: {e}")
-    _ASCII_ROOT = link
-    return link
+    # A leading dot in any project path component is rejected by Ghidra.
+    return directory_alias(BASE_DIR)
 
 
 class StaticEngine:
@@ -209,6 +165,13 @@ class StaticEngine:
             env["GHIDRA_INSTALL_DIR"] = str(vendor / "ghidra")
         if (vendor / "jdk" / "bin" / "java.exe").exists():
             env["JAVA_HOME"] = str(vendor / "jdk")
+            # LaunchSupport invokes java by name even with JAVA_HOME configured.
+            env["PATH"] = str(vendor / "jdk" / "bin") + os.pathsep + env.get("PATH", "")
+        if os.name == "nt":
+            profile = runtime_dir() / "ghidra-profile"
+            profile.mkdir(exist_ok=True)
+            env["APPDATA"] = env["LOCALAPPDATA"] = str(profile)
+            env["TEMP"] = env["TMP"] = str(profile)
         env["TAKEAPART_ROOT"] = str(root)
         return env
 
@@ -249,16 +212,21 @@ class StaticEngine:
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
-        listener.settimeout(180)
+        listener.settimeout(0.25)
         port = listener.getsockname()[1]
         token = uuid.uuid4().hex
         self._listener = listener
-        proc = subprocess.Popen(
-            [str(python), str(worker), str(port), token, str(self.log_path), str(os.getpid())],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            cwd=str(root), env=self._env(root),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        try:
+            proc = subprocess.Popen(
+                [str(python), str(worker), str(port), token, str(self.log_path), str(os.getpid())],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                cwd=str(root), env=self._env(root),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            listener.close()
+            self._listener = None
+            raise
         # 立即登记 self._proc：若在握手期间用户点了“关闭”或退出程序，force_kill 能直接杀掉刚派生的子进程并打断 accept
         self._proc = proc
         if self._shutting_down or self._abort_open:
@@ -270,15 +238,25 @@ class StaticEngine:
             self.force_kill()
             raise RuntimeError("静态分析已取消")
         try:
-            conn, _ = listener.accept()
+            deadline = time.perf_counter() + 30
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                    break
+                except socket.timeout:
+                    if proc.poll() is not None or time.perf_counter() >= deadline:
+                        raise
         except (socket.timeout, OSError):
+            rc = proc.poll()
             if self._proc is proc:
                 self._proc = None
             lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
             if self._shutting_down or self._abort_open:
                 raise RuntimeError("静态分析已取消")
+            if rc is not None:
+                raise RuntimeError(f"静态分析 worker 提前退出 (rc={rc})，日志: {self.log_path}")
             raise RuntimeError(
-                "静态分析 worker 启动超时（180 秒）。请检查 vendor\\ghidra 与 "
+                "静态分析 worker 启动超时（30 秒）。请检查 vendor\\ghidra 与 "
                 "vendor\\jdk 是否完整，日志: " + str(self.log_path))
         finally:
             self._listener = None
@@ -286,15 +264,18 @@ class StaticEngine:
                 listener.close()
             except Exception:
                 pass
+        conn.settimeout(10.0)
         f = conn.makefile("rwb")
         self._conn = conn
         self._file = f
         if self._shutting_down or self._abort_open:
             self.force_kill()
             raise RuntimeError("静态分析已取消")
-        hello = f.readline()
         try:
+            hello = self._read_reply(f, conn, time.perf_counter() + 10, limit=8192)
             info = json.loads(hello.decode("utf-8"))
+            if not isinstance(info, dict):
+                raise ValueError("invalid worker greeting")
         except Exception:
             self.force_kill()
             if self._shutting_down or self._abort_open:
@@ -312,7 +293,7 @@ class StaticEngine:
     def _ensure(self):
         if self._shutting_down or self._abort_open:
             raise RuntimeError("静态分析已取消")
-        if self._proc is not None and self._proc.poll() is None and self._file is not None:
+        if self.alive() and self._file is not None:
             return
         self._kill()
         self._spawn()
@@ -335,7 +316,17 @@ class StaticEngine:
             except Exception:
                 pass
 
-    def _kill(self):
+    def _invalidate_target(self, error=None):
+        self.meta = None
+        self.file_path = None
+        # Active opens own their final state, including OOM retries and cancellation.
+        if self.job.get("state") == "done":
+            self.job = ({**self.job, "state": "error", "meta": None,
+                         "finished": time.time(), "error": error}
+                        if error else {"state": "idle"})
+
+    def _kill(self, error=None):
+        self._invalidate_target(error)
         lst, f, conn, proc = self._listener, self._file, self._conn, self._proc
         self._listener = None
         self._file = None
@@ -349,46 +340,95 @@ class StaticEngine:
         self._close_ipc(f, conn)
         if proc is not None:
             lifecycle.kill_tree(proc, timeout=4.0, wait=1.5)
-        self.meta = None
-        self.file_path = None
 
     def alive(self):
-        return self._proc is not None and self._proc.poll() is None
+        proc = self._proc
+        return proc is not None and proc.poll() is None
 
     # ---------------- request ----------------
     def request(self, cmd, args=None, timeout=None):
         with self._lock:
             self._ensure()
-            rid = self._next_id
-            self._next_id += 1
-            msg = {"id": rid, "cmd": cmd, "args": args or {}}
-            try:
-                self._file.write((json.dumps(msg) + "\n").encode("utf-8"))
-                self._file.flush()
-            except Exception as e:
-                self._kill()
-                raise RuntimeError(f"与静态分析 worker 通信失败: {e}")
-            try:
-                line = self._file.readline()
-            except Exception as e:
-                self._kill()
-                raise RuntimeError(f"与静态分析 worker 通信中断: {e}。日志: {self.log_path}")
-            if not line:
-                rc = self._proc.poll() if self._proc else None
-                self._kill()
-                raise RuntimeError(
-                    f"静态分析 worker 已退出 (rc={rc})。日志: {self.log_path}")
-            try:
-                resp = json.loads(line.decode("utf-8"))
-            except Exception as e:
-                raise RuntimeError(f"静态分析 worker 返回非法数据: {e}")
-            if resp.get("id") != rid:
-                raise RuntimeError("静态分析 worker 响应错乱")
-            if not resp.get("ok"):
-                raise RuntimeError(resp.get("error") or "未知错误")
-            if cmd in ("rename", "comment", "patch", "save"):
-                self.rev += 1
-            return resp.get("data")
+            if timeout is None:
+                timeout = 900 if cmd in ("open", "decompile_all") else 120
+            # Use one high-resolution clock throughout. On Windows before Python
+            # 3.13 monotonic() can miss a late reply within a 15.6 ms tick.
+            deadline = time.perf_counter() + timeout
+            if cmd == "open":
+                # Java discovery and JVM boot must not inherit the much longer
+                # analysis timeout. A failed launcher cannot be reused safely.
+                try:
+                    self._exchange("init_jvm", {"xmx": (args or {}).get("xmx", "")},
+                                   min(90, timeout), deadline)
+                except Exception:
+                    self._kill()
+                    raise
+            return self._exchange(cmd, args, timeout, deadline)
+
+    @staticmethod
+    def _read_reply(stream, conn, deadline, limit=None):
+        # One request in flight, one JSON line per response. read1 performs at
+        # most one raw read, so partial bytes cannot renew the time budget.
+        data = bytearray()
+        while True:
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                raise socket.timeout()
+            conn.settimeout(remaining)
+            chunk = stream.read1(65536 if limit is None else limit - len(data))
+            if time.perf_counter() >= deadline:
+                raise socket.timeout()
+            if not chunk:
+                return b""
+            data.extend(chunk)
+            if b"\n" in chunk:
+                return data
+            if limit is not None and len(data) >= limit:
+                raise ValueError("worker greeting too long")
+
+    def _exchange(self, cmd, args, timeout, deadline=None):
+        stream, conn = self._file, self._conn
+        if not stream or not conn:
+            raise RuntimeError("静态分析已取消")
+        end = time.perf_counter() + timeout
+        deadline = end if deadline is None else min(end, deadline)
+        rid = self._next_id
+        self._next_id += 1
+        msg = {"id": rid, "cmd": cmd, "args": args or {}}
+        try:
+            payload = (json.dumps(msg) + "\n").encode("utf-8")
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                raise socket.timeout()
+            conn.settimeout(remaining)
+            conn.sendall(payload)
+            line = self._read_reply(stream, conn, deadline)
+        except socket.timeout as exc:
+            error = f"静态分析 {cmd} 超时（{timeout:g} 秒），已停止 worker，请重新打开目标"
+            self._kill(error)
+            raise RuntimeError(error) from exc
+        except Exception as e:
+            self._kill()
+            raise RuntimeError(f"与静态分析 worker 通信中断: {e}。日志: {self.log_path}") from e
+        if not line:
+            proc = self._proc
+            rc = proc.poll() if proc else None
+            self._kill()
+            raise RuntimeError(
+                f"静态分析 worker 已退出 (rc={rc})。日志: {self.log_path}")
+        try:
+            resp = json.loads(line.decode("utf-8"))
+        except Exception as e:
+            self._kill()
+            raise RuntimeError(f"静态分析 worker 返回非法数据: {e}")
+        if not isinstance(resp, dict) or resp.get("id") != rid:
+            self._kill()
+            raise RuntimeError("静态分析 worker 响应错乱")
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error") or "未知错误")
+        if cmd in ("rename", "comment", "patch", "save"):
+            self.rev += 1
+        return resp.get("data")
 
     # ---------------- open job ----------------
     def _heap_for(self, path, boost=None):
@@ -454,6 +494,8 @@ class StaticEngine:
             raise RuntimeError(f"文件不存在: {path}")
         if not engine_ready():
             raise RuntimeError(engine_hint())
+        if self.busy():
+            raise RuntimeError("已有一个打开/分析任务在进行")
         with self._lock:
             if self.job.get("state") == "running":
                 raise RuntimeError("已有一个打开/分析任务在进行")
@@ -466,8 +508,8 @@ class StaticEngine:
             def note_retry(attempt, old, new):
                 with self._lock:
                     if self.job.get("state") == "running":
-                        self.job["note"] = "内存不足，已放大堆到 %s 重试（%d/%d）" % (
-                            new, attempt, MAX_OOM_RETRIES)
+                        note = "内存不足，已放大堆到 %s 重试（%d/%d）" % (new, attempt, MAX_OOM_RETRIES)
+                        self.job = {**self.job, "note": note}
             try:
                 if reset_worker:
                     # 不同目标不复用旧 JVM：Ghidra 的原生内存/元空间不会随对象回收而下降，
@@ -518,8 +560,9 @@ class StaticEngine:
         return meta
 
     def job_status(self):
-        with self._lock:
-            job = dict(self.job)
+        # Writers publish a new dictionary for every transition. Never wait on
+        # the IPC lock to poll progress, including while a worker is hung.
+        job = self.job.copy()
         if job.get("state") == "running":
             job["elapsed"] = round(time.time() - job.get("started", time.time()), 1)
         return job
@@ -549,8 +592,7 @@ class StaticEngine:
         self._file = None
         self._conn = None
         self._proc = None
-        self.meta = None
-        self.file_path = None
+        self._invalidate_target()
         if lst is not None:
             try:
                 lst.close()
