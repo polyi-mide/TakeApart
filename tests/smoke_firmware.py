@@ -4,7 +4,9 @@ import gzip
 import io
 import json
 import os
+import secrets
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -20,34 +22,47 @@ sys.path.insert(0, str(ROOT))
 _vendor_py = ROOT / "vendor" / "python" / "python.exe"
 PY = _vendor_py if _vendor_py.exists() else Path(sys.executable)
 SAMPLE = ROOT / "samples" / "keygenme.exe"
-TOKEN_FILE = ROOT / "data" / "session.token"
-TMP = Path(tempfile.mkdtemp(prefix="takeapart_fw_"))
-PORT = 8798
-BASE = f"http://127.0.0.1:{PORT}"
+TOKEN = secrets.token_urlsafe(24)
+BASE = ""
 
 
-def _token():
-    try:
-        return TOKEN_FILE.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
+def serve(port_file):
+    import uvicorn
+    from takeapart import lifecycle
+
+    lifecycle.install_job_object()
+    # Keep the OS-assigned socket bound until Uvicorn takes it over.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        pending = port_file.with_suffix(".tmp")
+        pending.write_text(str(port), encoding="ascii")
+        pending.replace(port_file)
+        config = uvicorn.Config("takeapart.server:app", host="127.0.0.1", port=port,
+                                log_level="warning", timeout_graceful_shutdown=6)
+        uvicorn.Server(config).run(sockets=[sock])
 
 
 def req(method, path, body=None, timeout=240):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     r = urllib.request.Request(BASE + path, data=data, method=method)
-    r.add_header("X-TakeApart-Token", _token())
+    r.add_header("X-TakeApart-Token", TOKEN)
     if data is not None:
         r.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(r, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def wait_health():
+def wait_health(srv, port_file):
+    global BASE
     for _ in range(80):
+        if srv.poll() is not None:
+            raise RuntimeError(f"firmware server exited with code {srv.returncode}")
         try:
+            port = int(port_file.read_text(encoding="ascii"))
+            BASE = f"http://127.0.0.1:{port}"
             return req("GET", "/api/health", timeout=3)
-        except Exception:
+        except OSError:
             time.sleep(0.4)
     raise RuntimeError("server did not start")
 
@@ -70,13 +85,13 @@ def has_char_A(text):
     return "'a'" in low or "0x41" in low or "65" in low
 
 
-def static_checks():
+def static_checks(tmp):
     """依赖内置 Ghidra 的多架构反编译检查；CI 环境没有 vendor/ghidra 时跳过。"""
     if not (ROOT / "vendor" / "ghidra").exists():
         print("skip Ghidra-dependent decompile checks (vendor/ghidra missing)")
         return
     # ARMv7（A 系列）：A32 代码 + 显式入口，直接反编译
-    raw = TMP / "takeapart_fw_arm.bin"
+    raw = tmp / "takeapart_fw_arm.bin"
     blob = bytearray(0x200)
     # int verify(char *p) { return *p != 'A'; }
     blob[0x100:0x100 + 28] = bytes.fromhex(
@@ -93,7 +108,7 @@ def static_checks():
     print("arm decompile:", dec["text"].strip().splitlines()[0])
 
     # Cortex-M：向量表自动取复位向量（Thumb）
-    mcu = TMP / "takeapart_fw_mcu.bin"
+    mcu = tmp / "takeapart_fw_mcu.bin"
     mblob = bytearray(0x400)
     mblob[0:4] = (0x20001000).to_bytes(4, "little")
     mblob[4:8] = (0x08000101).to_bytes(4, "little")  # Thumb 地址（bit0=1）
@@ -112,7 +127,7 @@ def static_checks():
     for label, proc, base, endian in [
             ("mipsle", "mipsl", 0x80000000, "<"),
             ("mipsbe", "mipsb", 0x80000000, ">")]:
-        p = TMP / f"takeapart_fw_{label}.bin"
+        p = tmp / f"takeapart_fw_{label}.bin"
         p.write_bytes(b"".join(struct.pack(endian + "I", w) for w in mips_words))
         m = wait_job_after({"path": str(p), "proc": proc,
                             "base": hex(base), "entry": hex(base)})
@@ -124,7 +139,7 @@ def static_checks():
         print(f"{label} decompile:", d["text"].strip().splitlines()[0])
 
     # 裸 ARM64：原生 binary loader + ARMv8-A
-    p64 = TMP / "takeapart_fw_arm64.bin"
+    p64 = tmp / "takeapart_fw_arm64.bin"
     p64.write_bytes(b"\x00" * 0x100 + struct.pack("<II", 0x52800820, 0xD65F03C0))
     m64 = wait_job_after({"path": str(p64), "proc": "ARM:ARMv8-A", "entry": "0x100"})
     print("arm64 meta:", m64["proc"], m64["bits"])
@@ -133,7 +148,7 @@ def static_checks():
     assert has_char_A(d64["text"]), d64["text"][:300]
 
     # 裸 PPC32 大端：ELF 垫片 + hexppc
-    ppc = TMP / "takeapart_fw_ppc.bin"
+    ppc = tmp / "takeapart_fw_ppc.bin"
     ppc.write_bytes(b"".join(struct.pack(">I", w) for w in [0x38600041, 0x4E800020]))
     mp = wait_job_after({"path": str(ppc), "proc": "ppc",
                          "base": "0x400000", "entry": "0x400000"})
@@ -143,34 +158,30 @@ def static_checks():
     assert has_char_A(dp["text"]), dp["text"][:300]
 
 
-def _restore_token(old):
-    try:
-        if old is None:
-            if TOKEN_FILE.exists():
-                TOKEN_FILE.unlink()
-        else:
-            TOKEN_FILE.write_text(old, encoding="utf-8")
-    except OSError:
-        pass
-
-
 def main():
     if not PY.exists():
         raise SystemExit(f"missing python: {PY}")
-    old_token = TOKEN_FILE.read_text(encoding="utf-8") if TOKEN_FILE.exists() else None
-    env = dict(os.environ, TAKEAPART_TEST="1")
-    srv = subprocess.Popen([str(PY), "run.py", "--no-browser", "--port", str(PORT)],
-                           cwd=str(ROOT), env=env,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with tempfile.TemporaryDirectory(prefix="takeapart_fw_") as directory:
+        run_checks(Path(directory))
+
+
+def run_checks(tmp):
+    # A per-process token avoids reading or overwriting another test's session.token.
+    env = dict(os.environ, TAKEAPART_TEST="0", TAKEAPART_TOKEN=TOKEN)
+    port_file = tmp / "server.port"
+    srv = subprocess.Popen([str(PY), str(Path(__file__).resolve()), "--serve", str(port_file)],
+                           cwd=str(ROOT), env=env)
     try:
-        health = wait_health()
+        health = wait_health(srv, port_file)
+        print("firmware server:", BASE, flush=True)
         if (ROOT / "vendor" / "gdb").exists():
             assert str(ROOT) in health["gdb"], health["gdb"]
         print("bundled gdb:", health["gdb"])
 
-        static_checks()
+        static_checks(tmp)
 
-        pkg = TMP / "takeapart_fw_pkg.bin"
+        # Extraction targets are derived from the input stem under shared data/fw.
+        pkg = tmp / f"{tmp.name}_pkg.bin"
         payload = SAMPLE.read_bytes()
         pkg.write_bytes(b"\x00" * 0x100 + gzip.compress(payload) + b"\x00" * 0x80 + b"hsqs" + b"\x00" * 0x100)
 
@@ -182,7 +193,10 @@ def main():
         gz = next(h for h in scan["hits"] if h["kind"] == "gzip")
         assert gz["offset"] == 0x100
         ex = req("POST", "/api/fw/extract", {"path": str(pkg), "offset": gz["offset"], "kind": "gzip"})
-        assert Path(ex["path"]).read_bytes() == payload
+        extracted = Path(ex["path"]).resolve()
+        assert extracted.parent == ROOT / "data" / "fw" and extracted.name.startswith(pkg.stem + "_")
+        assert extracted.read_bytes() == payload
+        extracted.unlink()
         print("extract:", ex["path"], ex["size"])
 
         # 深度扫描：内置 binwalk 2.4.3 魔数库 + tar/zip/cpio 安全解包
@@ -209,7 +223,7 @@ def main():
         cbuf = (cpio_entry("bin/sh", b"#!/bin/sh\n", 0o100755)
                 + cpio_entry("../evil.txt", b"evil") + cpio_entry("/abs.txt", b"abs")
                 + cpio_entry("TRAILER!!!", b""))
-        mixed = TMP / "takeapart_fw_containers.bin"
+        mixed = tmp / f"{tmp.name}_containers.bin"
         mixed.write_bytes(b"\0" * 0x100 + tbuf.getvalue() + b"\0" * 0x40
                           + zbuf.getvalue() + b"\0" * 0x40 + cbuf)
 
@@ -229,6 +243,7 @@ def main():
                      {"path": str(mixed), "offset": h["offset"], "kind": kind, "size": h["size"]})
             assert ux["dir"] and ux["files"] == 3, ux
             root = Path(ux["path"]).resolve()
+            assert root.parent == ROOT / "data" / "fw" and root.name.startswith(mixed.stem + "_")
             names = set()
             for q in root.rglob("*"):
                 if q.is_file():
@@ -236,6 +251,7 @@ def main():
                     names.add(q.relative_to(root).as_posix())
             assert {"evil.txt", "abs.txt", "bin/sh"} <= names, names
             assert (root / "bin" / "sh").read_bytes() == b"#!/bin/sh\n"
+            shutil.rmtree(root)
             print("unpack:", kind, ux["files"], "files ->", ux["path"])
 
         deep2 = req("POST", "/api/fw/deep", {"path": str(mixed)})
@@ -251,7 +267,7 @@ def main():
         print("fast container dedupe:", {k: counts[k] for k in ("tar", "zip", "cpio")})
 
         # 弱特征不应挤掉后面的强特征：1 MB 的假 JFFS2 魔数 + 真 ZIP
-        noise = TMP / "takeapart_fw_noise.bin"
+        noise = tmp / "takeapart_fw_noise.bin"
         cell = b"\x85\x19\x00\x00\x00\x00\x00\x00" + b"\x00" * 8
         noise.write_bytes(cell * 65536 + zbuf.getvalue())
         fast = req("POST", "/api/fw/scan", {"path": str(noise)})
@@ -351,10 +367,9 @@ def main():
         srv.terminate()
         try:
             srv.wait(timeout=10)
-        except Exception:
+        except subprocess.TimeoutExpired:
             srv.kill()
-        shutil.rmtree(TMP, ignore_errors=True)
-        _restore_token(old_token)
+            srv.wait()
 
 
 def wait_job_after(body):
@@ -363,4 +378,7 @@ def wait_job_after(body):
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--serve"]:
+        serve(Path(sys.argv[2]))
+    else:
+        main()
