@@ -169,6 +169,8 @@ class Worker:
         self.entry_hint = 0
         self.seq = 0
         self._decomp = None
+        self._applied_hwmap = None
+        self._read_buf = None
         self._jvm_ready = False
         self._jvm_error = None
 
@@ -248,26 +250,46 @@ class Worker:
     # ---------------- 基本工具 ----------------
     def _addr(self, ea):
         from jpype.types import JLong
-        return self.program.getAddressFactory().getDefaultAddressSpace().getAddress(JLong(int(ea)))
+        v = int(ea) & 0xFFFFFFFFFFFFFFFF
+        if v >= (1 << 63):
+            v -= (1 << 64)
+        return self.program.getAddressFactory().getDefaultAddressSpace().getAddress(JLong(v))
 
     def _bytes(self, ea, size):
-        """按地址读内存。
+        """按地址分块读内存。
 
-        Ghidra 的 Memory 只有 getBytes(Address, byte[]) 这一个批量接口，
-        所以要自己开 Java byte[] 再转换（int 版本的重载并不存在）。
+        复用 64 KB Java byte[] 缓冲并通过 C buffer protocol 一次性拷贝：
+        1. 避免对数 MB 段一次性分配大数组触发 JVM G1GC Humongous Old-Gen 常驻分配；
+        2. 避免逐字节 JNI 下标访问产生数百万个临时 Python/JPype 包装对象。
         """
         size = int(size)
         if size <= 0:
             return b""
         from jpype import JArray, JByte
-        buf = JArray(JByte)(size)
-        try:
-            got = int(self.program.getMemory().getBytes(self._addr(ea), buf))
-        except Exception:
-            return b""
-        if got <= 0:
-            return b""
-        return bytes((int(buf[i]) & 0xFF) for i in range(got))
+        chunk_cap = 65536
+        if self._read_buf is None:
+            self._read_buf = JArray(JByte)(chunk_cap)
+        buf = self._read_buf
+        mem = self.program.getMemory()
+        out = bytearray()
+        pos = 0
+        while pos < size:
+            want = min(chunk_cap, size - pos)
+            target_buf = buf if want == chunk_cap else JArray(JByte)(want)
+            try:
+                got = int(mem.getBytes(self._addr(int(ea) + pos), target_buf))
+            except Exception:
+                break
+            if got <= 0:
+                break
+            try:
+                out.extend(memoryview(target_buf)[:got].tobytes())
+            except Exception:
+                out.extend((int(target_buf[i]) & 0xFF) for i in range(got))
+            pos += got
+            if got < want:
+                break
+        return bytes(out)
 
     def _name_at(self, ea):
         try:
@@ -377,6 +399,8 @@ class Worker:
         self.project = None
         self.program = None
         self.program_name = ""
+        self._applied_hwmap = None
+        self._read_buf = None
         if self.project_dir is not None:
             shutil.rmtree(self.project_dir, ignore_errors=True)
             self.project_dir = None
@@ -464,9 +488,15 @@ class Worker:
         if want_entry:
             self._mark_entry(want_entry)
 
-        # 裸机固件：在自动分析前挂载未初始化 SRAM 段与 volatile 外设 MMIO 段并注入寄存器符号，
-        # 让反编译器保留 volatile 外设轮询循环并直接显示 IWDG_KR / USART1_DR 等语义名
-        if raw:
+        # 裸机固件或已预载设备树/SVD：在自动分析前挂载未初始化 SRAM 段与 volatile 外设 MMIO 段并注入寄存器符号/结构体，
+        # 让反编译器保留 volatile 外设轮询循环并直接显示 UART2.LSR / IWDG.KR 等语义名
+        hwmap_arg = args.get("hwmap")
+        if isinstance(hwmap_arg, dict) and hwmap_arg.get("peripherals"):
+            try:
+                self._apply_hwmap_to_program(program, hwmap_arg, link_refs=False)
+            except Exception:
+                pass
+        elif raw:
             try:
                 self._setup_raw_mmio(program, proc, lang_id, want_base)
             except Exception:
@@ -494,6 +524,11 @@ class Worker:
         self.source_path = src
         self.entry_hint = want_entry
         self.format = self._format_name(program)
+        if isinstance(hwmap_arg, dict) and hwmap_arg.get("peripherals"):
+            try:
+                self._link_hwmap_references(program, self._applied_hwmap or hwmap_arg)
+            except Exception:
+                pass
         meta = self._meta()
         meta["db_path"] = path
         meta["fw_entry"] = want_entry
@@ -1621,6 +1656,349 @@ class Worker:
                 pass
         return out
 
+    def _apply_hwmap_to_program(self, program, hwmap_payload: dict, link_refs: bool = True) -> dict:
+        """把设备树 (.dtb/.dts) 或 CMSIS-SVD (.svd) 的外设内存段、C 结构体与寄存器符号挂载到当前 Ghidra 程序。"""
+        from ghidra.program.model.symbol import SourceType
+        from ghidra.program.model.listing import CodeUnit
+        from ghidra.program.model.data import (
+            StructureDataType, CategoryPath, DataTypeConflictHandler,
+            UnsignedIntegerDataType, UnsignedShortDataType,
+            UnsignedLongLongDataType, ByteDataType, DataUtilities,
+        )
+        space = program.getAddressFactory().getDefaultAddressSpace()
+        addr_bits = int(space.getSize())
+        max_addr = (1 << min(addr_bits, 64)) - 1
+
+        mem = program.getMemory()
+        st = program.getSymbolTable()
+        listing = program.getListing()
+        dtm = program.getDataTypeManager()
+        board_pins = hwmap_payload.get("board_pins") or {}
+
+        dt_by_sz = {
+            1: ByteDataType.dataType,
+            2: UnsignedShortDataType.dataType,
+            4: UnsignedIntegerDataType.dataType,
+            8: UnsignedLongLongDataType.dataType,
+        }
+
+        blocks_added = 0
+        structs_added = 0
+        labels_added = 0
+        skipped_range = 0
+        active_periphs = []
+
+        with self._tx("apply hwmap"):
+            # 1. 可选挂载 SRAM 区域（不重复覆盖二进制中已存在的段）
+            for mreg in (hwmap_payload.get("memory") or []):
+                if str(mreg.get("kind") or "").upper() != "SRAM":
+                    continue
+                mbase = mreg.get("base")
+                msize = int(mreg.get("size") or 0)
+                if mbase is None or msize <= 0 or msize > 16 * 1024 * 1024:
+                    continue
+                mbase = int(mbase)
+                if mbase < 0 or mbase + msize - 1 > max_addr:
+                    continue
+                try:
+                    a0 = self._addr(mbase)
+                    a1 = self._addr(mbase + msize - 1)
+                    if not mem.contains(a0) and not mem.contains(a1):
+                        blk = mem.createUninitializedBlock(
+                            str(mreg.get("name") or f"SRAM_{mbase:x}")[:48], a0, msize, False)
+                        blk.setRead(True)
+                        blk.setWrite(True)
+                        blk.setExecute(True)
+                        blocks_added += 1
+                except Exception:
+                    continue
+
+            # 2. 挂载已启用 (status == "okay") 的 MMIO 外设段、寄存器 C 结构体与标签
+            for p in (hwmap_payload.get("peripherals") or []):
+                if p.get("status") not in (None, "", "okay"):
+                    continue
+                pbase = p.get("base")
+                if pbase is None:
+                    continue
+                pbase = int(pbase)
+                psize = max(0x100, min(int(p.get("size") or 0x1000), 16 * 1024 * 1024))
+                if pbase < 0 or pbase + psize - 1 > max_addr:
+                    skipped_range += 1
+                    continue
+
+                pname = re.sub(r"[^A-Za-z0-9_]", "_", str(p.get("name") or f"PERIPH_{pbase:x}")).strip("_") or "PERIPH"
+                regs = p.get("regs") or []
+
+                try:
+                    a0 = self._addr(pbase)
+                    a1 = self._addr(pbase + psize - 1)
+                    if not mem.contains(a0) and not mem.contains(a1):
+                        blk = mem.createUninitializedBlock(f"MMIO_{pname}"[:48], a0, psize, False)
+                        blk.setRead(True)
+                        blk.setWrite(True)
+                        blk.setExecute(False)
+                        blk.setVolatile(True)
+                        blocks_added += 1
+                    elif mem.contains(a0):
+                        # 若落在已有未初始化段上，确保标记为 volatile
+                        eblk = mem.getBlock(a0)
+                        if eblk is not None and not eblk.isInitialized() and not eblk.isExecute():
+                            eblk.setVolatile(True)
+                except Exception:
+                    pass
+
+                if not mem.contains(self._addr(pbase)):
+                    continue
+                # 绝不覆盖可执行代码段
+                cur_blk = mem.getBlock(self._addr(pbase))
+                if cur_blk is not None and cur_blk.isExecute():
+                    continue
+
+                active_periphs.append({
+                    "name": pname,
+                    "category": p.get("category") or "periph",
+                    "base": pbase,
+                    "size": psize,
+                    "compatible": list(p.get("compatible") or [])[:2],
+                    "is_console": bool(p.get("is_console")),
+                    "pins": list(p.get("pins") or [])[:8],
+                    "regs": [
+                        {
+                            "offset": int(r.get("offset") or 0),
+                            "addr": int(r.get("addr") if r.get("addr") is not None else (pbase + int(r.get("offset") or 0))),
+                            "name": str(r.get("name") or f"{pname}_0x{int(r.get('offset') or 0):x}"),
+                            "field_name": str(r.get("field_name") or r.get("name") or ""),
+                            "size": max(1, min(8, int(r.get("size") or 4))),
+                            "desc": str(r.get("desc") or ""),
+                            "fields": list(r.get("fields") or [])[:12],
+                        }
+                        for r in regs
+                    ],
+                })
+
+                # 基址主标签（如 UART2 / SERIAL2 / GPIO0）
+                p_addr = self._addr(pbase)
+                try:
+                    st.createLabel(p_addr, pname, SourceType.USER_DEFINED)
+                    labels_added += 1
+                except Exception:
+                    pass
+
+                # 组装紧凑外设 C 结构体（跨度 <= 16 KB），让 *(base + 0x14) 直接反编译为 UART2.LSR
+                valid_regs = active_periphs[-1]["regs"]
+                max_end = max((r["offset"] + r["size"] for r in valid_regs), default=0)
+                struct_applied = False
+                if valid_regs and 0 < max_end <= min(psize, 0x4000):
+                    # 合并同一偏移的读写复用寄存器（如 SVD 里 offset 0x00 的 RBR 与 THR）
+                    by_off: dict[int, dict] = {}
+                    for r in sorted(valid_regs, key=lambda x: x["offset"]):
+                        off = r["offset"]
+                        fn = re.sub(r"[^A-Za-z0-9_]", "_", r["field_name"] or r["name"]).strip("_") or f"REG_{off:X}"
+                        if fn[0].isdigit():
+                            fn = "R_" + fn
+                        if off in by_off:
+                            if fn not in by_off[off]["fnames"]:
+                                by_off[off]["fnames"].append(fn)
+                            if r["desc"] and r["desc"] not in by_off[off]["descs"]:
+                                by_off[off]["descs"].append(r["desc"])
+                        else:
+                            by_off[off] = {"size": r["size"], "fnames": [fn], "descs": [r["desc"]] if r["desc"] else []}
+                    try:
+                        sdt = StructureDataType(CategoryPath("/TakeApart_MMIO"), f"{pname}_Regs", int(max_end))
+                        occupied_until = 0
+                        for off in sorted(by_off.keys()):
+                            info = by_off[off]
+                            rsz = info["size"] if info["size"] in dt_by_sz else 4
+                            if off < occupied_until or off + rsz > max_end:
+                                continue
+                            fdt = dt_by_sz[rsz]
+                            merged_fn = "_".join(info["fnames"][:3])[:48]
+                            merged_desc = " / ".join(info["descs"][:2])[:140]
+                            sdt.replaceAtOffset(int(off), fdt, int(rsz), merged_fn, merged_desc)
+                            occupied_until = off + rsz
+                        resolved_sdt = dtm.addDataType(sdt, DataTypeConflictHandler.REPLACE_HANDLER)
+                        DataUtilities.createData(
+                            program, p_addr, resolved_sdt, -1, False,
+                            DataUtilities.ClearDataMode.CLEAR_ALL_UNDEFINED_CONFLICT_DATA)
+                        struct_applied = True
+                        structs_added += 1
+                    except Exception:
+                        struct_applied = False
+
+                # 为每个寄存器地址打上符号标签与行尾硬件注释（含位域与原理图引脚提示）
+                pnets = list(board_pins.get(pname) or [])[:3]
+                net_suffix = f" | 板图: {', '.join(pnets)}" if pnets else ""
+                for r in valid_regs:
+                    raddr = r["addr"]
+                    if raddr < 0 or raddr > max_addr:
+                        continue
+                    try:
+                        ra = self._addr(raddr)
+                        if not mem.contains(ra):
+                            continue
+                        st.createLabel(ra, r["name"], SourceType.USER_DEFINED)
+                        labels_added += 1
+                        if not struct_applied:
+                            fdt = dt_by_sz.get(r["size"], UnsignedIntegerDataType.dataType)
+                            try:
+                                DataUtilities.createData(
+                                    program, ra, fdt, -1, False,
+                                    DataUtilities.ClearDataMode.CLEAR_SINGLE_DATA)
+                            except Exception:
+                                pass
+                        flds = r.get("fields") or []
+                        fld_txt = ""
+                        if flds:
+                            fld_txt = " [" + ", ".join(
+                                f"{f['name']}({f['msb']}:{f['lsb']})" if f["msb"] != f["lsb"] else f"{f['name']}({f['lsb']})"
+                                for f in flds[:6]
+                            ) + "]"
+                        cmt = f"[{pname}] {r['desc']}{fld_txt}{net_suffix}".strip()
+                        cu = listing.getCodeUnitAt(ra)
+                        if cu is not None and cmt:
+                            cu.setComment(CodeUnit.EOL_COMMENT, cmt[:240])
+                    except Exception:
+                        continue
+
+        self._applied_hwmap = {
+            "title": str(hwmap_payload.get("title") or hwmap_payload.get("name") or "DeviceTree/SVD"),
+            "kind": str(hwmap_payload.get("kind") or "dtb"),
+            "path": str(hwmap_payload.get("path") or ""),
+            "peripherals": active_periphs,
+        }
+        refs_linked = 0
+        if link_refs and active_periphs:
+            try:
+                refs_linked = self._link_hwmap_references(program, self._applied_hwmap)
+            except Exception:
+                refs_linked = 0
+        self._drop_decomp()
+        return {
+            "applied": True,
+            "title": self._applied_hwmap["title"],
+            "peripherals_mounted": len(active_periphs),
+            "blocks_added": blocks_added,
+            "structs_added": structs_added,
+            "labels_added": labels_added,
+            "refs_linked": refs_linked,
+            "skipped_out_of_range": skipped_range,
+        }
+
+    def _link_hwmap_references(self, program, applied_hwmap: dict) -> int:
+        """在已分析完的程序中快速扫描立即数与文字池常量，为指向新挂载 MMIO 区间的位置补齐数据交叉引用。"""
+        periphs = (applied_hwmap or {}).get("peripherals") or []
+        if not periphs:
+            return 0
+        from ghidra.program.model.scalar import Scalar
+        from ghidra.program.model.symbol import RefType, SourceType
+
+        intervals = sorted((int(p["base"]), int(p["base"]) + int(p["size"])) for p in periphs)
+        mmio_min = intervals[0][0]
+        mmio_max = max(end for _, end in intervals) - 1
+        if mmio_max < mmio_min:
+            return 0
+
+        def _in_mmio(val: int) -> bool:
+            if val < mmio_min or val > mmio_max:
+                return False
+            # 二分查找区间
+            lo, hi = 0, len(intervals) - 1
+            while lo <= hi:
+                mid = (lo + hi) >> 1
+                b0, b1 = intervals[mid]
+                if val < b0:
+                    hi = mid - 1
+                elif val >= b1:
+                    lo = mid + 1
+                else:
+                    return True
+            return False
+
+        listing = program.getListing()
+        rm = program.getReferenceManager()
+        mem = program.getMemory()
+        linked = 0
+
+        with self._tx("link hwmap refs"):
+            # 0) 触发当前架构的 Ghidra 符号常量传播分析器（自动解析 AArch64 movz+movk、ARM movw+movt、RISC-V/MIPS lui+addi 多指令拼接基址）
+            try:
+                from ghidra.app.plugin.core.analysis import ConstantPropagationAnalyzer
+                from ghidra.app.util.importer import MessageLog
+                from ghidra.util.classfinder import ClassSearcher
+                from ghidra.util.task import TaskMonitor
+                exec_set = mem.getExecuteSet()
+                if exec_set is not None and not exec_set.isEmpty():
+                    for analyzer in ClassSearcher.getInstances(ConstantPropagationAnalyzer):
+                        try:
+                            if analyzer.canAnalyze(program):
+                                analyzer.added(program, exec_set, TaskMonitor.DUMMY, MessageLog())
+                        except Exception:
+                            continue
+            except Exception:
+                pass
+
+            # 1) 扫描指令立即数操作数（如 mov eax, 0xfeb50014 / 单指令宽立即数）
+            ins_it = listing.getInstructions(True)
+            ins_seen = 0
+            while ins_it.hasNext() and ins_seen < 200000:
+                ins = ins_it.next()
+                ins_seen += 1
+                n_ops = ins.getNumOperands()
+                for op_i in range(n_ops):
+                    for obj in (ins.getOpObjects(op_i) or []):
+                        if isinstance(obj, Scalar):
+                            uv = int(obj.getUnsignedValue())
+                            if _in_mmio(uv):
+                                existing = rm.getReferencesFrom(ins.getAddress(), op_i)
+                                if not existing or len(existing) == 0:
+                                    try:
+                                        rm.addMemoryReference(
+                                            ins.getAddress(), self._addr(uv),
+                                            RefType.DATA, SourceType.ANALYSIS, op_i)
+                                        linked += 1
+                                    except Exception:
+                                        pass
+            # 2) 扫描已初始化段中的 32/64 位对齐常量池（ARM32 / Thumb-2 / RISC-V literal pool）
+            ptr_sz = 8 if int(program.getDefaultPointerSize()) == 8 else 4
+            fmt_le = "<Q" if ptr_sz == 8 else "<I"
+            for blk in mem.getBlocks():
+                if not blk.isInitialized():
+                    continue
+                bsz = int(blk.getSize())
+                if bsz < 4 or bsz > 8 * 1024 * 1024:
+                    continue
+                bstart = int(blk.getStart().getOffset())
+                try:
+                    raw = self._bytes(bstart, bsz)
+                except Exception:
+                    continue
+                # 同时按 4 字节（32-bit 物理 MMIO 常量池，在 AArch64 下也极常见）与原生指针宽度扫描
+                for step_sz, sfmt in ((4, "<I"),) + (((8, "<Q"),) if ptr_sz == 8 else ()):
+                    for off in range(0, len(raw) - step_sz + 1, step_sz):
+                        val = struct.unpack_from(sfmt, raw, off)[0]
+                        if not _in_mmio(val):
+                            continue
+                        ea = bstart + off
+                        if listing.getInstructionAt(self._addr(ea)) is not None:
+                            continue
+                        from_a = self._addr(ea)
+                        existing = rm.getReferencesFrom(from_a)
+                        if not existing or len(existing) == 0:
+                            try:
+                                rm.addMemoryReference(
+                                    from_a, self._addr(val),
+                                    RefType.DATA, SourceType.ANALYSIS, 0)
+                                linked += 1
+                            except Exception:
+                                pass
+        return linked
+
+    def cmd_apply_hwmap(self, args):
+        program = self._require()
+        if not isinstance(args, dict):
+            raise RuntimeError("无效的 hwmap 参数")
+        return self._apply_hwmap_to_program(program, args, link_refs=True)
+
     def _setup_raw_mmio(self, program, proc, lang_id, base):
         sys.path.insert(0, str(BASE_DIR))
         from takeapart import mmio_db
@@ -1659,42 +2037,182 @@ class Worker:
                 except Exception:
                     continue
 
+    def _collect_funcs_referencing(self, rm, fm, target_addr, max_refs=64):
+        """收集引用 target_addr 的函数；若直接引用点位于函数体外的常量池（ARM/Thumb literal pool），再追一跳定位真实函数。"""
+        funcs = []
+        seen_f = set()
+        ref_count = 0
+        try:
+            it = rm.getReferencesTo(target_addr)
+        except Exception:
+            return funcs, 0
+        while it.hasNext() and ref_count < max_refs:
+            ref = it.next()
+            ref_count += 1
+            try:
+                faddr = ref.getFromAddress()
+                from_ea = int(faddr.getOffset())
+                fn = fm.getFunctionContaining(faddr)
+                if fn is not None:
+                    fea = int(fn.getEntryPoint().getOffset())
+                    if fea not in seen_f:
+                        seen_f.add(fea)
+                        funcs.append({"ea": fea, "name": str(fn.getName()), "site": from_ea})
+                else:
+                    # 1-hop 追踪文字池：Function -> ldr [literal_pool] -> MMIO
+                    it2 = rm.getReferencesTo(faddr)
+                    hop = 0
+                    while it2.hasNext() and hop < 16:
+                        ref2 = it2.next()
+                        hop += 1
+                        fa2 = ref2.getFromAddress()
+                        fn2 = fm.getFunctionContaining(fa2)
+                        if fn2 is not None:
+                            fea2 = int(fn2.getEntryPoint().getOffset())
+                            if fea2 not in seen_f:
+                                seen_f.add(fea2)
+                                funcs.append({"ea": fea2, "name": str(fn2.getName()), "site": int(fa2.getOffset())})
+                        elif len(funcs) < 4 and int(fa2.getOffset()) not in seen_f:
+                            e2 = int(fa2.getOffset())
+                            seen_f.add(e2)
+                            funcs.append({"ea": e2, "name": f"0x{e2:x}", "site": e2})
+            except Exception:
+                continue
+        return funcs, ref_count
+
+    def _detect_func_reg_offsets(self, program, fm, fn_ea: int, reg_off_map: dict[int, dict]) -> list[int]:
+        """当函数通过外设基址指针访问寄存器（如 *(UART2 + 0x14)）时，扫描函数体内指令标量还原具体命中的寄存器偏移。"""
+        from ghidra.program.model.scalar import Scalar
+        hits = []
+        try:
+            fn = fm.getFunctionAt(self._addr(fn_ea))
+            if fn is None:
+                return hits
+            ins_it = program.getListing().getInstructions(fn.getBody(), True)
+            n = 0
+            while ins_it.hasNext() and n < 256:
+                ins = ins_it.next()
+                n += 1
+                mnem = str(ins.getMnemonicString() or "").lower()
+                # 排除分支跳转偏移，专注访存与地址偏移计算指令
+                if mnem.startswith(("b", "j", "call", "cb", "tb")) and mnem not in ("bic", "bfi", "bfxil"):
+                    continue
+                for op_i in range(ins.getNumOperands()):
+                    for obj in (ins.getOpObjects(op_i) or []):
+                        if isinstance(obj, Scalar):
+                            sv = int(obj.getUnsignedValue())
+                            if sv > 0 and sv in reg_off_map and sv not in hits:
+                                hits.append(sv)
+        except Exception:
+            pass
+        return hits
+
     def cmd_mmio(self, args):
-        """查询当前静态目标中对外设 MMIO 寄存器的交叉引用（软硬联动精确定位喂狗/串口/GPIO 函数）。"""
+        """查询当前静态目标中对外设 MMIO 寄存器的交叉引用（优先使用已注入的设备树/SVD，兜底使用内置 MCU 映射库）。"""
         program = self._require()
+        board_pins = args.get("board_pins") or {}
+        rm = program.getReferenceManager()
+        fm = program.getFunctionManager()
+
+        # 1. 若已加载并注入设备树 (.dtb/.dts) 或 CMSIS-SVD (.svd)，同时捕获寄存器直达引用与外设基址+偏移引用
+        if self._applied_hwmap and self._applied_hwmap.get("peripherals"):
+            items = []
+            for p in self._applied_hwmap["peripherals"]:
+                pname = p["name"]
+                pbase = p["base"]
+                cat = p.get("category") or "periph"
+                pnets = list(board_pins.get(pname) or [])[:6]
+                regs = p.get("regs") or []
+                reg_by_off = {r["offset"]: r for r in regs}
+
+                # (a) 先收集对各寄存器绝对地址的直接引用
+                reg_hits: dict[int, dict] = {}
+                for r in regs:
+                    try:
+                        raddr = r["addr"]
+                        funcs, rcnt = self._collect_funcs_referencing(rm, fm, self._addr(raddr))
+                    except Exception:
+                        continue
+                    if funcs:
+                        reg_hits[r["offset"]] = {
+                            "reg": r,
+                            "funcs": funcs,
+                            "ref_count": rcnt,
+                        }
+
+                # (b) 再检查对外设基址 pbase 的引用（ARM/AArch64/RISC-V 最常见的 base + #offset 访问模式）
+                try:
+                    base_funcs, base_rcnt = self._collect_funcs_referencing(rm, fm, self._addr(pbase))
+                except Exception:
+                    base_funcs, base_rcnt = [], 0
+
+                if base_funcs:
+                    for bf in base_funcs:
+                        matched_offs = self._detect_func_reg_offsets(program, fm, bf["ea"], reg_by_off) if reg_by_off else []
+                        if matched_offs:
+                            for moff in matched_offs:
+                                rh = reg_hits.setdefault(moff, {"reg": reg_by_off[moff], "funcs": [], "ref_count": 0})
+                                if not any(x["ea"] == bf["ea"] for x in rh["funcs"]):
+                                    rh["funcs"].append(bf)
+                                    rh["ref_count"] += 1
+                        elif 0 in reg_by_off:
+                            rh = reg_hits.setdefault(0, {"reg": reg_by_off[0], "funcs": [], "ref_count": 0})
+                            if not any(x["ea"] == bf["ea"] for x in rh["funcs"]):
+                                rh["funcs"].append(bf)
+                                rh["ref_count"] += 1
+                        else:
+                            # 该外设无细分寄存器模板（仅设备树基址），直接按外设基址记录命中
+                            rh = reg_hits.setdefault(-1, {
+                                "reg": {
+                                    "addr": pbase,
+                                    "name": pname,
+                                    "desc": (" / ".join(p.get("compatible") or [])) or "外设基址访问",
+                                },
+                                "funcs": [],
+                                "ref_count": 0,
+                            })
+                            if not any(x["ea"] == bf["ea"] for x in rh["funcs"]):
+                                rh["funcs"].append(bf)
+                                rh["ref_count"] += max(1, base_rcnt)
+
+                for off_k in sorted(reg_hits.keys()):
+                    rh = reg_hits[off_k]
+                    r = rh["reg"]
+                    items.append({
+                        "mmio": r["addr"],
+                        "mmio_hex": f"0x{r['addr']:08x}",
+                        "register": r["name"],
+                        "peripheral": pname,
+                        "category": cat,
+                        "desc": r.get("desc") or "",
+                        "is_console": bool(p.get("is_console")),
+                        "board_nets": pnets,
+                        "functions": rh["funcs"][:12],
+                        "ref_count": rh["ref_count"],
+                    })
+
+            return {
+                "supported": True,
+                "source": self._applied_hwmap["kind"],
+                "family": self._applied_hwmap["title"],
+                "peripherals_mounted": len(self._applied_hwmap["peripherals"]),
+                "items": items,
+            }
+
+        # 2. 未加载设备树/SVD 时，使用内置 MCU 外设库兜底
         sys.path.insert(0, str(BASE_DIR))
         from takeapart import mmio_db
         hint = str(args.get("family") or self.requested_proc or "")
         base = int(program.getImageBase().getOffset())
         prof = mmio_db.profile_for(hint, self.lang_id, base)
         if not prof:
-            return {"supported": False, "family": "", "items": []}
-        board_pins = args.get("board_pins") or {}  # {"GPIOA": ["PA9 -> UART1_TX"], ...}
-        rm = program.getReferenceManager()
-        fm = program.getFunctionManager()
+            return {"supported": False, "source": "builtin", "family": "", "items": []}
         items = []
         for raddr, sym_name, periph, cat, desc in prof["regs"]:
             try:
-                addr = self._addr(raddr)
-                it = rm.getReferencesTo(addr)
+                funcs, ref_count = self._collect_funcs_referencing(rm, fm, self._addr(raddr))
             except Exception:
                 continue
-            funcs = []
-            seen_f = set()
-            ref_count = 0
-            while it.hasNext() and ref_count < 64:
-                ref = it.next()
-                ref_count += 1
-                try:
-                    from_ea = int(ref.getFromAddress().getOffset())
-                    fn = fm.getFunctionContaining(ref.getFromAddress())
-                    fea = int(fn.getEntryPoint().getOffset()) if fn is not None else from_ea
-                    fname = str(fn.getName()) if fn is not None else f"0x{from_ea:x}"
-                except Exception:
-                    continue
-                if fea not in seen_f:
-                    seen_f.add(fea)
-                    funcs.append({"ea": fea, "name": fname, "site": from_ea})
             if not funcs:
                 continue
             items.append({
@@ -1708,7 +2226,7 @@ class Worker:
                 "functions": funcs[:12],
                 "ref_count": ref_count,
             })
-        return {"supported": True, "family": prof["family"], "items": items}
+        return {"supported": True, "source": "builtin", "family": prof["family"], "items": items}
 
     def cmd_quit(self, args):
         self._close_program(save=False)
@@ -1806,6 +2324,7 @@ def main():
         "func_rel": worker.cmd_func_rel,
         "patch": worker.cmd_patch,
         "mmio": worker.cmd_mmio,
+        "apply_hwmap": worker.cmd_apply_hwmap,
         "quit": worker.cmd_quit,
     })
 

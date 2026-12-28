@@ -154,6 +154,7 @@ class StaticEngine:
         self._heap_boost = 0  # 自动分析 OOM 后的放大堆次数
         self._shutting_down = False
         self._abort_open = False
+        self.hwmap_overlay = None  # 可选的设备树 (.dtb/.dts) / SVD 外设映射载荷，打开新目标时自动挂载
         self.rev = 0  # 改名/注释/补丁/存库后自增，供上层缓存判断数据是否已变化
 
     # ---------------- worker lifecycle ----------------
@@ -426,7 +427,7 @@ class StaticEngine:
             raise RuntimeError("静态分析 worker 响应错乱")
         if not resp.get("ok"):
             raise RuntimeError(resp.get("error") or "未知错误")
-        if cmd in ("rename", "comment", "patch", "save"):
+        if cmd in ("rename", "comment", "patch", "save", "apply_hwmap"):
             self.rev += 1
         return resp.get("data")
 
@@ -447,9 +448,12 @@ class StaticEngine:
             if self._shutting_down or self._abort_open:
                 raise RuntimeError("静态分析已取消")
             heap = self._heap_for(path)
+            open_args = {"path": path, "proc": proc, "base": base,
+                         "entry": entry, "xmx": heap}
+            if isinstance(self.hwmap_overlay, dict) and self.hwmap_overlay.get("peripherals"):
+                open_args["hwmap"] = self.hwmap_overlay
             try:
-                res = self.request("open", {"path": path, "proc": proc, "base": base,
-                                            "entry": entry, "xmx": heap}, timeout=None)
+                res = self.request("open", open_args, timeout=None)
                 self._heap_boost = 0  # 本次成功后恢复默认堆，避免一次 OOM 让后续所有文件都吃大堆
                 return res
             except RuntimeError as e:
