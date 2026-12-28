@@ -30,6 +30,7 @@ from urllib import request as urlrequest
 
 from . import lifecycle
 from . import modelfmt
+from . import pipeline
 from . import secretstore
 from .local_llm import LocalLLM
 
@@ -58,19 +59,21 @@ _CACHEABLE_TOOLS = frozenset({
     "read_hex", "search_bytes", "find_gadgets", "mmio_xrefs",
     "fw_scan", "fw_deep", "fw_health", "fw_diff",
     "hw_info", "hw_components", "hw_nets", "hw_layers", "hw_query", "hw_debug", "hw_audit", "hw_locate",
-    "cross_analyze", "hw_threat",
+    "hwmap_info",
+    "cross_analyze", "hw_threat", "full_chain_audit",
     "model_info", "model_tensors", "model_security", "model_strings", "model_hex",
 })
 # 纯本地、互不共享会话状态的只读工具：模型同一轮里给出多个调用时可以并行。
 _PARALLEL_TOOLS = frozenset({
     "fw_scan", "fw_deep", "fw_health", "fw_diff",
     "hw_info", "hw_components", "hw_nets", "hw_layers", "hw_query", "hw_debug", "hw_audit",
-    "cross_analyze", "hw_threat",
+    "hwmap_info",
+    "cross_analyze", "hw_threat", "full_chain_audit",
     "model_info", "model_tensors", "model_security", "model_strings", "model_hex",
 })
 # 会改变目标/工程状态的工具：执行后清空只读缓存。
 _STATE_CHANGING_TOOLS = frozenset({
-    "hw_open", "model_open", "rename_symbol", "add_comment", "patch_bytes",
+    "hw_open", "hwmap_load", "model_open", "rename_symbol", "add_comment", "patch_bytes",
     "save_report", "dbg_mem_write", "dbg_break", "dbg_run", "dbg_continue",
     "dbg_step", "dbg_eval", "mcp_call",
 })
@@ -181,7 +184,7 @@ SYSTEM_PROMPT = """你是 TakeApart 的分析助手，一名专注逆向工程�
 6. 若尚未打开目标，提示用户先在“静态分析”页打开文件，不要假装有数据。
 7. 最终答复用中文，结构为：结论 / 证据（地址+关键片段） / 下一步建议。代码、常量、地址保持原样。
 8. 分析仅在本机进行；不要建议上传样本或连接外部服务。
-9. 硬件文件用 hw_open 打开后，用 hw_info / hw_components / hw_nets / hw_layers / hw_query 描述板框、元件、网络与走线；hw_debug 识别 UART/JTAG/SWD/SPI/BOOT 调试接口、焊盘位号与 MCU/Flash 候选；原理图（.SchDoc/.PrjPcb）可用 hw_audit 做硬件安全审查（调试口暴露、BOOT/复位配置、外部 Flash 总线、ESD 防护、USB-C CC、电源去耦、电源网络冲突、I2C 上拉、悬空引脚、原理图文本里的凭据）；cross_analyze 做板卡+固件+解包目录的软硬联动；hw_threat 从板上器件/网络推断软件机制并给出可验证的攻击假设（看门狗逆向/patch 喂狗、外部喂狗/断开 WDI、复位清除认证计数爆破、阻塞喂狗 DoS，以及 RTC/防拆/安全芯片/EEPROM 等）；不要凭空猜测封装或连接关系。
+9. 硬件文件（Altium .SchDoc/.PcbDoc/.PrjPcb、KiCad 6–8 .kicad_sch/.kicad_pcb/.kicad_pro、PDF 引脚表 .pdf）用 hw_open 打开后，用 hw_info / hw_components / hw_nets / hw_layers / hw_query 描述板框、元件、网络与走线；hw_debug 识别 UART/JTAG/SWD/SPI/BOOT 调试接口、焊盘位号与 MCU/Flash 候选；带网表的原理图（Altium 或 KiCad）可用 hw_audit 做硬件安全审查；若有设备树（.dtb/.dts/.dtsi 或内嵌 FDT 的固件）或 CMSIS-SVD（.svd），可用 hwmap_load 载入并把外设 volatile 段与寄存器结构体自动注入 Ghidra 反编译，再用 hwmap_info 与 mmio_xrefs 查询控制台串口、外设物理基址、I2C/SPI 从设备以及设备树↔原理图交叉核对结果；full_chain_audit 可一键打通「物理硬件 → 设备树/BSP → 固件/二进制 → 端侧模型」四层因果链与跨层安全发现；cross_analyze 做板卡+固件+解包目录的软硬联动；hw_threat 从板上器件/网络推断软件机制并给出可验证的攻击假设；不要凭空猜测封装或连接关系。
 10. 外接 MCP（如 REA）先用 mcp_status 检查；REA 有 284 个工具，先用 mcp_tools 的 filter 按关键词筛选（如 pe/elf/firmware/android/web），再 mcp_call，不要一次列全。未启动时提示用户到“分析助手 → MCP/REA”卡片启动，不要假装调用过。REA 未标注只读的工具会请求用户确认。
 11. 固件/升级包先用 fw_scan 做快速签名扫描；需要更多格式时用 fw_deep（内置 binwalk 2.4.3，470 条签名，默认前 8 MB）。tar/zip/cpio 解包需用户在“固件分析”页点“提取”；解包后可用 fw_health 体检根文件系统目录（ELF 加固、硬编码凭据、/etc/shadow、启动脚本、组件版本），用 fw_diff 对比两个解包目录（固件补丁差分：新增/删除/修改/重命名、权限与 SUID 变化）。凭据默认打码，除非用户明确要求查看明文，否则不要传 reveal=true。
 12. AI 模型文件（.gguf/.safetensors/.onnx/.pt/.pkl/.rknn/.tflite/.h5/.npy 等）用 model_open 打开，再用 model_info / model_tensors / model_security / model_strings / model_hex 描述格式、张量与风险；不要凭空猜测张量形状或权重内容。
@@ -209,6 +212,8 @@ LOCAL_TOOLS = [
     ("search_bytes", "pattern,max", "按十六进制字节模式搜索"),
     ("hw_info", "", "硬件文件概况"),
     ("hw_audit", "", "原理图安全审查"),
+    ("hwmap_info", "filter", "设备树(.dtb/.dts)/SVD外设映射与原理图核对"),
+    ("full_chain_audit", "board,hwmap,firmware,rootfs,model", "四层全链路因果审计（物理硬件→设备树→固件/二进制→端侧模型）"),
     ("cross_analyze", "firmware,rootfs", "软硬联动分析（板卡+固件+解包目录）"),
     ("hw_threat", "firmware,rootfs", "硬件威胁假设（看门狗/RTC/防拆等）"),
     ("model_info", "", "AI 模型文件概况"),
@@ -661,6 +666,40 @@ TOOL_SPECS = [
         },
     },
     {
+        "name": "hwmap_load",
+        "desc": "加载设备树（.dtb/.dts/.dtsi 或内嵌 FDT 的固件/.itb）或 CMSIS-SVD（.svd），自动将外设 volatile 段与寄存器结构体注入 Ghidra 反编译器，并与已打开的原理图/PCB 做软硬交叉核对。",
+        "fn": "tool_hwmap_load",
+        "write": False,
+        "params": {
+            "path": {"type": "string", "description": "设备树或 SVD 文件路径（.dtb/.dts/.dtsi/.svd/.itb/.img）"},
+            "offset": {"type": "integer", "description": "可选：固件容器内嵌 FDT 字节偏移，默认 0"},
+        },
+        "required": ["path"],
+    },
+    {
+        "name": "hwmap_info",
+        "desc": "查询当前已加载的设备树（.dtb/.dts）或 SVD 外设物理基址、寄存器模板、调试串口（chosen.stdout-path）、I2C/SPI 从设备、分区表，以及与板图原理图的交叉核对结果。",
+        "fn": "tool_hwmap_info",
+        "write": False,
+        "params": {
+            "filter": {"type": "string", "description": "按外设名/compatible/地址子串过滤，可空"},
+            "include_regs": {"type": "boolean", "description": "是否展开匹配外设的寄存器偏移表，默认 false"},
+        },
+    },
+    {
+        "name": "full_chain_audit",
+        "desc": "四层全链路因果关联与安全审计（物理硬件 → 设备树/BSP → 固件/二进制 → 端侧 AI 模型）：自动串联当前已打开或指定路径的硬件图纸（Altium / KiCad / PDF）、设备树(.dtb/.dts)/SVD（或从解包目录/固件自动提取 FDT）、根文件系统自启守护进程与 Ghidra 反编译 MMIO 引用、端侧 AI 模型（.rknn/.onnx/.pt/.pkl/.gguf/.tflite 等，支持从 rootfs 自动发现并深度核对 RKNN 目标 NPU 平台与自定义算子/反序列化执行链），返回四层资产状态、跨层因果链路（chains）与跨层复合漏洞（findings）。只读。",
+        "fn": "tool_full_chain_audit",
+        "write": False,
+        "params": {
+            "board": {"type": "string", "description": "可选：板图路径（Altium / KiCad / PDF，留空复用当前打开的硬件文件）"},
+            "hwmap": {"type": "string", "description": "可选：.dtb/.dts/.svd 路径（留空复用当前已加载映射，或从 rootfs/固件自动提取）"},
+            "firmware": {"type": "string", "description": "可选：固件镜像路径"},
+            "rootfs": {"type": "string", "description": "可选：已解包根文件系统目录（自动扫描自启守护进程、设备节点引用与内置端侧模型）"},
+            "model": {"type": "string", "description": "可选：端侧模型路径（留空复用当前打开模型并自动发现 rootfs 内模型）"},
+        },
+    },
+    {
         "name": "mcp_status",
         "desc": "查看外接 MCP 服务（如 REA）的启动状态、可用性与工具数量。",
         "fn": "tool_mcp_status",
@@ -834,7 +873,7 @@ def mitigating_info(path):
 
 
 class AgentManager:
-    def __init__(self, base_dir, settings_path, static, gdb, delta, hw=None, mcp=None):
+    def __init__(self, base_dir, settings_path, static, gdb, delta, hw=None, mcp=None, hwmap=None):
         self.base_dir = Path(base_dir)
         self.settings_path = Path(settings_path)
         self.static = static
@@ -842,6 +881,7 @@ class AgentManager:
         self.delta = delta
         self.hw = hw
         self.mcp = mcp
+        self.hwmap = hwmap
         self.reports_dir = Path(settings_path).parent / "reports"
         self.sessions_dir = Path(settings_path).parent / "agent_sessions"
         self.lock = threading.RLock()
@@ -1258,6 +1298,17 @@ class AgentManager:
         if sel.get("fw_path") or sel.get("fw_dir"):
             parts.append(
                 f"固件上下文: 镜像={sel.get('fw_path') or '无'} | 解包目录={sel.get('fw_dir') or '无'}")
+        if self.hwmap is not None:
+            try:
+                hm = self.hwmap.state()
+                if hm and hm.get("open"):
+                    cinfo = ((hm.get("chosen") or {}).get("console")) or {}
+                    cs_txt = (f" | 控制台 {cinfo.get('periph')}@{cinfo.get('base_hex')}({cinfo.get('baud') or ''})"
+                              if cinfo.get("periph") else "")
+                    st_n = (hm.get("stats") or {}).get("peripherals_enabled", 0)
+                    parts.append(f"设备树/SVD映射: {hm.get('title')} ({hm.get('kind')}) | 启用外设 {st_n} 个{cs_txt}")
+            except Exception:
+                pass
         return "\n".join(parts)
 
     # ---------------- agent loop ----------------
@@ -1315,10 +1366,12 @@ class AgentManager:
         meta = getattr(self.static, "meta", None) or {}
         sp = str(meta.get("path") or "")
         hp = str(getattr(self.hw, "path", "") or "")
+        hmp = str(getattr(self.hwmap, "path", "") or "")
         mp = str((self._model_data or {}).get("path") or "")
         return (self._cache_epoch, int(getattr(self.static, "rev", 0) or 0),
                 sp, self._stamp(sp) if sp else (0, 0),
                 hp, self._stamp(hp) if hp else (0, 0),
+                hmp, self._stamp(hmp) if hmp else (0, 0),
                 mp, self._stamp(mp) if mp else (0, 0))
 
     def _cache_key(self, name, args):
@@ -1515,6 +1568,11 @@ class AgentManager:
             roots.append(Path(str(target)).parent)
         if self.hw is not None and getattr(self.hw, "path", ""):
             roots.append(Path(str(self.hw.path)).parent)
+        if self.hwmap is not None and getattr(self.hwmap, "path", ""):
+            roots.append(Path(str(self.hwmap.path)).parent)
+        mdata = getattr(self, "_model_data", None)
+        if isinstance(mdata, dict) and mdata.get("path"):
+            roots.append(Path(str(mdata["path"])).parent)
         with self.lock:
             roots += list(self._approved_roots)
         return [_norm_path(r) for r in roots]
@@ -1528,8 +1586,16 @@ class AgentManager:
     @staticmethod
     def _path_params(spec, args):
         for key in (spec.get("params") or {}):
-            if key in ("path", "path_a", "path_b") and str(args.get(key) or "").strip():
-                yield str(args[key]).strip()
+            if key in ("path", "path_a", "path_b", "board", "hwmap", "firmware", "rootfs", "model"):
+                val = args.get(key)
+                if isinstance(val, str) and val.strip():
+                    yield val.strip()
+            elif key == "models":
+                vals = args.get(key)
+                if isinstance(vals, list):
+                    for item in vals:
+                        if isinstance(item, str) and item.strip():
+                            yield item.strip()
 
     def _approval_reason(self, spec, args):
         """返回需要人工确认的原因；空串表示可直接执行。"""
@@ -2621,8 +2687,20 @@ class AgentManager:
     def tool_mmio_xrefs(self, args):
         self._meta()
         board_pins = {}
+        hdata = None
+        if self.hwmap is not None:
+            try:
+                st = self.hwmap.state()
+                if st and st.get("open"):
+                    hdata = st
+            except Exception:
+                hdata = None
         if self.hw is not None and getattr(self.hw, "path", ""):
             try:
+                if hdata:
+                    from . import svd_dtb
+                    for k, arr in svd_dtb.board_pins_for_hwmap(hdata, self.hw.model).items():
+                        board_pins[k] = list(arr)
                 from . import mmio_db
                 nl = ((self.hw.model or {}).get("sch_netlist") or {}).get("nets") or []
                 for net in nl:
@@ -2637,11 +2715,116 @@ class AgentManager:
                             if lbl not in bucket and len(bucket) < 16:
                                 bucket.append(lbl)
             except Exception:
-                board_pins = {}
+                pass
         return self.static.call("mmio", {
             "family": str(args.get("family") or ""),
             "board_pins": board_pins,
         })
+
+    def tool_hwmap_load(self, args):
+        path = str(args.get("path") or "").strip()
+        if not path:
+            raise RuntimeError("缺少设备树或 SVD 文件路径 path")
+        offset = int(args.get("offset") or 0)
+        if self.hwmap is not None:
+            st = self.hwmap.load(path, offset=offset, apply_static=True)
+        else:
+            from . import svd_dtb
+            st = svd_dtb.load_hw_map(path, offset=offset)
+            st["open"] = True
+        return {
+            "kind": st.get("kind"),
+            "path": st.get("path"),
+            "title": st.get("title"),
+            "model": st.get("model"),
+            "chosen": st.get("chosen"),
+            "stats": st.get("stats"),
+            "notes": st.get("notes"),
+            "applied_to_static": st.get("applied_to_static", False),
+            "inject": st.get("inject"),
+            "board_correlation_summary": (st.get("board_correlation") or {}).get("summary"),
+        }
+
+    def tool_hwmap_info(self, args):
+        if self.hwmap is None:
+            raise RuntimeError("设备树/SVD 管理器未初始化")
+        st = self.hwmap.state()
+        if not st or not st.get("open"):
+            raise RuntimeError("尚未加载设备树 (.dtb/.dts) 或 SVD (.svd)；请先调用 hwmap_load")
+        flt = str(args.get("filter") or "").strip().lower()
+        inc_regs = _as_bool(args.get("include_regs"))
+        periphs = []
+        for p in (st.get("peripherals") or []):
+            blob = f"{p.get('name')} {p.get('node')} {p.get('base_hex')} {' '.join(p.get('compatible') or [])} {p.get('category')}".lower()
+            if flt and flt not in blob:
+                continue
+            item = {
+                "name": p.get("name"),
+                "node": p.get("node"),
+                "category": p.get("category"),
+                "base_hex": p.get("base_hex"),
+                "size_hex": p.get("size_hex"),
+                "status": p.get("status"),
+                "compatible": p.get("compatible"),
+                "irq": p.get("irq"),
+                "pins": p.get("pins"),
+                "board_nets": p.get("board_nets"),
+                "is_console": p.get("is_console"),
+                "reg_count": len(p.get("regs") or []),
+            }
+            if inc_regs:
+                item["regs"] = [
+                    {"offset": f"0x{r['offset']:x}", "addr": r["addr_hex"], "name": r["name"], "desc": r["desc"]}
+                    for r in (p.get("regs") or [])[:48]
+                ]
+            periphs.append(item)
+            if len(periphs) >= 80:
+                break
+        subs = []
+        for s in (st.get("subdevices") or []):
+            sblob = f"{s.get('bus')} {s.get('name')} {s.get('compatible')} {s.get('addr')}".lower()
+            if flt and flt not in sblob:
+                continue
+            subs.append(s)
+            if len(subs) >= 60:
+                break
+        return {
+            "kind": st.get("kind"),
+            "title": st.get("title"),
+            "model": st.get("model"),
+            "compatible": st.get("compatible"),
+            "chosen": st.get("chosen"),
+            "memory": st.get("memory"),
+            "stats": st.get("stats"),
+            "applied_to_static": st.get("applied_to_static"),
+            "peripherals": periphs,
+            "subdevices": subs,
+            "partitions": st.get("partitions"),
+            "board_correlation": st.get("board_correlation"),
+        }
+
+    def tool_full_chain_audit(self, args):
+        hm_state = None
+        if self.hwmap is not None:
+            try:
+                hm_state = self.hwmap.state()
+            except Exception:
+                hm_state = None
+        active_mdl = ""
+        if isinstance(self._model_data, dict) and self._model_data.get("path"):
+            active_mdl = str(self._model_data["path"])
+        mdl_arg = str(args.get("model") or "").strip()
+        return pipeline.run_full_pipeline(
+            hw_engine=self.hw,
+            hwmap_state=hm_state,
+            static_engine=self.static,
+            active_model_path=active_mdl,
+            board_path=str(args.get("board") or "").strip(),
+            hwmap_path=str(args.get("hwmap") or "").strip(),
+            firmware_path=str(args.get("firmware") or "").strip(),
+            rootfs_path=str(args.get("rootfs") or "").strip(),
+            model_paths=[mdl_arg] if mdl_arg else [],
+        )
 
     # ---------------- tools: editing ----------------
     def tool_rename_symbol(self, args):

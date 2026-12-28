@@ -229,7 +229,7 @@ async function main() {
 
   console.log("[4b] audit tab explains schematic-only requirement on PCB");
   await evaluate(`document.querySelector('#hwTabs button[data-hwtab="audit"]').click()`);
-  await waitFor(`document.querySelector('#hwPaneAudit').classList.contains('active') && /原理图.*当前是.*PCB/i.test(document.querySelector('#hwAudit .panehint')?.textContent || '')`, 8000, "pcb audit hint");
+  await waitFor(`document.querySelector('#hwPaneAudit').classList.contains('active') && /网表.*原理图.*PCB/.test(document.querySelector('#hwAudit .panehint')?.textContent || '')`, 8000, "pcb audit hint");
   console.log("    pcb audit hint ok");
 
   console.log("[4c] hidden annotation toggle on PCB");

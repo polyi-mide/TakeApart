@@ -250,41 +250,296 @@
     </svg>`;
   };
 
-  /* -------------------- 3. 裸机 MMIO 外设交叉引用弹窗 -------------------- */
-  async function openMmioModal() {
-    if (!S.meta) { toast("先在静态分析页打开裸机固件", "error"); return; }
-    openModal("mmioModal");
-    $("#mmioSummary").textContent = "正在扫描外设 MMIO 寄存器交叉引用（若已打开原理图将自动关联引脚网络）…";
-    $("#mmioList").innerHTML = "";
-    try {
-      const r = await api("/api/static/mmio");
-      if (!r.supported) {
-        $("#mmioSummary").textContent = "当前目标未匹配裸机 MCU 外设映射表（适用于 STM32 / GD32 / CH32V / nRF52 / RP2040 等 Cortex-M / RV32 裸机固件）。";
+  /* -------------------- 3. 设备树 (.dtb/.dts) · SVD 外设映射与软硬联动工作台 -------------------- */
+  const HWMAP_UI = { tab: "xrefs", state: null, mmio: null, filter: "" };
+
+  window.taOnStaticClosed = function () {
+    HWMAP_UI.mmio = null;
+  };
+  window.taOnHwClosed = function () {
+    if (HWMAP_UI.state && HWMAP_UI.state.open) {
+      HWMAP_UI.state.board_correlation = { available: false, items: [], summary: {} };
+    }
+  };
+
+  function updateHwmapHeader() {
+    const chip = $("#hwmapChip");
+    const btnApply = $("#btnHwmapApply");
+    const btnClose = $("#btnHwmapClose");
+    const st = HWMAP_UI.state;
+    if (!chip) return;
+    if (st && st.open) {
+      const k = String(st.kind || "dtb").toUpperCase();
+      const stats = st.stats || {};
+      chip.className = "chip ok";
+      chip.textContent = `${k} · ${st.title || st.name || ""} (${stats.peripherals_enabled || 0} 外设)`;
+      if (btnClose) btnClose.classList.remove("hidden");
+      if (btnApply) btnApply.classList.toggle("hidden", !S.meta);
+      const inp = $("#hwmapPath");
+      if (inp && !inp.value && st.path) inp.value = st.path;
+    } else {
+      chip.className = "chip gray";
+      chip.textContent = "未加载设备树/SVD";
+      if (btnClose) btnClose.classList.add("hidden");
+      if (btnApply) btnApply.classList.add("hidden");
+    }
+  }
+
+  function renderHwmapSummary() {
+    const el = $("#mmioSummary");
+    if (!el) return;
+    const st = HWMAP_UI.state;
+    const m = HWMAP_UI.mmio;
+    const parts = [];
+    if (st && st.open) {
+      const s = st.stats || {};
+      parts.push(`已载入 [${String(st.kind || "").toUpperCase()}] ${st.title || st.name}：启用外设 ${s.peripherals_enabled || 0}/${s.peripherals_total || 0} · 寄存器 ${s.registers || 0} · 从设备 ${s.subdevices || 0}`);
+      const cinfo = ((st.chosen || {}).console) || {};
+      if (cinfo.periph) {
+        parts.push(`控制台：${cinfo.periph}${cinfo.base_hex ? " @ " + cinfo.base_hex : ""}${cinfo.baud ? " (" + cinfo.baud + ")" : ""}`);
+      }
+      if (st.applied_to_static) {
+        const inj = st.inject;
+        parts.push(inj ? `已注入反编译（结构体 ${inj.structs_added || 0} / 符号 ${inj.labels_added || 0}）` : "已注入当前静态目标");
+      } else if (S.meta) {
+        parts.push("点右上“注入反编译”即可将外设结构体挂载到当前静态目标");
+      } else {
+        parts.push("后续打开固件/ELF 时将自动挂载此外设映射");
+      }
+      for (const note of (st.notes || [])) parts.push(note);
+    } else if (m && m.supported) {
+      parts.push(`内置芯片映射族：${m.family} · 命中 ${(m.items || []).length} 个被代码引用的外设寄存器（也可在上方加载真实 .dtb / .dts / .svd）`);
+    } else {
+      parts.push("在上方选择 .dtb / .dts / .dtsi / .svd（或内嵌 FDT 的固件/resource.img），可自动将外设寄存器 C 结构体注入 Ghidra 反编译并与原理图交叉核对。");
+    }
+    el.textContent = parts.join(" · ");
+  }
+
+  function renderHwmapTab() {
+    const box = $("#mmioList");
+    if (!box) return;
+    $$("#hwmapTabs button").forEach((b) => b.classList.toggle("active", b.dataset.hmtab === HWMAP_UI.tab));
+    updateHwmapHeader();
+    renderHwmapSummary();
+    const flt = (HWMAP_UI.filter || "").trim().toLowerCase();
+    const st = HWMAP_UI.state;
+    const m = HWMAP_UI.mmio;
+
+    if (HWMAP_UI.tab === "xrefs") {
+      if (!S.meta) {
+        box.innerHTML = `<div class="panehint">尚未打开静态分析目标（固件 / ELF）。${st && st.open ? "你已加载设备树/SVD，可先切到右侧标签查看“设备树 ↔ 原理图核对”与“外设与寄存器表”，或在静态分析页打开目标后自动识别代码中的 MMIO 访问。" : "可先在上方加载 .dtb / .dts / .svd，或在静态分析页打开固件。"}</div>`;
         return;
       }
-      const items = r.items || [];
-      $("#mmioSummary").textContent = `芯片映射族：${r.family} · 命中 ${items.length} 个被代码引用的硬件外设寄存器`;
+      if (!m) {
+        box.innerHTML = `<div class="panehint">正在扫描静态目标的外设 MMIO 交叉引用…</div>`;
+        return;
+      }
+      if (!m.supported) {
+        box.innerHTML = `<div class="panehint">当前静态目标未匹配默认裸机 MCU 映射，且尚未加载设备树/SVD。请在上方加载目标板卡的 <b>.dtb / .dts / .svd</b> 并注入，即可精确识别 U-Boot / ATF / 内核驱动 / 裸机固件的外设寄存器访问。</div>`;
+        return;
+      }
+      const items = (m.items || []).filter((it) => {
+        if (!flt) return true;
+        const blob = `${it.register} ${it.peripheral} ${it.mmio_hex} ${it.desc || ""} ${(it.board_nets || []).join(" ")}`.toLowerCase();
+        return blob.includes(flt);
+      });
       if (!items.length) {
-        $("#mmioList").innerHTML = `<div class="panehint">未发现对已知外设 MMIO 地址的直接引用（可能是带 OS 的用户态程序，或载入基址未对齐）。</div>`;
+        box.innerHTML = `<div class="panehint">${(m.items || []).length ? "没有匹配过滤条件的外设引用。" : "未在当前二进制中发现对已挂载外设物理基址的直接访问（若为带 MMU 虚拟地址的内核模块，或尚未注入板级 .dtb/.svd，请在上方加载对应映射）。"}</div>`;
         return;
       }
-      $("#mmioList").innerHTML = items.map((it) => {
+      box.innerHTML = items.map((it) => {
         const fnBtns = (it.functions || []).map((f) =>
           `<button class="ghost small" data-mmio-fn="${f.ea}" title="跳转到函数 ${esc(f.name)} @ ${hx(f.ea)}">${esc(f.name)} (${hx(f.ea)})</button>`
         ).join(" ");
         const nets = (it.board_nets || []).length
-          ? `<div class="dim small" style="color:var(--green)">板图引脚联动：${esc(it.board_nets.join(" · "))}</div>`
+          ? `<div class="dim small" style="color:var(--green)">板图网络联动：${esc(it.board_nets.join(" · "))}</div>`
           : "";
+        const consoleBadge = it.is_console ? ` <span class="chip warn">控制台串口</span>` : "";
         return `<div class="hwcrossblock">
-          <div class="hwname"><b>${esc(it.register)}</b> <span class="chip gray">${esc(it.mmio_hex)}</span> <span class="chip ok">${esc(it.peripheral)}</span> <span class="dim small">${esc(it.desc || "")}</span></div>
+          <div class="hwname"><b>${esc(it.register)}</b> <span class="chip gray">${esc(it.mmio_hex)}</span> <span class="chip ok">${esc(it.peripheral)}</span>${consoleBadge} <span class="dim small">${esc(it.desc || "")}</span></div>
           ${nets}
           <div style="margin-top:5px;display:flex;flex-wrap:wrap;gap:5px">${fnBtns}</div>
         </div>`;
       }).join("");
-    } catch (e) {
-      $("#mmioSummary").textContent = "读取失败：" + e.message;
+      return;
+    }
+
+    if (!st || !st.open) {
+      box.innerHTML = `<div class="panehint">请先在上方加载 <b>.dtb / .dts / .dtsi / .svd</b>（或内嵌 FDT 的固件镜像），以查看原理图核对、外设物理基址与子总线拓扑。</div>`;
+      return;
+    }
+
+    if (HWMAP_UI.tab === "board") {
+      const corr = st.board_correlation || {};
+      if (!corr.available) {
+        box.innerHTML = `<div class="panehint">${esc(corr.note || "请先在“硬件分析”页打开 Altium 原理图 (.SchDoc / .PrjPcb) 或 PCB (.PcbDoc)，即可与当前设备树做逐项软硬核对。")}</div>`;
+        return;
+      }
+      const sm = corr.summary || {};
+      const badgeOf = (v) => ({
+        matched: `<span class="chip ok">软硬一致</span>`,
+        mismatch: `<span class="chip err">状态冲突</span>`,
+        board_only: `<span class="chip warn">仅板图存在</span>`,
+        dt_only: `<span class="chip gray">仅设备树存在</span>`,
+      }[v] || `<span class="chip gray">${esc(v)}</span>`);
+      const rows = (corr.items || []).filter((it) => {
+        if (!flt) return true;
+        return `${it.dt_side} ${it.board_side} ${(it.components || []).join(" ")} ${(it.nets || []).join(" ")}`.toLowerCase().includes(flt);
+      });
+      const headBar = `<div class="hwmap-statbar">
+        <span class="chip ok">软硬一致 ${sm.matched || 0}</span>
+        <span class="chip err">状态冲突(板上存在但DT禁用) ${sm.mismatch || 0}</span>
+        <span class="chip warn">仅板图存在(DT缺失) ${sm.board_only || 0}</span>
+        <span class="chip gray">仅设备树存在(核心板/公版冗余) ${sm.dt_only || 0}</span>
+      </div>`;
+      box.innerHTML = headBar + (rows.map((it) => {
+        const jumpBtns = [
+          ...(it.components || []).map((c) => `<button class="ghost small" data-hwmap-comp="${esc(c)}" title="定位到板图器件 ${esc(c)}">器件 ${esc(c)}</button>`),
+          ...(it.nets || []).map((n) => `<button class="ghost small" data-hwmap-net="${esc(n)}" title="高亮板图网络 ${esc(n)}">网络 ${esc(n)}</button>`),
+        ].join(" ");
+        return `<div class="hwcrossblock">
+          <div class="hwname">${badgeOf(it.verdict)} <b>${esc(it.dt_side)}</b></div>
+          <div class="small" style="margin-top:3px">${esc(it.board_side)}</div>
+          ${jumpBtns ? `<div style="margin-top:5px;display:flex;flex-wrap:wrap;gap:5px">${jumpBtns}</div>` : ""}
+        </div>`;
+      }).join("") || `<div class="panehint">没有匹配的交叉核对项</div>`);
+      return;
+    }
+
+    if (HWMAP_UI.tab === "periphs") {
+      const arr = (st.peripherals || []).filter((p) => {
+        if (!flt) return true;
+        const blob = `${p.name} ${p.node} ${p.base_hex} ${(p.compatible || []).join(" ")} ${p.category} ${(p.pins || []).join(" ")}`.toLowerCase();
+        return blob.includes(flt);
+      });
+      if (!arr.length) {
+        box.innerHTML = `<div class="panehint">没有匹配的外设节点</div>`;
+        return;
+      }
+      box.innerHTML = arr.slice(0, 200).map((p) => {
+        const stChip = p.status === "okay" ? `<span class="chip ok">okay</span>` : `<span class="chip gray">disabled</span>`;
+        const conChip = p.is_console ? `<span class="chip warn">stdout 控制台</span>` : "";
+        const baseChip = p.base_hex ? `<span class="chip gray mono">${esc(p.base_hex)}${p.size_hex ? " (" + esc(p.size_hex) + ")" : ""}</span>` : `<span class="chip gray">无基址(仅overlay片段)</span>`;
+        const compat = (p.compatible || []).length ? `<span class="dim small">${esc(p.compatible.join(", "))}</span>` : "";
+        const pinLine = (p.pins || []).length ? `<div class="dim small">SoC 引脚复用：${esc(p.pins.join(", "))}</div>` : "";
+        const netLine = (p.board_nets || []).length ? `<div class="dim small" style="color:var(--green)">原理图网络：${esc(p.board_nets.join(" · "))}</div>` : "";
+        const regs = p.regs || [];
+        const regDetails = regs.length ? `<details class="hwmap-regs"><summary class="small dim">展开 ${regs.length} 个寄存器偏移定义</summary><div class="hwmap-reggrid">${
+          regs.slice(0, 80).map((r) => `<div><span class="mono" style="color:var(--accent)">${esc(r.addr_hex)}</span> <b>${esc(r.name)}</b> <span class="dim small">${esc(r.desc || "")}</span></div>`).join("")
+        }</div></details>` : "";
+        return `<div class="hwcrossblock">
+          <div class="hwname"><b>${esc(p.name)}</b> ${baseChip} ${stChip} ${conChip} ${compat}</div>
+          ${pinLine}${netLine}${regDetails}
+        </div>`;
+      }).join("");
+      return;
+    }
+
+    if (HWMAP_UI.tab === "subbus") {
+      const subs = (st.subdevices || []).filter((s) => {
+        if (!flt) return true;
+        return `${s.bus} ${s.name} ${s.compatible} ${s.addr} ${(s.gpios || []).join(" ")}`.toLowerCase().includes(flt);
+      });
+      const parts = st.partitions || [];
+      let html = "";
+      if (parts.length) {
+        html += `<div class="hwcrossblock"><div class="hwname"><b>Flash / MTD 分区表（${parts.length} 个）</b></div><div class="hwmap-reggrid" style="margin-top:4px">${
+          parts.map((pt) => `<div><span class="chip gray">${esc(pt.bus)}</span> <b>${esc(pt.label)}</b> <span class="mono dim">${esc(pt.offset)}${pt.size ? " · " + esc(pt.size) : ""}${pt.read_only ? " (RO)" : ""}</span></div>`).join("")
+        }</div></div>`;
+      }
+      html += subs.map((s) => {
+        const stChip = s.status === "okay" ? `<span class="chip ok">okay</span>` : `<span class="chip gray">disabled</span>`;
+        const addrChip = s.addr ? `<span class="chip gray mono">${esc(s.addr)}</span>` : "";
+        const gp = (s.gpios || []).length ? `<div class="dim small">GPIO：${esc(s.gpios.join(" · "))}</div>` : "";
+        return `<div class="hwcrossblock">
+          <div class="hwname"><span class="chip ok">${esc(s.bus)}</span> <b>${esc(s.name)}</b> ${addrChip} ${stChip} <span class="dim small">${esc(s.compatible || "")}</span></div>
+          ${gp}
+        </div>`;
+      }).join("");
+      box.innerHTML = html || `<div class="panehint">当前文件未声明 I2C/SPI 从设备或 Flash 分区（SVD 芯片文件仅包含片上 MMIO 外设）。</div>`;
     }
   }
+
+  async function refreshHwmapData(preferTab) {
+    try {
+      HWMAP_UI.state = await api("/api/hwmap/state");
+    } catch (e) {
+      HWMAP_UI.state = { open: false };
+    }
+    if (S.meta) {
+      try {
+        HWMAP_UI.mmio = await api("/api/static/mmio");
+      } catch (e) {
+        HWMAP_UI.mmio = null;
+      }
+    } else {
+      HWMAP_UI.mmio = null;
+    }
+    if (preferTab) {
+      HWMAP_UI.tab = preferTab;
+    } else if (!S.meta && HWMAP_UI.state && HWMAP_UI.state.open && HWMAP_UI.tab === "xrefs") {
+      HWMAP_UI.tab = (S.hw && S.hw.state) ? "board" : "periphs";
+    }
+    renderHwmapTab();
+  }
+
+  async function refreshStaticAfterHwmap() {
+    if (!S.meta) return;
+    try {
+      await loadNames();
+      if (S.curFuncEA) await openFunction(S.curFuncEA, S.curFuncName);
+      else if (S.curEA) await gotoEA(S.curEA);
+    } catch (e) { /* ignore */ }
+  }
+
+  window.taLoadHwmap = async function (path, offset = 0) {
+    path = String(path || ($("#hwmapPath") && $("#hwmapPath").value) || "").trim().replace(/^"|"$/g, "");
+    if (!path) { toast("请选择 .dtb / .dts / .dtsi / .svd 文件路径", "error"); return; }
+    openModal("mmioModal");
+    if ($("#hwmapPath")) $("#hwmapPath").value = path;
+    $("#mmioSummary").textContent = `正在解析 ${basename(path)} 并对齐硬件映射…`;
+    const btn = $("#btnHwmapLoad");
+    if (btn) { btn.disabled = true; btn.textContent = "解析中…"; }
+    try {
+      const st = await api("/api/hwmap/load", { method: "POST", body: { path, offset: Number(offset) || 0, apply_static: true } });
+      HWMAP_UI.state = st;
+      if (S.meta) {
+        try { HWMAP_UI.mmio = await api("/api/static/mmio"); } catch (e) { HWMAP_UI.mmio = null; }
+        await refreshStaticAfterHwmap();
+      }
+      if (!S.meta) {
+        HWMAP_UI.tab = (S.hw && S.hw.state) ? "board" : "periphs";
+      } else {
+        HWMAP_UI.tab = (HWMAP_UI.mmio && (HWMAP_UI.mmio.items || []).length) ? "xrefs" : ((S.hw && S.hw.state) ? "board" : "periphs");
+      }
+      renderHwmapTab();
+      const s = st.stats || {};
+      toast(`已加载 ${st.title || st.name}（启用外设 ${s.peripherals_enabled || 0} 个${st.applied_to_static ? " · 已注入 Ghidra 反编译" : ""}）`, "ok", 4500);
+    } catch (e) {
+      $("#mmioSummary").textContent = "加载失败：" + e.message;
+      toast(e.message, "error", 6000);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "加载并注入"; }
+    }
+  };
+
+  async function openMmioModal(preferTab) {
+    openModal("mmioModal");
+    $("#mmioSummary").textContent = "正在读取外设映射与交叉引用…";
+    await refreshHwmapData(typeof preferTab === "string" ? preferTab : "");
+  }
+
+  window.taHwmapPath = function () {
+    return (HWMAP_UI.state && HWMAP_UI.state.open && HWMAP_UI.state.path)
+      || ($("#hwmapPath") && $("#hwmapPath").value.trim()) || "";
+  };
+
+  window.taOpenMmioFiltered = async function (filterText, preferTab) {
+    HWMAP_UI.filter = String(filterText || "").trim();
+    const inp = $("#hwmapFilter");
+    if (inp) inp.value = HWMAP_UI.filter;
+    await openMmioModal(preferTab || "periphs");
+  };
 
   /* -------------------- 4. 硬件工程视图切换 & 原理图↔PCB 交叉探针 -------------------- */
   window.taSyncHwViews = function (st) {
@@ -437,6 +692,9 @@
       window.mdlOpen(modelPath);
     }
   }
+  window.taOpenModelFloat = function (modelPath) {
+    toggleModelFloat(true, modelPath || "");
+  };
 
   async function openPopupWindow(kind, targetPath) {
     targetPath = targetPath || "";
@@ -582,12 +840,71 @@
       });
     }
 
-    // 静态导航与 CFG / MMIO 交互
+    // 静态导航与 CFG / 设备树·SVD·MMIO 交互
     const btnBack = $("#btnNavBack"), btnFwd = $("#btnNavFwd");
     if (btnBack) btnBack.addEventListener("click", () => navRestore(NAV.idx - 1));
     if (btnFwd) btnFwd.addEventListener("click", () => navRestore(NAV.idx + 1));
     const btnMmio = $("#btnMmio");
-    if (btnMmio) btnMmio.addEventListener("click", openMmioModal);
+    if (btnMmio) btnMmio.addEventListener("click", () => openMmioModal());
+    const btnHwDtb = $("#btnHwDtb");
+    if (btnHwDtb) btnHwDtb.addEventListener("click", () => openMmioModal("board"));
+    const btnHwmapBrowse = $("#btnHwmapBrowse");
+    if (btnHwmapBrowse) btnHwmapBrowse.addEventListener("click", () => openBrowse("hwmap"));
+    const btnHwmapLoad = $("#btnHwmapLoad");
+    if (btnHwmapLoad) btnHwmapLoad.addEventListener("click", () => window.taLoadHwmap());
+    const hwmapPathInp = $("#hwmapPath");
+    if (hwmapPathInp) hwmapPathInp.addEventListener("keydown", (e) => { if (e.key === "Enter") window.taLoadHwmap(); });
+    const btnHwmapApply = $("#btnHwmapApply");
+    if (btnHwmapApply) {
+      btnHwmapApply.addEventListener("click", async () => {
+        try {
+          btnHwmapApply.disabled = true;
+          const st = await api("/api/hwmap/apply", { method: "POST" });
+          HWMAP_UI.state = st;
+          if (S.meta) HWMAP_UI.mmio = await api("/api/static/mmio");
+          await refreshStaticAfterHwmap();
+          renderHwmapTab();
+          toast("已将外设结构体与寄存器符号注入当前反编译目标", "ok", 3200);
+        } catch (e) {
+          toast(e.message, "error", 5000);
+        } finally {
+          btnHwmapApply.disabled = false;
+        }
+      });
+    }
+    const btnHwmapClose = $("#btnHwmapClose");
+    if (btnHwmapClose) {
+      btnHwmapClose.addEventListener("click", async () => {
+        try {
+          await api("/api/hwmap/close", { method: "POST" });
+          HWMAP_UI.state = { open: false };
+          if ($("#hwmapPath")) $("#hwmapPath").value = "";
+          if (S.meta) {
+            try { HWMAP_UI.mmio = await api("/api/static/mmio"); } catch (e) { HWMAP_UI.mmio = null; }
+          }
+          renderHwmapTab();
+          toast("已卸载设备树/SVD 映射并释放缓存", "ok", 2500);
+        } catch (e) {
+          toast(e.message, "error");
+        }
+      });
+    }
+    const hwmapTabs = $("#hwmapTabs");
+    if (hwmapTabs) {
+      hwmapTabs.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-hmtab]");
+        if (!b) return;
+        HWMAP_UI.tab = b.dataset.hmtab;
+        renderHwmapTab();
+      });
+    }
+    const hwmapFilter = $("#hwmapFilter");
+    if (hwmapFilter) {
+      hwmapFilter.addEventListener("input", (e) => {
+        HWMAP_UI.filter = e.target.value || "";
+        renderHwmapTab();
+      });
+    }
     const mmioModal = $("#mmioModal");
     if (mmioModal) {
       mmioModal.addEventListener("click", async (e) => {
@@ -598,7 +915,22 @@
         const fnBtn = e.target.closest("[data-mmio-fn]");
         if (fnBtn) {
           closeModal("mmioModal");
+          setWorkspace("static");
           await gotoAddress(Number(fnBtn.dataset.mmioFn));
+          return;
+        }
+        const compBtn = e.target.closest("[data-hwmap-comp]");
+        if (compBtn) {
+          closeModal("mmioModal");
+          setWorkspace("hardware");
+          hwSelectComp(compBtn.dataset.hwmapComp);
+          return;
+        }
+        const netBtn = e.target.closest("[data-hwmap-net]");
+        if (netBtn) {
+          closeModal("mmioModal");
+          setWorkspace("hardware");
+          hwSelectNet(netBtn.dataset.hwmapNet);
         }
       });
     }

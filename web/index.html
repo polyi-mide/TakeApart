@@ -18,7 +18,7 @@
     </div>
   </div>
   <div class="openbar">
-    <input id="filePath" spellcheck="false" placeholder="输入路径，或直接把文件拖进窗口（PE / ELF / 固件 / Altium / 模型）">
+    <input id="filePath" spellcheck="false" placeholder="输入路径，或直接把文件拖进窗口（PE / ELF / 固件 / Altium / KiCad / PDF / 模型）">
     <button id="btnBrowse" class="ghost" title="浏览文件">浏览</button>
     <button id="btnOpen">打开</button>
     <button id="btnSaveDb" class="ghost" title="把当前静态分析数据库另存到 TakeApart/data/db">保存数据库</button>
@@ -113,7 +113,7 @@
         <span class="sep"></span>
         <button id="btnXrefs" class="ghost" title="查看选中地址的交叉引用">引用</button>
         <button id="btnRel" class="ghost" title="调用者 / 被调用函数">调用关系</button>
-        <button id="btnMmio" class="ghost" title="裸机固件外设 MMIO 寄存器交叉引用（结合板图引脚定位喂狗/串口/GPIO 函数）">外设引用</button>
+        <button id="btnMmio" class="ghost" title="加载设备树 (.dtb/.dts/.dtsi) 或 CMSIS-SVD (.svd)，自动把外设寄存器结构体注入反编译，并与原理图核对">设备树/MMIO</button>
         <button id="btnDecompSel" class="ghost">反编译选中</button>
         <button id="btnBpSel" class="ghost" title="在选中地址设置调试断点（需调试会话已暂停）">断点</button>
         <button id="btnExport" class="ghost" title="导出当前反汇编 / 反编译 / 伪C / 十六进制">导出</button>
@@ -427,10 +427,12 @@
         <span id="hwSummary" class="dim small"></span>
       </div>
       <div class="row">
-        <input id="hwPath" spellcheck="false" class="grow" placeholder="Altium 文件（.SchDoc / .PcbDoc / .PcbLib / .PrjPcb）">
+        <input id="hwPath" spellcheck="false" class="grow" placeholder="Altium / KiCad 原理图或 PCB / PDF 引脚表">
         <button id="btnHwBrowse" class="ghost">浏览</button>
         <button id="btnHwOpen">打开</button>
+        <button id="btnHwPinsCsv" class="ghost hidden">导出引脚 CSV</button>
         <button id="btnHwClose" class="ghost">关闭</button>
+        <button id="btnHwDtb" class="ghost" title="加载设备树 (.dtb/.dts/.dtsi) 或 CMSIS-SVD (.svd)，与当前板图交叉核对串口、I2C/SPI 芯片及引脚，并注入 Ghidra 反编译">设备树/SVD</button>
       </div>
     </div>
     <div class="hwmain">
@@ -482,13 +484,17 @@
           </div>
           <div id="hwPaneCross" class="pane">
             <div class="hwtools hwcrossform">
+              <input id="hwCrossHwmap" class="filter" spellcheck="false" placeholder="设备树 / SVD（.dtb/.dts/.svd，可空自动提取）">
               <input id="hwCrossFw" class="filter" spellcheck="false" placeholder="固件文件（.bin/.img/.elf，可空）">
-              <input id="hwCrossRoot" class="filter" spellcheck="false" placeholder="解包根目录（可空）">
+              <input id="hwCrossRoot" class="filter" spellcheck="false" placeholder="解包根目录（rootfs，可空自动发现进程与模型）">
+              <input id="hwCrossModel" class="filter" spellcheck="false" placeholder="端侧模型（.rknn/.onnx/.pt/.pkl/.gguf，可空自动发现）">
             </div>
-            <div class="row hwtools">
+            <div class="row hwtools" style="flex-wrap:wrap;gap:5px">
               <span id="hwCrossSummary" class="dim small grow"></span>
-              <button id="btnHwCrossRun" class="ghost small" title="结合当前板卡、固件与解包目录做联动分析">分析</button>
-              <button id="btnHwCrossExport" class="ghost small" title="导出联动分析报告（Markdown）">导出</button>
+              <button id="btnHwPipeFill" class="ghost small" title="自动填入当前各工作区已打开的设备树、固件、解包目录与模型路径">填入已开</button>
+              <button id="btnHwCrossRun" class="small" title="打通「物理硬件 → 设备树/BSP → 固件/二进制 → 端侧模型」四层因果链并执行软硬联合审计">全链路分析</button>
+              <button id="btnHwPipeSarif" class="ghost small" title="导出国际标准 OASIS SARIF v2.1.0 跨层审计报告">SARIF</button>
+              <button id="btnHwCrossExport" class="ghost small" title="导出全链路安全审计报告（Markdown）">导出 MD</button>
             </div>
             <div id="hwCross" class="list"></div>
           </div>
@@ -523,9 +529,9 @@
           </div>
           <div id="hwStage" class="hwstage">
             <div id="hwEmpty" class="hwempty">
-              <div class="hwemptytitle">打开 Altium 硬件文件</div>
-              <div>支持 .SchDoc 原理图 / .PcbDoc PCB / .PcbLib 封装库 / .PrjPcb 工程</div>
-              <div class="dim small">完全离线解析，不需要安装 Altium Designer</div>
+              <div class="hwemptytitle">打开硬件文件</div>
+              <div>Altium 原理图、PCB、封装库和工程 · KiCad 6–8 (.kicad_sch / .kicad_pcb) · PDF 引脚表</div>
+              <div class="dim small">本地离线解析，无需安装 EDA 软件。扫描版 PDF 自动使用 Windows OCR</div>
             </div>
             <div id="hwViewport" class="hwviewport hidden"></div>
             <img id="hwPreviewImg" class="hwpreview hidden" alt="原理图内嵌预览">
@@ -731,7 +737,7 @@
   <div class="dropcard">
     <div class="dropicon">⇩</div>
     <div class="droptitle">松开鼠标打开文件</div>
-    <div class="dropmsg">PE / ELF / 固件 / Altium / 模型文件，拖入后会复制到 data\drops 再打开</div>
+    <div class="dropmsg">PE / ELF / 固件 / Altium / KiCad / PDF / 模型文件，拖入后会复制到 data\drops 再打开</div>
     <div class="dropbar"><span></span></div>
   </div>
 </div>
@@ -775,15 +781,19 @@
         <button id="btnProjDelete" class="ghost danger">删除</button>
       </div>
       <label>工程名称</label>
-      <input id="projName" spellcheck="false" placeholder="如 AC1200 路由器">
-      <label>板图（Altium 文件）</label>
-      <div class="row"><input id="projBoard" class="grow" spellcheck="false" placeholder=".PcbDoc / .SchDoc / .PrjPcb"><button id="btnProjBoard" class="ghost small">当前板图</button></div>
+      <input id="projName" spellcheck="false" placeholder="如 RK3588 边缘视觉网关">
+      <label>板图（Altium / KiCad / PDF）</label>
+      <div class="row"><input id="projBoard" class="grow" spellcheck="false" placeholder=".PrjPcb / .SchDoc / .PcbDoc / .kicad_sch / .kicad_pcb / .pdf"><button id="btnProjBoard" class="ghost small">当前板图</button></div>
+      <label>设备树 / SVD 映射</label>
+      <div class="row"><input id="projHwmap" class="grow" spellcheck="false" placeholder=".dtb / .dts / .svd / resource.img"><button id="btnProjHwmap" class="ghost small">当前映射</button></div>
       <label>固件 / 升级包</label>
       <div class="row"><input id="projFirmware" class="grow" spellcheck="false" placeholder=".bin / .img / .tar.gz"><button id="btnProjFw" class="ghost small">当前固件</button></div>
-      <label>解包根目录 <span class="dim small">（每行一个，供体检与版本对比）</span></label>
+      <label>解包根目录 <span class="dim small">（每行一个，供体检与全链路扫描）</span></label>
       <div class="row"><textarea id="projRootfs" class="grow projarea" spellcheck="false"></textarea><button id="btnProjRootfs" class="ghost small">添加当前</button></div>
       <label>分析目标 <span class="dim small">（每行一个 ELF / PE）</span></label>
       <div class="row"><textarea id="projTargets" class="grow projarea" spellcheck="false"></textarea><button id="btnProjTarget" class="ghost small">添加当前</button></div>
+      <label>端侧 AI 模型 <span class="dim small">（每行一个 .rknn / .onnx / .pt / .pkl / .gguf）</span></label>
+      <div class="row"><textarea id="projModels" class="grow projarea" spellcheck="false"></textarea><button id="btnProjModels" class="ghost small">添加当前</button></div>
       <label>笔记</label>
       <textarea id="projNotes" class="projnotes" spellcheck="false" placeholder="板子型号、串口波特率、测试点、固件版本…"></textarea>
       <div class="modalfoot">
@@ -919,11 +929,33 @@
 </div>
 
 <div id="mmioModal" class="modal hidden">
-  <div class="modalbox wide">
-    <div class="modalhead"><span>外设 MMIO 寄存器交叉引用（裸机软硬联动）</span><button class="ghost close" data-close="mmioModal">×</button></div>
-    <div class="modalbody">
-      <div id="mmioSummary" class="dim small"></div>
-      <div id="mmioList" class="browse-list"></div>
+  <div class="modalbox mdlbox hwmapbox">
+    <div class="modalhead">
+      <span>设备树 (.dtb/.dts) · SVD 外设映射与软硬联动</span>
+      <span id="hwmapChip" class="chip gray" style="margin-left:8px">未加载映射</span>
+      <span class="grow"></span>
+      <button class="ghost close" data-close="mmioModal">×</button>
+    </div>
+    <div class="modalbody mdlmodalbody">
+      <div class="row">
+        <input id="hwmapPath" class="grow" spellcheck="false" placeholder="设备树 / SVD 路径（.dtb / .dts / .dtsi / .svd / .itb / resource.img）">
+        <button id="btnHwmapBrowse" class="ghost small" type="button">浏览</button>
+        <button id="btnHwmapLoad" class="small" type="button">加载并注入</button>
+        <button id="btnHwmapApply" class="ghost small hidden" type="button" title="将当前设备树/SVD 外设结构体与符号重新注入已打开的 Ghidra 静态目标">注入反编译</button>
+        <button id="btnHwmapClose" class="ghost small danger hidden" type="button">卸载</button>
+      </div>
+      <div id="mmioSummary" class="dim small" style="margin:6px 0"></div>
+      <div class="row" style="margin-bottom:6px">
+        <div class="tabs small" id="hwmapTabs" style="border-bottom:none">
+          <button data-hmtab="xrefs" class="active" type="button">代码 MMIO 引用</button>
+          <button data-hmtab="board" type="button">设备树 ↔ 原理图核对</button>
+          <button data-hmtab="periphs" type="button">外设与寄存器表</button>
+          <button data-hmtab="subbus" type="button">I2C/SPI 从设备与分区</button>
+        </div>
+        <span class="grow"></span>
+        <input id="hwmapFilter" class="filter" style="max-width:220px" spellcheck="false" placeholder="过滤外设 / 芯片 / 地址…">
+      </div>
+      <div id="mmioList" class="browse-list hwmap-list"></div>
     </div>
   </div>
 </div>

@@ -93,13 +93,16 @@ class ProjectStore:
                 "id": p.stem,
                 "name": doc.get("name") or "未命名工程",
                 "board": doc.get("board") or "",
+                "hwmap": doc.get("hwmap") or "",
                 "firmware": doc.get("firmware") or "",
                 "rootfs": doc.get("rootfs") or [],
                 "targets": doc.get("targets") or [],
+                "models": doc.get("models") or [],
                 "updated": doc.get("updated") or "",
                 "counts": {
                     "rootfs": len(doc.get("rootfs") or []),
                     "targets": len(doc.get("targets") or []),
+                    "models": len(doc.get("models") or []),
                 },
             })
         items.sort(key=lambda x: x.get("updated") or "", reverse=True)
@@ -116,8 +119,9 @@ class ProjectStore:
         pid = uuid.uuid4().hex[:12]
         now = _now()
         doc = {
-            "format": 1, "name": _text(name, MAX_NAME) or "未命名工程",
-            "board": "", "firmware": "", "rootfs": [], "targets": [],
+            "format": 2, "name": _text(name, MAX_NAME) or "未命名工程",
+            "board": "", "hwmap": "", "firmware": "",
+            "rootfs": [], "targets": [], "models": [],
             "notes": "", "created": now, "updated": now,
         }
         self._write(pid, doc)
@@ -132,12 +136,16 @@ class ProjectStore:
             doc["name"] = _text(patch.get("name"), MAX_NAME) or doc.get("name") or "未命名工程"
         if "board" in patch:
             doc["board"] = _text(patch.get("board"), MAX_PATH)
+        if "hwmap" in patch:
+            doc["hwmap"] = _text(patch.get("hwmap"), MAX_PATH)
         if "firmware" in patch:
             doc["firmware"] = _text(patch.get("firmware"), MAX_PATH)
         if "rootfs" in patch:
             doc["rootfs"] = _paths(patch.get("rootfs"))
         if "targets" in patch:
             doc["targets"] = _paths(patch.get("targets"))
+        if "models" in patch:
+            doc["models"] = _paths(patch.get("models"))
         if "notes" in patch:
             doc["notes"] = _text(patch.get("notes"), MAX_NOTES)
         doc["updated"] = _now()
@@ -152,12 +160,16 @@ class ProjectStore:
             raise RuntimeError("路径为空")
         if kind == "board":
             doc["board"] = value
+        elif kind == "hwmap":
+            doc["hwmap"] = value
         elif kind == "firmware":
             doc["firmware"] = value
         elif kind == "rootfs":
             doc["rootfs"] = _paths([*(doc.get("rootfs") or []), value])
         elif kind == "target":
             doc["targets"] = _paths([*(doc.get("targets") or []), value])
+        elif kind == "model":
+            doc["models"] = _paths([*(doc.get("models") or []), value])
         elif kind == "notes":
             doc["notes"] = value
         else:

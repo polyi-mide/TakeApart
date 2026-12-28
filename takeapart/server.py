@@ -38,7 +38,9 @@ from .projects import ProjectStore
 from .fwhealth import analyze_rootfs
 from . import lifecycle, probe
 from . import modelfmt
+from . import pipeline
 from . import session_auth
+from . import svd_dtb
 
 BASE = Path(__file__).resolve().parent.parent
 WEB = BASE / "web"
@@ -57,7 +59,152 @@ emu = EmulatorManager()
 projects = ProjectStore(DATA / "projects")
 
 DELTA = {"value": None, "key": None}
-agent = AgentManager(BASE, SETTINGS_PATH, static, gdb, DELTA, hw, mcp)
+_hwmap_lock = threading.RLock()
+_hwmap_state = {"data": None, "applied_static_path": "", "last_apply": None, "corr_cache": None}
+_pipeline_lock = threading.Lock()
+_pipeline_state = {"report": None}
+
+
+def _clear_pipeline_cache():
+    with _pipeline_lock:
+        _pipeline_state["report"] = None
+
+
+def _invalidate_hwmap_corr_cache():
+    with _hwmap_lock:
+        _hwmap_state["corr_cache"] = None
+
+
+def _collect_board_pins(hwmap_data=None) -> dict:
+    board_pins = {}
+    try:
+        if hwmap_data and hw.model:
+            for k, arr in svd_dtb.board_pins_for_hwmap(hwmap_data, hw.model).items():
+                board_pins[k] = list(arr)
+    except Exception:
+        pass
+    try:
+        from . import mmio_db
+        nl = ((hw.model or {}).get("sch_netlist") or {}).get("nets") or []
+        for net in nl:
+            nname = str(net.get("name") or "")
+            if not nname:
+                continue
+            for p in net.get("pins") or []:
+                periph, _bit = mmio_db.pin_to_gpio_periph(p.get("name") or "")
+                if periph:
+                    lbl = f"{p.get('name')} -> {nname} ({p.get('designator')}.{p.get('pin')})"
+                    bucket = board_pins.setdefault(periph, [])
+                    if lbl not in bucket and len(bucket) < 16:
+                        bucket.append(lbl)
+    except Exception:
+        pass
+    return board_pins
+
+
+def _sync_hwmap_overlay():
+    with _hwmap_lock:
+        data = _hwmap_state["data"]
+        if not data:
+            static.hwmap_overlay = None
+            return None
+        payload = {
+            "title": data.get("title") or data.get("name") or "DeviceTree/SVD",
+            "kind": data.get("kind") or "dtb",
+            "path": data.get("path") or "",
+            "memory": data.get("memory") or [],
+            "peripherals": [p for p in (data.get("peripherals") or []) if p.get("status") == "okay"],
+            "board_pins": _collect_board_pins(data),
+        }
+        static.hwmap_overlay = payload
+        return payload
+
+
+def _hwmap_snapshot(inject_res=None) -> dict:
+    with _hwmap_lock:
+        data = _hwmap_state["data"]
+        if not data:
+            return {"open": False, "applied_to_static": False}
+        cur_static_path = str((static.meta or {}).get("path") or "")
+        applied = bool(cur_static_path and _hwmap_state["applied_static_path"] == cur_static_path)
+        last_apply = inject_res or (_hwmap_state["last_apply"] if applied else None)
+        cache_key = (id(data), id(hw.model) if hw.model else 0, str(getattr(hw, "path", "") or ""), str(getattr(hw, "active_view", "") or ""))
+        cached = _hwmap_state["corr_cache"]
+    if cached and cached[0] == cache_key:
+        corr, bpins = cached[1], cached[2]
+    else:
+        hw_dbg = None
+        if hw.model and getattr(hw, "path", ""):
+            try:
+                hw_dbg = hw.debug()
+            except Exception:
+                hw_dbg = None
+        corr = svd_dtb.correlate_with_board(data, hw.model, hw_dbg)
+        bpins = _collect_board_pins(data)
+        with _hwmap_lock:
+            if _hwmap_state["data"] is data:
+                _hwmap_state["corr_cache"] = (cache_key, corr, bpins)
+    periphs_view = []
+    for p in (data.get("peripherals") or []):
+        pv = dict(p)
+        pv["board_nets"] = list(bpins.get(p.get("name") or "") or [])[:6]
+        periphs_view.append(pv)
+    return {
+        "open": True,
+        "kind": data.get("kind"),
+        "path": data.get("path"),
+        "name": data.get("name"),
+        "title": data.get("title"),
+        "model": data.get("model"),
+        "compatible": data.get("compatible") or [],
+        "cpu": data.get("cpu") or {},
+        "chosen": data.get("chosen") or {},
+        "memory": data.get("memory") or [],
+        "stats": data.get("stats") or {},
+        "notes": data.get("notes") or [],
+        "peripherals": periphs_view,
+        "subdevices": data.get("subdevices") or [],
+        "partitions": data.get("partitions") or [],
+        "applied_to_static": applied,
+        "inject": last_apply,
+        "board_correlation": corr,
+    }
+
+
+def _hwmap_load_and_apply(path: str, offset: int = 0, apply_static: bool = True) -> dict:
+    data = svd_dtb.load_hw_map(path, offset=offset)
+    with _hwmap_lock:
+        _hwmap_state["data"] = data
+        _hwmap_state["applied_static_path"] = ""
+        _hwmap_state["last_apply"] = None
+        _hwmap_state["corr_cache"] = None
+    payload = _sync_hwmap_overlay()
+    inject_res = None
+    if apply_static and payload and static.meta and not static.busy():
+        inject_res = static.call("apply_hwmap", payload)
+        with _hwmap_lock:
+            _hwmap_state["applied_static_path"] = str((static.meta or {}).get("path") or "")
+            _hwmap_state["last_apply"] = inject_res
+    agent._invalidate_tool_cache()
+    return _hwmap_snapshot(inject_res)
+
+
+class _HwMapOps:
+    @property
+    def path(self) -> str:
+        with _hwmap_lock:
+            d = _hwmap_state["data"]
+            return str(d.get("path") or "") if isinstance(d, dict) else ""
+
+    def load(self, path: str, offset: int = 0, apply_static: bool = True) -> dict:
+        return _hwmap_load_and_apply(path, offset=offset, apply_static=apply_static)
+
+    def state(self) -> dict:
+        return _hwmap_snapshot()
+
+
+hwmap_ops = _HwMapOps()
+agent = AgentManager(BASE, SETTINGS_PATH, static, gdb, DELTA, hw, mcp, hwmap=hwmap_ops)
 
 # 主进程挂进 kill-on-close 的 Job：崩溃/被强杀时系统自动结束全部子进程
 lifecycle.install_job_object()
@@ -80,10 +227,20 @@ def release_memory_all():
     except Exception:
         pass
     try:
+        with _hwmap_lock:
+            _hwmap_state["data"] = None
+            _hwmap_state["applied_static_path"] = ""
+            _hwmap_state["last_apply"] = None
+            _hwmap_state["corr_cache"] = None
+        static.hwmap_overlay = None
+    except Exception:
+        pass
+    try:
         agent.forget_static()
         agent.forget_model()
     except Exception:
         pass
+    _clear_pipeline_cache()
     _reset_delta()
     lifecycle.trim_process_memory()
 
@@ -444,10 +601,20 @@ class ProjectCreateReq(BaseModel):
 class ProjectUpdateReq(BaseModel):
     name: Optional[str] = None
     board: Optional[str] = None
+    hwmap: Optional[str] = None
     firmware: Optional[str] = None
     rootfs: Optional[List[str]] = None
     targets: Optional[List[str]] = None
+    models: Optional[List[str]] = None
     notes: Optional[str] = None
+
+
+class PipelineReq(BaseModel):
+    board: str = ""
+    hwmap: str = ""
+    firmware: str = ""
+    rootfs: str = ""
+    models: List[str] = []
 
 
 class ProjectAttachReq(BaseModel):
@@ -663,6 +830,7 @@ def _guard(fn, *args):
 @asynccontextmanager
 async def lifespan(app):
     lifecycle.cleanup_stale_temp()
+    _prune_drops(keep=12, max_older_bytes=256 * 1024 * 1024)
 
     def _autostart_mcp():
         # 后台按配置启动 enabled 的 MCP 服务，失败不影响主程序
@@ -834,15 +1002,25 @@ def _safe_drop_name(name):
     return (name or "drop.bin")[:180]
 
 
-def _prune_drops(keep=20):
+def _prune_drops(keep=20, max_older_bytes=512 * 1024 * 1024):
+    """限制拖拽上传目录 data/drops 的文件数与历史累计体积（始终保留最新上传的第 1 个文件）。"""
     try:
         files = sorted((p for p in DROP_DIR.iterdir() if p.is_file()),
                        key=lambda p: p.stat().st_mtime, reverse=True)
-        for p in files[keep:]:
+        older_bytes = 0
+        for idx, p in enumerate(files):
+            if idx == 0:
+                continue
             try:
-                p.unlink()
+                sz = p.stat().st_size
             except OSError:
-                pass
+                sz = 0
+            older_bytes += sz
+            if idx >= keep or older_bytes > max_older_bytes:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
     except OSError:
         pass
 
@@ -930,11 +1108,24 @@ def model_open(req: ModelOpenReq):
     return data
 
 
+def _current_model_path() -> str:
+    try:
+        for p in _model_cache:
+            return str(p)
+    except Exception:
+        pass
+    mdata = getattr(agent, "_model_data", None)
+    if isinstance(mdata, dict) and mdata.get("path"):
+        return str(mdata["path"])
+    return ""
+
+
 @app.post("/api/model/close")
 def model_close():
     had = bool(_model_cache or getattr(agent, "_model_data", None))
     _model_cache.clear()
     agent.forget_model()
+    _clear_pipeline_cache()
     if had:
         lifecycle.trim_process_memory()
     return {"closed": True}
@@ -1227,6 +1418,7 @@ def static_close():
         except Exception:
             pass
         agent.forget_static()
+        _clear_pipeline_cache()
         _reset_delta()
         lifecycle.trim_process_memory()
     return {"closed": True}
@@ -1236,24 +1428,70 @@ def static_close():
 def static_mmio(family: str = ""):
     if not static.meta:
         raise HTTPException(status_code=400, detail="尚未打开静态分析目标")
-    board_pins = {}
+    with _hwmap_lock:
+        hdata = _hwmap_state["data"]
+    board_pins = _collect_board_pins(hdata)
+    res = _guard(static.call, "mmio", {"family": family, "board_pins": board_pins})
+    if isinstance(res, dict):
+        res["hwmap_open"] = bool(hdata)
+        res["hwmap_title"] = (hdata.get("title") or hdata.get("name") or "") if hdata else ""
+    return res
+
+
+class HwMapLoadReq(BaseModel):
+    path: str
+    offset: int = 0
+    apply_static: bool = True
+
+
+@app.post("/api/hwmap/load")
+def hwmap_load(req: HwMapLoadReq):
+    src = _require_file(req.path)
     try:
-        from . import mmio_db
-        nl = ((hw.model or {}).get("sch_netlist") or {}).get("nets") or []
-        for net in nl:
-            nname = str(net.get("name") or "")
-            if not nname:
-                continue
-            for p in net.get("pins") or []:
-                periph, bit = mmio_db.pin_to_gpio_periph(p.get("name") or "")
-                if periph:
-                    lbl = f"{p.get('name')} -> {nname} ({p.get('designator')}.{p.get('pin')})"
-                    bucket = board_pins.setdefault(periph, [])
-                    if lbl not in bucket and len(bucket) < 16:
-                        bucket.append(lbl)
-    except Exception:
-        board_pins = {}
-    return _guard(static.call, "mmio", {"family": family, "board_pins": board_pins})
+        return _hwmap_load_and_apply(src, offset=int(req.offset or 0), apply_static=bool(req.apply_static))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"加载设备树/SVD 失败: {e}")
+
+
+@app.get("/api/hwmap/state")
+def hwmap_state():
+    with _hwmap_lock:
+        hdata = _hwmap_state["data"]
+        if hdata and static.meta and not _hwmap_state["applied_static_path"] and static.hwmap_overlay:
+            # 若用户在加载设备树之后才打开静态二进制，open 时已自动挂载，同步标记状态
+            _hwmap_state["applied_static_path"] = str((static.meta or {}).get("path") or "")
+    return _hwmap_snapshot()
+
+
+@app.post("/api/hwmap/apply")
+def hwmap_apply():
+    if not static.meta:
+        raise HTTPException(status_code=400, detail="尚未打开静态分析目标；请先打开固件/ELF，或直接加载设备树后打开目标自动注入")
+    if static.busy():
+        raise HTTPException(status_code=409, detail="静态引擎正在分析，请稍候")
+    payload = _sync_hwmap_overlay()
+    if not payload:
+        raise HTTPException(status_code=400, detail="尚未加载设备树 (.dtb/.dts) 或 SVD (.svd)")
+    inject_res = _guard(static.call, "apply_hwmap", payload)
+    with _hwmap_lock:
+        _hwmap_state["applied_static_path"] = str((static.meta or {}).get("path") or "")
+        _hwmap_state["last_apply"] = inject_res
+    agent._invalidate_tool_cache()
+    return _hwmap_snapshot(inject_res)
+
+
+@app.post("/api/hwmap/close")
+def hwmap_close():
+    with _hwmap_lock:
+        _hwmap_state["data"] = None
+        _hwmap_state["applied_static_path"] = ""
+        _hwmap_state["last_apply"] = None
+        _hwmap_state["corr_cache"] = None
+    static.hwmap_overlay = None
+    _clear_pipeline_cache()
+    agent._invalidate_tool_cache()
+    lifecycle.trim_process_memory()
+    return {"closed": True}
 
 
 @app.post("/api/static/save")
@@ -1747,6 +1985,7 @@ def debug_stop():
             dbg_decomp.shutdown()
         except Exception:
             pass
+        lifecycle.trim_process_memory()
 
 
 # ----------------------------- emulator (qemu-user) -----------------------------
@@ -1805,7 +2044,9 @@ class HwViewReq(BaseModel):
 @app.post("/api/hw/view")
 def hw_view(req: HwViewReq):
     try:
-        return hw.select_view(req.view)
+        res = hw.select_view(req.view)
+        _invalidate_hwmap_corr_cache()
+        return res
     except RuntimeError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1820,7 +2061,10 @@ def hw_locate(designator: str = "", net: str = ""):
 
 @app.post("/api/hw/open")
 def hw_open(req: HwOpenReq):
-    return _guard(hw.open, req.path)
+    res = _guard(hw.open, req.path)
+    _invalidate_hwmap_corr_cache()
+    _sync_hwmap_overlay()
+    return res
 
 
 @app.get("/api/hw/state")
@@ -1847,6 +2091,11 @@ def hw_preview():
 @app.post("/api/hw/close")
 def hw_close():
     hw.reset()
+    _invalidate_hwmap_corr_cache()
+    _sync_hwmap_overlay()
+    _clear_pipeline_cache()
+    agent._invalidate_tool_cache()
+    lifecycle.trim_process_memory()
     return {"closed": True}
 
 
@@ -1902,6 +2151,99 @@ def hw_bom():
     return Response(
         content=text, media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="takeapart-bom.csv"'})
+
+
+# ----------------------------- 4-layer full-chain pipeline -----------------------------
+
+def _execute_pipeline(req: PipelineReq) -> dict:
+    report = pipeline.run_full_pipeline(
+        hw_engine=hw,
+        hwmap_state=_hwmap_snapshot(),
+        static_engine=static,
+        active_model_path=_current_model_path(),
+        board_path=req.board,
+        hwmap_path=req.hwmap,
+        firmware_path=req.firmware,
+        rootfs_path=req.rootfs,
+        model_paths=list(req.models or []),
+    )
+    with _pipeline_lock:
+        _pipeline_state["report"] = report
+    return report
+
+
+@app.post("/api/pipeline/run")
+def pipeline_run(req: PipelineReq):
+    return _guard(_execute_pipeline, req)
+
+
+@app.get("/api/pipeline/state")
+def pipeline_get_state():
+    with _pipeline_lock:
+        rep = _pipeline_state["report"]
+    if not rep:
+        return {"available": False}
+    out = dict(rep)
+    out["available"] = True
+    return out
+
+
+def _get_or_run_pipeline(req: Optional[PipelineReq] = None) -> dict:
+    if req is not None and (req.board or req.hwmap or req.firmware or req.rootfs or req.models):
+        return _execute_pipeline(req)
+    with _pipeline_lock:
+        rep = _pipeline_state["report"]
+    if rep is not None:
+        return rep
+    return _execute_pipeline(req or PipelineReq())
+
+
+@app.get("/api/pipeline/sarif")
+def pipeline_sarif_get(board: str = "", hwmap: str = "", firmware: str = "", rootfs: str = "", model: str = ""):
+    req = PipelineReq(board=board, hwmap=hwmap, firmware=firmware, rootfs=rootfs,
+                      models=[model] if model.strip() else [])
+    rep = _guard(_get_or_run_pipeline, req)
+    sarif = pipeline.to_sarif(rep)
+    return Response(
+        content=json.dumps(sarif, ensure_ascii=False, indent=2),
+        media_type="application/sarif+json; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="takeapart-fullstack-audit.sarif"'},
+    )
+
+
+@app.post("/api/pipeline/sarif")
+def pipeline_sarif_post(req: PipelineReq):
+    rep = _guard(_get_or_run_pipeline, req)
+    sarif = pipeline.to_sarif(rep)
+    return Response(
+        content=json.dumps(sarif, ensure_ascii=False, indent=2),
+        media_type="application/sarif+json; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="takeapart-fullstack-audit.sarif"'},
+    )
+
+
+@app.get("/api/pipeline/report.md")
+def pipeline_md_get(board: str = "", hwmap: str = "", firmware: str = "", rootfs: str = "", model: str = ""):
+    req = PipelineReq(board=board, hwmap=hwmap, firmware=firmware, rootfs=rootfs,
+                      models=[model] if model.strip() else [])
+    rep = _guard(_get_or_run_pipeline, req)
+    text = pipeline.to_markdown(rep)
+    return Response(
+        content=text,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="takeapart-fullstack-audit.md"'},
+    )
+
+
+@app.post("/api/pipeline/report.md")
+def pipeline_md_post(req: PipelineReq):
+    rep = _guard(_get_or_run_pipeline, req)
+    text = pipeline.to_markdown(rep)
+    return Response(
+        content=text,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="takeapart-fullstack-audit.md"'},
+    )
 
 
 # ----------------------------- mcp -----------------------------

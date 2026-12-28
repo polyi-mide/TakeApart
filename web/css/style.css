@@ -850,3 +850,49 @@ textarea.mdlinput { resize: vertical; min-height: 64px; font-size: 12px; }
 #mdlPaneRun .checkline { margin-top: 8px !important; }
 .mdlgood { color: var(--green); }
 .mdlbad { color: var(--red); }
+
+
+/* Device Tree (.dtb/.dts) & CMSIS-SVD peripheral workbench */
+.hwmapbox { width: 920px; max-width: 95vw; max-height: 88vh; }
+.hwmap-list { max-height: 56vh; overflow: auto; }
+.hwmap-statbar { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 2px 10px; }
+.hwmap-regs { margin-top: 5px; }
+.hwmap-regs summary { cursor: pointer; user-select: none; }
+.hwmap-reggrid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 4px 12px; margin-top: 6px; padding: 6px 8px;
+  background: rgba(11, 15, 22, .65); border: 1px solid var(--line); border-radius: 6px;
+  font-size: 11.5px;
+}
+
+
+/* 4-layer full-chain causal pipeline workbench */
+.pipe-stages {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px; padding: 6px 2px 8px;
+}
+.pipe-stage {
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px;
+  background: rgba(16, 22, 32, .75); font-size: 11.5px;
+}
+.pipe-stage.on { border-color: rgba(92, 201, 138, .55); background: rgba(24, 46, 36, .35); }
+.pipe-stage .ps-hd { display: flex; align-items: center; justify-content: space-between; font-weight: 600; margin-bottom: 2px; }
+.pipe-stage .ps-sub { color: var(--dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pipe-chain {
+  border: 1px solid var(--line); border-left: 3px solid var(--accent);
+  border-radius: 6px; padding: 7px 9px; margin-bottom: 7px; background: rgba(13, 18, 26, .85);
+}
+.pipe-chain.sev-high { border-left-color: var(--red); }
+.pipe-chain.sev-medium { border-left-color: var(--orange); }
+.pipe-hops { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.pipe-hop {
+  display: flex; align-items: flex-start; gap: 6px; padding: 4px 6px;
+  border-radius: 4px; background: rgba(255, 255, 255, .03); font-size: 11.5px;
+}
+.pipe-hop .ph-badge {
+  flex: none; font-size: 10.5px; padding: 1px 5px; border-radius: 3px;
+  background: rgba(77, 163, 255, .15); color: var(--accent); font-family: var(--mono);
+}
+.pipe-hop .ph-body { flex: 1; min-width: 0; }
+.pipe-hop .ph-lbl { font-weight: 600; word-break: break-all; }
+.pipe-hop .ph-det { color: var(--dim); font-size: 11px; word-break: break-all; }

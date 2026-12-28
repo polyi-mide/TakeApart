@@ -1293,19 +1293,234 @@ def _analyze_tflite(p: Path, size: int):
 
 # ------------------------------ RKNN / HDF5 / NPY / NPZ / ncnn / protobuf ------------------------------
 
+_RKNN_PLATFORMS = (
+    "RK3588S", "RK3588", "RK3576", "RK3568", "RK3566", "RK3562",
+    "RV1126", "RV1109", "RV1106", "RV1103", "RK3399PRO", "RK1808", "RK2118",
+)
+
+
+def _extract_rknn_json(p: Path, size: int, head: bytes) -> tuple[dict | None, int]:
+    """在有界窗口内定位并解析 RKNN v1/v2 内嵌 JSON 清单（兼容头部偏移指针与首尾块扫描）。"""
+    dec = json.JSONDecoder()
+    cand_windows: list[tuple[int, bytes]] = []
+
+    # 1) RKNN v2 常见头部布局: [0:8]="RKNN\0...", [8:16]=ver, [16:24]=weight_sz, [24:32]=json_sz
+    if len(head) >= 32 and head[:4] == b"RKNN":
+        w_sz, j_sz = struct.unpack_from("<QQ", head, 16)
+        for hdr_len in (32, 40, 48, 64):
+            j_off = hdr_len + w_sz
+            if 0 < j_sz <= 2 * 1024 * 1024 and 16 <= j_off < size and j_off + j_sz <= size:
+                try:
+                    with p.open("rb") as f:
+                        f.seek(j_off)
+                        cand_windows.append((j_off, f.read(int(j_sz))))
+                except OSError:
+                    pass
+
+    # 2) 首部 256 KB 与尾部 512 KB 兜底扫描
+    head_win = min(size, 262144)
+    try:
+        with p.open("rb") as f:
+            cand_windows.append((0, f.read(head_win)))
+            if size > head_win:
+                tail_len = min(524288, size - head_win)
+                tail_off = size - tail_len
+                f.seek(tail_off)
+                cand_windows.append((tail_off, f.read(tail_len)))
+    except OSError:
+        pass
+
+    _MANIFEST_KEYS = ("target_platform", "ori_network_platform", "toolkit_version",
+                      "norm_tensor", "tensors", "inputs", "outputs", "nodes", "custom_op")
+    for base_off, buf in cand_windows:
+        if b"{" not in buf:
+            continue
+        text = buf.decode("utf-8", errors="ignore")
+        idx = 0
+        tried = 0
+        while tried < 48:
+            pos = text.find("{", idx)
+            if pos < 0:
+                break
+            idx = pos + 1
+            # 快速跳过明显不含关键字段的碎片
+            near = text[pos:pos + 2048]
+            if '"' not in near:
+                continue
+            tried += 1
+            try:
+                obj, _ = dec.raw_decode(text[pos:])
+            except Exception:
+                continue
+            if isinstance(obj, dict) and any(k in obj for k in _MANIFEST_KEYS):
+                return obj, base_off + pos
+    return None, -1
+
+
 def _analyze_rknn(p: Path, size: int):
-    head = _read_head(p, 4096)
-    u32s = []
-    for i in range(4, min(len(head) - 3, 64), 4):
-        u32s.append(f"0x{struct.unpack_from('<I', head, i)[0]:08x}")
-    ascii_head = "".join(chr(b) if 32 <= b < 127 else "." for b in head[:32])
-    findings = [{"level": "info", "title": "RKNN 容器：头部级识别",
-                 "detail": "Rockchip 各版本内部布局不同，v1 不做权重索引；可结合字符串与十六进制人工分析。"}]
-    summary = [["格式", "Rockchip RKNN"], ["文件大小", _fmt_bytes(size)],
-               ["头部 ASCII", ascii_head], ["头 16 字节", " ".join(f"{b:02x}" for b in head[:16])],
-               ["u32 候选", " ".join(u32s)]]
-    return {"summary": summary, "metadata": [], "tensors": [], "tensor_types": [],
-            "findings": findings, "notes": [], "counts": {}}
+    head = _read_head(p, 8192)
+    ver_word = struct.unpack_from("<Q", head, 8)[0] if len(head) >= 16 else 0
+    w_sz = struct.unpack_from("<Q", head, 16)[0] if len(head) >= 24 else 0
+    j_sz = struct.unpack_from("<Q", head, 24)[0] if len(head) >= 32 else 0
+    ver_major = ver_word & 0xFFFF
+    encrypted_flag = bool(ver_word & 0xFFFF0000)
+
+    manifest, j_off = _extract_rknn_json(p, size, head)
+    metadata = []
+    tensors = []
+    findings = []
+    notes = []
+
+    # 扫描头部与尾部可打印特征（目标 NPU 平台、动态库自定义算子、可疑命令/URL）
+    sample_blob = head
+    if size > len(head):
+        try:
+            with p.open("rb") as f:
+                f.seek(max(0, size - min(size, 262144)))
+                sample_blob = head + b"\n" + f.read(262144)
+        except OSError:
+            pass
+    up_blob = sample_blob.upper()
+
+    target_plat = ""
+    ori_fw = ""
+    tk_ver = ""
+    custom_ops = []
+
+    if isinstance(manifest, dict):
+        target_plat = str(manifest.get("target_platform") or manifest.get("target") or "").strip().upper()
+        ori_fw = str(manifest.get("ori_network_platform") or manifest.get("framework") or "").strip()
+        tk_ver = str(manifest.get("toolkit_version") or manifest.get("version") or "").strip()
+        for k, v in manifest.items():
+            if isinstance(v, (str, int, float, bool)):
+                metadata.append({"key": str(k), "type": type(v).__name__, "value": str(v)[:300]})
+            elif k in ("npu_core_num", "quantize_parameters", "mean_values", "std_values"):
+                metadata.append({"key": str(k), "type": "json", "value": _clip(json.dumps(v, ensure_ascii=False), 260)})
+
+        # 解析输入 / 输出 / 内部张量（兼容 tensors / norm_tensor / inputs+outputs 多种 RKNN 清单结构）
+        raw_tlist = []
+        for tkey, role in (("inputs", "input"), ("outputs", "output"), ("tensors", ""), ("norm_tensor", "")):
+            arr = manifest.get(tkey)
+            if isinstance(arr, list):
+                for item in arr:
+                    if isinstance(item, dict):
+                        raw_tlist.append((role, item))
+        seen_tnames = set()
+        dtype_counter: Counter = Counter()
+        dtype_bytes: Counter = Counter()
+        _DTYPE_ITEMSZ = {"FLOAT32": 4, "FP32": 4, "FLOAT": 4, "FLOAT16": 2, "FP16": 2,
+                         "BFLOAT16": 2, "INT8": 1, "UINT8": 1, "INT16": 2, "UINT16": 2,
+                         "INT32": 4, "INT64": 8, "BOOL": 1}
+        for idx, (role, td) in enumerate(raw_tlist[:MAX_TENSOR_ROWS]):
+            tname = str(td.get("name") or td.get("tensor_name") or f"tensor_{idx}").strip()
+            if tname in seen_tnames:
+                continue
+            seen_tnames.add(tname)
+            dt = str(td.get("dtype") or td.get("type") or td.get("data_type") or "INT8").strip().upper()
+            raw_dims = td.get("dims") or td.get("shape") or td.get("size") or []
+            shape = [int(x) for x in raw_dims if isinstance(x, (int, float)) and int(x) >= 0][:8]
+            params = _prod(shape) if shape else 0
+            b_sz = int(td.get("bytes") or td.get("n_bytes") or (params * _DTYPE_ITEMSZ.get(dt, 1)))
+            t_off = int(td.get("offset") or (48 if w_sz else 0))
+            role_tag = td.get("role") or role
+            if role_tag:
+                metadata.append({"key": f"io.{role_tag}.{tname}", "type": dt,
+                                 "value": f"shape={shape}" + (f" qnt={td.get('qnt_type')}" if td.get("qnt_type") else "")})
+            tensors.append({
+                "name": tname,
+                "dtype": dt,
+                "shape": shape,
+                "params": params,
+                "bytes": b_sz,
+                "offset": t_off,
+            })
+            dtype_counter[dt] += 1
+            dtype_bytes[dt] += b_sz
+        tensor_types = [[dt, f"{cnt} 个 / {_fmt_bytes(dtype_bytes[dt])}"] for dt, cnt in dtype_counter.most_common()]
+
+        cop = manifest.get("custom_op") or manifest.get("custom_ops")
+        if isinstance(cop, list):
+            for c in cop[:16]:
+                custom_ops.append(str(c.get("op_type") or c.get("lib") or c) if isinstance(c, dict) else str(c))
+        elif cop:
+            custom_ops.append(str(cop))
+    else:
+        tensor_types = []
+
+    if not target_plat:
+        for plat in _RKNN_PLATFORMS:
+            if plat.encode("ascii") in up_blob:
+                target_plat = plat
+                metadata.append({"key": "target_platform", "type": "probe", "value": plat})
+                break
+
+    # 检测外部 .so 自定义算子加载风险（NPU 初始化 dlopen 执行任意原生代码）
+    so_hits = re.findall(rb"[A-Za-z0-9_./-]{3,80}\.so(?:\.[0-9]+)?", sample_blob)
+    so_names = sorted({h.decode("ascii", "ignore") for h in so_hits
+                       if not h.lower().startswith((b"libc.so", b"libm.so", b"librknn"))})
+    if custom_ops or so_names or b"rknn_register_custom_ops" in sample_blob:
+        detail_parts = []
+        if custom_ops:
+            detail_parts.append("清单声明 custom_op: " + ", ".join(custom_ops[:6]))
+        if so_names:
+            detail_parts.append("内嵌外部动态库路径: " + ", ".join(so_names[:6]))
+        findings.append({
+            "level": "high",
+            "title": "RKNN 声明自定义算子或外部动态库引用",
+            "detail": "；".join(detail_parts) or "检测到自定义算子注册钩子，加载或推理时可能触发 dlopen 执行原生代码。",
+        })
+
+    # 检测头部声明区间与文件真实长度的一致性
+    if w_sz and j_sz and len(head) >= 32:
+        expected_min = 32 + w_sz + j_sz
+        if expected_min > size and not encrypted_flag:
+            findings.append({
+                "level": "warn",
+                "title": "RKNN 权重/元数据区长度超出文件大小",
+                "detail": f"头部声明权重 {_fmt_bytes(w_sz)} + 元数据 {_fmt_bytes(j_sz)} > 文件 {_fmt_bytes(size)}，文件可能截断或头部被篡改。",
+            })
+        elif size > expected_min + 65536 and j_off >= 0:
+            findings.append({
+                "level": "warn",
+                "title": "RKNN 尾部存在未声明附加数据",
+                "detail": f"有效模型区结束后仍余 {_fmt_bytes(size - expected_min)} 字节附加负载，建议在十六进制视图排查是否夹带隐藏数据。",
+            })
+
+    if encrypted_flag and not manifest:
+        findings.append({
+            "level": "warn",
+            "title": "RKNN 元数据已加密或混淆",
+            "detail": f"版本标志字 0x{ver_word:x} 置位且未检出明文 JSON 清单，无法静态审计内部算子图。",
+        })
+    elif not findings:
+        findings.append({
+            "level": "ok",
+            "title": "RKNN 结构与静态安全检查通过",
+            "detail": f"目标 NPU 平台: {target_plat or '未标注'}"
+                      + (f"，来源框架: {ori_fw}" if ori_fw else "")
+                      + f"，解析到 {len(tensors)} 个张量且未见外部自定义算子动态库。",
+        })
+
+    summary = [
+        ["格式", f"Rockchip RKNN (v{ver_major or '?'})"],
+        ["目标 NPU 平台", target_plat or "未标注"],
+        ["源模型框架", ori_fw or "未知"],
+        ["Toolkit 版本", tk_ver or "未知"],
+        ["张量数量", len(tensors)],
+        ["权重区大小", _fmt_bytes(w_sz) if w_sz and w_sz <= size else "?"],
+        ["清单偏移", f"0x{j_off:x}" if j_off >= 0 else "未检出明文 JSON"],
+        ["文件大小", _fmt_bytes(size)],
+    ]
+    return {
+        "summary": summary,
+        "metadata": metadata[:MAX_META_ROWS],
+        "tensors": tensors,
+        "tensor_types": tensor_types,
+        "findings": findings,
+        "notes": notes,
+        "target_platform": target_plat,
+        "counts": {"tensors": len(tensors), "metadata": len(metadata)},
+    }
 
 
 def _analyze_hdf5(p: Path, size: int):
