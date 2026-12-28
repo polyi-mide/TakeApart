@@ -1,0 +1,78 @@
+# 威胁模型与安全边界
+
+[返回首页](../README.md) · [English](#english)
+
+## 哪些输入可以信任
+
+TakeApart 假设操作系统、当前用户、安装目录和选用的调试工具可信。仅分析已获授权的目标。对陌生样本使用隔离环境，避免挂载敏感目录或连接生产设备。
+
+- **样本和工具输出都可能带有指令文本**。固件字符串、符号、反编译结果、模型文件和 MCP 返回值都可能诱导助手执行额外操作。助手对工具结果加标签、转义并截断过长内容。可参考[提示注入测试样本](../samples/injection_notice.bin)。审批时核对原始参数和目标路径，模型的解释只能作为参考。
+- **调试会改变目标状态**。本地运行会以当前用户权限执行程序。远程调试和 SWD 连接可能暂停设备、触发复位或写内存。连接前确认目标、供电和停机影响。审批机制无法隔离被调试程序。
+
+## 本机服务与启动
+
+[桌面程序](../takeapart/desktop.py)在回环地址启动[本机服务](../takeapart/server.py)。服务校验 Host，只接受 `127.0.0.1` 和 `localhost`。`/api/*` 通过 `X-TakeApart-Token` 请求头验证[当次会话令牌](../takeapart/session_auth.py)，缺失或错误时返回 403。只有首页入口接受 `?token=`，加载后页面会移除该参数。请勿分享启动地址或转发服务端口。
+
+响应使用 `no-store`，页面通过内容安全策略限制脚本来源。这些防护无法阻止已有当前用户权限的程序读取本机文件或进程。测试模式 `TAKEAPART_TEST=1` 会写入 `data/session.token`，日常使用请关闭该模式。
+
+## 助手审批与外发
+
+[分析助手](../takeapart/agent.py)默认对以下操作请求确认。查看审批卡中的原因和原始参数，无法判断影响时拒绝。
+
+| 操作 | 核对事项 |
+| --- | --- |
+| 补丁、内存写入、断点、运行、单步、改名和注释 | 确认目标、地址和写入内容。关闭写操作确认需二次确认，建议保持开启。 |
+| 调试表达式 `dbg_eval` | 赋值、自增减和函数调用可能有副作用。表达式检查无法替代隔离。 |
+| 读取授权范围外的文件 | 项目目录、`data/` 和当前目标所在目录属于默认范围。额外批准文件仅覆盖该文件，批准目录会扩大到该目录下的内容。注意 `config.json` 和 `session.token` 等敏感文件。 |
+| 固件体检展开凭据 | 默认打码。批准 `fw_health` 的 `reveal=true` 后，明文可能进入模型上下文。 |
+
+使用远程模型时，提问、路径、字符串、反编译结果和工具输出可能发送到服务提供方。只允许本机处理的数据应使用离线功能，并核查模型端点、命令行工具和 MCP 服务的实际去向。工具的只读标记无法保证第三方服务的行为。
+
+## 固件解密与明文留存
+
+裸 UBIFS 镜像使用 fscrypt v2 默认策略（AES-256-XTS / CBC-CTS）时，可在项目根目录运行以下命令。请将示例路径替换为实际路径。
+
+```powershell
+.\vendor\python\python.exe .\takeapart\ubifs_keys.py "D:\work\root.ubifs" --key-file "D:\keys\master.bin"
+```
+
+密钥文件须含匹配的 64 字节二进制主密钥。命令行只接收文件路径，工具不会复制密钥文件或把密钥写入配置，HTTP 接口不接收主密钥。请将密钥保存在项目目录之外。提取的明文会保留在 `data/fw/`，关闭软件不会清除。分享项目前请检查并移除明文、导出副本和敏感日志。
+
+## 数据留存与分发
+
+- Windows 上的 API 密钥使用 DPAPI 保护。更换用户或电脑后可能需要重新填写。对话、报告和工程路径仍需单独保护。
+- `data/agent_sessions/` 默认保留最近 20 份自动保存的对话，可能包含工具输出。可用“清除历史记录”删除。导出的 `data/reports/`、解包结果和另存的副本需要单独管理。
+- 发布前检查包内配置、日志和样本。[Ghidra 下载脚本](../scripts/fetch-ghidra.ps1)包含版本和校验值。遇到校验失败先查明来源。固件体检返回 `truncated=true` 时，报告只覆盖部分文件。
+
+## English
+
+[Back to the README](../README.en.md)
+
+### Trust and execution
+
+TakeApart assumes a trusted OS, user account, installation directory and debugging tools. Only inspect authorized targets. Isolate unknown samples from sensitive directories and production hardware. Local debugging runs code with your privileges. Remote debugging and SWD may halt, reset or modify a device. Check the target and the impact of downtime before connecting.
+
+Treat sample strings, symbols, decompiled code, model files and MCP responses as untrusted data. The [assistant](../takeapart/agent.py) labels tool output, escapes embedded delimiters and truncates long results. Review the raw arguments even when the explanation sounds plausible. See the [prompt injection fixture](../samples/injection_notice.bin).
+
+### Local service
+
+The [desktop app](../takeapart/desktop.py) starts a [loopback service](../takeapart/server.py) that accepts only `127.0.0.1` and `localhost` as hosts. Requests to `/api/*` require the current [session token](../takeapart/session_auth.py) in the `X-TakeApart-Token` header. Missing or invalid tokens return 403. Only the landing page accepts `?token=` and removes it after loading. Keep launch URLs private and avoid forwarding the port.
+
+Responses use `no-store` and a content security policy restricts script sources. Processes running as your user may still access local files or processes. Test mode (`TAKEAPART_TEST=1`) writes `data/session.token`. Leave it off for normal use.
+
+### Approvals and data sharing
+
+- Keep write confirmations enabled. Review targets and addresses for patches, memory writes, breakpoints, execution, stepping, renames and comments. Disabling the guard requires a second confirmation.
+- Assignments, increments, decrements and function calls in `dbg_eval` can change state. Approval checks cannot sandbox the target.
+- The project, `data/` and current target directory are in the default read scope. Approving another file covers that file. Approving a directory extends access to its contents. Protect sensitive files such as `config.json` and `session.token`.
+- Firmware checks mask credentials by default. Approving `fw_health` with `reveal=true` may put plaintext in the model context. Remote providers may receive prompts, paths, strings, decompiled code and tool results. For local-only work, verify the actual model endpoints, CLI tools and MCP services before use.
+
+### Firmware decryption and plaintext
+
+For a raw UBIFS image using the default fscrypt v2 policy (AES-256-XTS / CBC-CTS), run the [offline command above](#固件解密与明文留存) with your own paths. Supply a matching 64-byte binary master key file outside the project. The CLI takes its path. TakeApart does not copy the key file or save the key in settings. The HTTP API does not accept master keys. Plaintext in `data/fw/` persists after exit. Remove plaintext, exported copies and sensitive logs before sharing the project.
+
+### Retention and distribution
+
+Windows protects API keys with DPAPI. Changing accounts or machines may require re-entry. Protect project paths, transcripts and reports separately. The latest 20 autosaved chats in `data/agent_sessions/` may contain tool output. Use **清除历史记录** to clear them. Manage exported files under `data/reports/`, extracted firmware and copies separately.
+
+Inspect packages for logs, settings and samples before sharing. Check the pinned versions and hashes in the [Ghidra download script](../scripts/fetch-ghidra.ps1) if verification fails. A firmware health result with `truncated=true` covers only part of the tree.
