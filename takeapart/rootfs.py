@@ -21,6 +21,7 @@ import os
 import shutil
 import stat
 import struct
+import time
 import zlib
 
 from pathlib import Path
@@ -29,8 +30,10 @@ META_SIZE = 8192
 MAX_FILES = 10000
 MAX_BYTES = 512 * 1024 * 1024
 MAX_FILE = 256 * 1024 * 1024
+MAX_DIR_BYTES = 16 * 1024 * 1024
 MAX_IMAGE = 16 * 1024**3
 MAX_IMAGE_FILES = 100000
+MAX_ROOTFS_SECONDS = 60
 
 
 def image_budget(folder):
@@ -855,6 +858,8 @@ class ExtFS:
             yield self._read(phys * bs, n) if phys else bytes(n)
 
     def read_dir(self, ino):
+        if ino["size"] > MAX_DIR_BYTES:
+            raise UnsupportedRootfs("目录超过 %d MB" % (MAX_DIR_BYTES // (1024 * 1024)))
         data = self.read_data(ino)
         pos = 0
         n = len(data)
@@ -879,6 +884,8 @@ class ExtFS:
 
     def read_symlink(self, ino):
         size = ino["size"]
+        if size > 4096:
+            raise UnsupportedRootfs("符号链接超过 4 KB")
         if ino["blocks"] == 0 and size <= 60:
             return bytes(ino["raw"][40:40 + size]).decode("utf-8", "replace")
         return self.read_data(ino).decode("utf-8", "replace")
@@ -1061,11 +1068,12 @@ class FatFS:
 class _SafeWriter:
     """把镜像里的名字安全地落到 Windows 目录，挡住路径穿越/保留名/大小写冲突。"""
 
-    def __init__(self, out_dir, max_files=MAX_FILES, max_bytes=MAX_BYTES):
+    def __init__(self, out_dir, max_files=MAX_FILES, max_bytes=MAX_BYTES, deadline=None):
         self.root = Path(out_dir).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_files = int(max_files)
         self.max_bytes = int(max_bytes)
+        self.deadline = float(deadline) if deadline is not None else time.monotonic() + MAX_ROOTFS_SECONDS
         self.files = 0
         self.dirs = 0
         self.links = 0
@@ -1076,6 +1084,34 @@ class _SafeWriter:
         self._meta_files = {}
         self._meta_dirs = {}
         self._meta_links = {}
+
+    def check_deadline(self):
+        if time.monotonic() > self.deadline:
+            raise RootfsError("根文件系统解包超过时间上限")
+
+    def _check_entries(self):
+        if self.files + self.dirs + self.links >= self.max_files:
+            raise UnsupportedRootfs("文件系统条目超过上限 %d" % self.max_files)
+
+    def _safe_path(self, rel):
+        """Reject pre-existing symlink/junction parents and resolved escapes."""
+        path = self.root / rel
+        try:
+            real = path.resolve(strict=False)
+            root = self.root.resolve()
+            real.relative_to(root)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise RootfsError("输出路径越界") from exc
+        cur = path
+        while cur != self.root:
+            try:
+                is_junction = bool(getattr(cur, "is_junction", lambda: False)())
+                if cur.is_symlink() or is_junction:
+                    raise RootfsError("输出路径包含链接目录")
+            except OSError as exc:
+                raise RootfsError("无法检查输出路径") from exc
+            cur = cur.parent
+        return path
 
     @staticmethod
     def _meta_of(ino):
@@ -1136,10 +1172,12 @@ class _SafeWriter:
         return rel
 
     def mkdir(self, parent, name, meta=None):
+        self.check_deadline()
+        self._check_entries()
         rel = self._rel(parent, name)
         if not rel:
             return ""
-        path = self.root / rel
+        path = self._safe_path(rel)
         try:
             path.mkdir(parents=True, exist_ok=True)
             self.dirs += 1
@@ -1157,20 +1195,26 @@ class _SafeWriter:
         return writer
 
     def stream_file(self, parent, name, chunks, size, meta):
-        if self.files >= self.max_files or size > self.max_bytes - self.size:
+        self.check_deadline()
+        if size < 0 or size > MAX_FILE:
+            raise UnsupportedRootfs("单文件超过 %d MB" % (MAX_FILE // (1024 * 1024)))
+        self._check_entries()
+        if size > self.max_bytes - self.size:
             raise RuntimeError("文件数或解包总量超限，或可用磁盘空间不足")
         rel = self._rel(parent, name)
         if not rel:
             return
-        path = self.root / rel
+        path = self._safe_path(rel)
         written = 0
         with path.open("xb") as out:
             try:
                 for chunk in chunks:
-                    written += len(chunk)
-                    if written > size:
+                    self.check_deadline()
+                    chunk_len = len(chunk)
+                    if chunk_len > size - written:
                         raise RootfsError("文件数据超出声明长度")
                     out.write(chunk)
+                    written += chunk_len
                 if written != size:
                     raise RootfsError("文件数据截断")
             except Exception:
@@ -1182,29 +1226,26 @@ class _SafeWriter:
         self._meta_files[rel] = dict(self._meta_of(meta), size=size)
 
     def file(self, parent, name, data, meta=None):
+        self.check_deadline()
+        self._check_entries()
         if self.files >= self.max_files:
             raise UnsupportedRootfs("文件数超过上限 %d" % self.max_files)
         if self.size + len(data) > self.max_bytes:
             raise UnsupportedRootfs("解包总大小超过 %d MB" % (self.max_bytes // (1024 * 1024)))
         if len(data) > MAX_FILE:
             raise UnsupportedRootfs("单文件超过 %d MB" % (MAX_FILE // (1024 * 1024)))
-        rel = self._rel(parent, name)
-        if not rel:
-            return
-        path = self.root / rel
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(data)
-            self.files += 1
-            self.size += len(data)
-            item = self._meta_of(meta)
-            item["size"] = len(data)
-            self._meta_files[rel] = item
+            self.stream_file(parent, name, (data,), len(data), meta)
         except OSError as exc:
             self.skipped += 1
             self.note("写入失败：%s" % exc)
 
     def symlink(self, parent, name, target, meta=None):
+        self.check_deadline()
+        self._check_entries()
+        target = str(target or "")
+        if len(target.encode("utf-8", "replace")) > 4096:
+            raise UnsupportedRootfs("符号链接超过 4 KB")
         rel = self._rel(parent, name)
         if not rel:
             return
@@ -1214,6 +1255,7 @@ class _SafeWriter:
         self._meta_links[rel] = item
 
     def finish(self, kind=""):
+        self.check_deadline()
         links = {rel: item.get("target", "") for rel, item in self._meta_links.items()}
         if links:
             try:
@@ -1251,6 +1293,7 @@ def unpack_squashfs(data, out_dir, base=0):
     seen = set()
     stack = [(fs.root_ref, "", 0)]
     while stack:
+        writer.check_deadline()
         ref, parent, depth = stack.pop()
         if ref in seen or depth > MAX_DEPTH:
             continue
@@ -1264,6 +1307,7 @@ def unpack_squashfs(data, out_dir, base=0):
             writer.note("目录解析失败：%s" % exc)
             continue
         for ent in entries:
+            writer.check_deadline()
             try:
                 cino = fs.inode(ent["ref"])
             except RootfsError as exc:
@@ -1307,6 +1351,7 @@ def unpack_fat(data, out_dir):
     seen = set()
     stack = [(None, "", 0)]
     while stack:
+        writer.check_deadline()
         cluster, parent, depth = stack.pop()
         if depth > MAX_DEPTH:
             continue
@@ -1326,6 +1371,7 @@ def unpack_fat(data, out_dir):
                 writer.note("目录解析失败：%s" % exc)
                 continue
         for name, attr, child_cluster, size in entries:
+            writer.check_deadline()
             if name in ("", ".", ".."):
                 continue
             if attr & 0x10:
@@ -1353,6 +1399,7 @@ def unpack_cramfs(data, out_dir):
     seen = set()
     stack = [(fs.root, "", 0)]
     while stack:
+        writer.check_deadline()
         ino, parent, depth = stack.pop()
         ident = (ino["offset"], ino["size"])
         if ident in seen or depth > MAX_DEPTH:
@@ -1364,6 +1411,7 @@ def unpack_cramfs(data, out_dir):
             writer.note("目录解析失败：%s" % exc)
             continue
         for ent in entries:
+            writer.check_deadline()
             name = ent.get("name") or ""
             if name in ("", ".", ".."):
                 continue
@@ -1380,6 +1428,8 @@ def unpack_cramfs(data, out_dir):
                     writer.note("%s：%s" % (name, exc))
             elif kind == "symlink":
                 try:
+                    if int(ent.get("size", 0)) > 4096:
+                        raise UnsupportedRootfs("符号链接超过 4 KB")
                     target = fs.read_data(ent).decode("utf-8", "replace")
                     writer.symlink(parent, name, target, meta=ent)
                 except RootfsError as exc:
@@ -1398,6 +1448,7 @@ def unpack_ext(data, out_dir):
     seen = set()
     stack = [(2, "", 0)]
     while stack:
+        writer.check_deadline()
         ino_num, parent, depth = stack.pop()
         if ino_num in seen or depth > MAX_DEPTH:
             continue
@@ -1415,6 +1466,7 @@ def unpack_ext(data, out_dir):
             writer.note("目录解析失败：%s" % exc)
             continue
         for child_ino, name in entries:
+            writer.check_deadline()
             if name in ("", ".", ".."):
                 continue
             try:

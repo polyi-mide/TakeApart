@@ -62,6 +62,7 @@ const S = {
   proj: { list: [], id: "", doc: null },
   hw: {
     state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null, cross: null, pipeline: null,
+    crossRunSeq: 0,
     showHiddenText: false,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
     tool: "", pending: null, markers: [], measures: [], activeMark: null, annPath: null,
@@ -2460,6 +2461,8 @@ async function openHardware(path) {
     S.hw.debug = null;
     S.hw.audit = null;
     S.hw.cross = null;
+    S.hw.pipeline = null;
+    S.hw.crossRunSeq = (S.hw.crossRunSeq || 0) + 1;
     S.hw.showHiddenText = false;
     S.hw.mode = st.has_preview ? "preview" : "vector";
     $("#hwPath").value = st.path || path;
@@ -3346,6 +3349,13 @@ async function hwCrossRun() {
     return;
   }
   btn.disabled = true;
+  const runSeq = (S.hw.crossRunSeq || 0) + 1;
+  S.hw.crossRunSeq = runSeq;
+  const boardPath = pbody.board;
+  // Clear previous results before starting a new request so a failed or
+  // partial rerun can never leave stale cross-layer evidence on screen.
+  S.hw.pipeline = null;
+  S.hw.cross = null;
   box.innerHTML = `<div class="panehint">正在执行「物理硬件 → 设备树/BSP → 固件/二进制 → 端侧模型」四层全链路因果分析…</div>`;
   try {
     const tasks = [api("/api/pipeline/run", { method: "POST", body: pbody })];
@@ -3353,17 +3363,20 @@ async function hwCrossRun() {
       tasks.push(api("/api/hw/cross", { method: "POST", body: { firmware: pbody.firmware, rootfs: pbody.rootfs } }).catch(() => null));
     }
     const [pipeRes, crossRes] = await Promise.all(tasks);
+    const boardStillCurrent = !boardPath || (!!S.hw.state && S.hw.state.path === boardPath);
+    if (runSeq !== S.hw.crossRunSeq || !boardStillCurrent) return;
     S.hw.pipeline = pipeRes;
     if (crossRes && S.hw.state) S.hw.cross = crossRes;
     hwRenderCross();
     const ps = (pipeRes && pipeRes.summary) || {};
     toast(`全链路分析完成：贯通 ${ps.stages_active || 0}/4 层 · ${ps.chains_total || 0} 条因果链`, "ok", 2800);
   } catch (e) {
+    if (runSeq !== S.hw.crossRunSeq) return;
     S.hw.pipeline = null;
     box.innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
     toast(e.message, "error", 6000);
   } finally {
-    btn.disabled = false;
+    if (runSeq === S.hw.crossRunSeq) btn.disabled = false;
   }
 }
 
@@ -3652,7 +3665,7 @@ function hwRenderOverlay() {
       `<circle class="pt" cx="${a.x.toFixed(3)}" cy="${a.y.toFixed(3)}" r="${(r * 0.5).toFixed(3)}"/>` +
       `<circle class="pt" cx="${b.x.toFixed(3)}" cy="${b.y.toFixed(3)}" r="${(r * 0.5).toFixed(3)}"/>` +
       `<text class="tm" x="${mx.toFixed(3)}" y="${my.toFixed(3)}" font-size="${fs.toFixed(3)}" ` +
-      `text-anchor="middle">#${m.n} ${m.label}</text></g>`);
+      `text-anchor="middle">#${m.n} ${esc(m.label)}</text></g>`);
   }
   if (S.hw.pending) {
     const p = hwBoardToSvg(svg, S.hw.pending.x, S.hw.pending.y);
@@ -3676,7 +3689,7 @@ function hwRenderMarks() {
   }
   for (const m of measures) {
     rows.push(`<div class="hwitem" data-hw-measure="${m.n}">
-      <span class="hwname">长度 #${m.n} <span class="dim">${m.label}</span></span>
+      <span class="hwname">长度 #${m.n} <span class="dim">${esc(m.label)}</span></span>
       <button class="ghost small hwdel" data-hw-measuredel="${m.n}" title="删除测量">×</button>
     </div>`);
   }
@@ -3745,7 +3758,7 @@ function hwSelectMeasure(n) {
     `<div><span class="k">测量：</span><span class="v">#${m.n}</span></div>` +
     `<div><span class="k">起点：</span><span class="v">${m.x1.toFixed(3)} , ${m.y1.toFixed(3)} mm</span></div>` +
     `<div><span class="k">终点：</span><span class="v">${m.x2.toFixed(3)} , ${m.y2.toFixed(3)} mm</span></div>` +
-    `<div><span class="k">距离：</span><span class="v">${m.label}（${(Math.hypot(m.x2 - m.x1, m.y2 - m.y1) / 0.0254).toFixed(1)} mil）</span></div>`;
+    `<div><span class="k">距离：</span><span class="v">${esc(m.label)}（${(Math.hypot(m.x2 - m.x1, m.y2 - m.y1) / 0.0254).toFixed(1)} mil）</span></div>`;
 }
 
 function hwDeleteMark(n) {
@@ -3937,10 +3950,12 @@ async function hwSyncState() {
       return;
     }
     if (S.hw.state && S.hw.state.path === hs.path) return;
+    S.hw.crossRunSeq = (S.hw.crossRunSeq || 0) + 1;
     S.hw.state = hs;
     S.hw.debug = null;
     S.hw.audit = null;
     S.hw.cross = null;
+    S.hw.pipeline = null;
     S.hw.zoom = 1;
     S.hw.hiddenLayers = new Set();
     S.hw.showHiddenText = false;
@@ -3951,6 +3966,13 @@ async function hwSyncState() {
 }
 
 async function hwClose() {
+  // Invalidate an in-flight pipeline before waiting for the backend. This
+  // prevents a slow close response from allowing old evidence to reappear.
+  S.hw.crossRunSeq = (S.hw.crossRunSeq || 0) + 1;
+  S.hw.state = null;
+  S.hw.cross = null;
+  S.hw.pipeline = null;
+  $("#hwPath").value = "";
   try { await api("/api/hw/close", { method: "POST" }); } catch (e) { /* ignore */ }
   S.hw.state = null;
   S.hw.debug = null;
@@ -4680,7 +4702,10 @@ function agInfoRow(k, v) {
 function renderAgentInfo(st) {
   const c = st.config || {};
   const brain = st.brain || {};
-  const target = S.meta ? basename(S.meta.path) : (S.hw.state ? basename(S.hw.state.path) : "未打开");
+  const modelPath = window.mdlState && window.mdlState().path;
+  const targetPath = (S.meta && S.meta.path) ||
+    (S.hw.state && S.hw.state.path) || modelPath || S.fwLastDir || S.fwPath || "";
+  const target = targetPath ? basename(targetPath) : "未打开";
   let stateTxt = st.running ? `执行中 · 第 ${st.steps || 1} 步` : "空闲";
   if (st.pending) stateTxt = "等待你确认操作";
   $("#agInfo").innerHTML = [
@@ -4690,7 +4715,7 @@ function renderAgentInfo(st) {
     agInfoRow("写操作", c.confirm_writes ? "需要确认" : "自动执行"),
     agInfoRow("步数上限", String(c.max_steps || "?")),
   ].join("");
-  if (!st.has_static && !st.has_hardware && !st.has_model) {
+  if (!st.has_static && !st.has_hardware && !st.has_model && !st.has_firmware) {
     $("#agInfo").innerHTML += `<div class="agi"><span class="k">提示</span><span class="v" style="color:var(--orange)">先打开二进制、板图或模型目标，工具才有对象可分析</span></div>`;
   }
 }
@@ -4792,11 +4817,11 @@ function applyAgentState(st) {
   $("#btnAgSend").disabled = S.agent.running;
   $("#btnAgStop").classList.toggle("hidden", !S.agent.running);
   const quickBtn = $("#btnAgQuick");
-  const hasAgentTarget = !!(st.has_static || st.has_hardware || st.has_model);
+  const hasAgentTarget = !!(st.has_static || st.has_hardware || st.has_model || st.has_firmware);
   quickBtn.disabled = !hasAgentTarget || S.agent.running || S.agent.quickBusy;
   quickBtn.title = hasAgentTarget
     ? "不调用大模型，直接跑内置剖析流程"
-    : "先打开二进制、板图或模型目标，快速剖析才有对象";
+    : "先打开二进制、板图、模型或固件目标，快速剖析才有对象";
   $$("#wsAgent .agquick button").forEach((b) => { b.disabled = !!st.running; });
   $("#agInput").placeholder = S.agent.running
     ? "助手正在执行…（可点“停止”中断）"

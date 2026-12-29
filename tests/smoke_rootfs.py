@@ -16,6 +16,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 import tracemalloc
 import zlib
 from pathlib import Path
@@ -448,6 +449,63 @@ def test_lz4_bomb():
     raise AssertionError("LZ4 构造块没有被拒绝")
 
 
+def test_writer_safety(tmp):
+    """SafeWriter must bound individual files, deadlines, and link escapes."""
+    out = tmp / "writer"
+    out.mkdir()
+    writer = rootfs._SafeWriter(out)
+    try:
+        writer.stream_file("", "too-big.bin", (), rootfs.MAX_FILE + 1, {})
+    except rootfs.UnsupportedRootfs:
+        pass
+    else:
+        raise AssertionError("SafeWriter accepted an oversized streamed file")
+    assert not (out / "too-big.bin").exists()
+
+    expired = rootfs._SafeWriter(tmp / "expired", deadline=time.monotonic() - 1)
+    try:
+        expired.file("", "late.txt", b"x")
+    except rootfs.RootfsError:
+        pass
+    else:
+        raise AssertionError("SafeWriter ignored an expired deadline")
+
+    limited = rootfs._SafeWriter(tmp / "limited", max_files=1)
+    limited.mkdir("", "one")
+    try:
+        limited.file("", "two.txt", b"x")
+    except rootfs.UnsupportedRootfs:
+        pass
+    else:
+        raise AssertionError("SafeWriter ignored the total entry limit")
+    link_limited = rootfs._SafeWriter(tmp / "long-link")
+    links_before = len(link_limited._meta_links)
+    try:
+        link_limited.symlink("", "long", "x" * 5000)
+    except rootfs.UnsupportedRootfs:
+        pass
+    else:
+        raise AssertionError("SafeWriter accepted an oversized symlink target")
+    assert len(link_limited._meta_links) == links_before
+
+    outside = tmp / "outside"
+    outside.mkdir()
+    link_parent = out / "linked"
+    try:
+        link_parent.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        print("  SafeWriter 文件/截止时间上限：ok（符号链接回归因权限跳过）")
+        return
+    try:
+        writer.file("linked", "escape.txt", b"blocked")
+    except rootfs.RootfsError:
+        pass
+    else:
+        raise AssertionError("SafeWriter followed an output symlink")
+    assert not (outside / "escape.txt").exists()
+    print("  SafeWriter 文件/截止时间/链接边界：ok")
+
+
 def test_real_sample(tmp):
     sample = os.environ.get("TAKEAPART_FW_SAMPLE", "").strip()
     if not sample or not Path(sample).is_file():
@@ -478,6 +536,7 @@ def main():
         print("[4] 解压炸弹上限")
         test_decompress_bounds()
         test_lz4_bomb()
+        test_writer_safety(tmp)
         test_health_metadata()
         print("[5] 真实固件样本")
         test_real_sample(tmp)

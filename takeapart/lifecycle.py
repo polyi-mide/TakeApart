@@ -9,6 +9,7 @@
 
 import os
 import re
+import signal
 import subprocess
 import tempfile
 import threading
@@ -227,9 +228,19 @@ def kill_tree(proc, timeout=4.0, wait=1.5):
                 pass
         elif pid:
             try:
-                proc.terminate()
+                # Runners started with start_new_session=True own a separate
+                # process group. Terminate the group so grandchildren cannot
+                # survive after the Popen wrapper exits.
+                pgid = os.getpgid(pid)
+                if pgid > 1 and pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    proc.terminate()
             except Exception:
-                pass
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
         try:
             proc.wait(timeout=wait)
         except Exception:
@@ -240,7 +251,17 @@ def kill_tree(proc, timeout=4.0, wait=1.5):
         still = False
     if still:
         try:
-            proc.kill()
+            if os.name != "nt" and pid:
+                try:
+                    pgid = os.getpgid(pid)
+                except OSError:
+                    pgid = 0
+                if pgid > 1 and pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            else:
+                proc.kill()
         except Exception:
             pass
         try:

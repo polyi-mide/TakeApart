@@ -1,6 +1,7 @@
 """只读 JFFS2 日志与裸 UBIFS 已提交索引。不挂载，不执行镜像内容。"""
 import stat
 import struct
+import time
 import zlib
 from collections import defaultdict
 
@@ -11,6 +12,11 @@ from .rootfs import (MAX_BYTES, MAX_DEPTH, MAX_FILE, MAX_FILES, RootfsError,
 def require(valid, reason="闪存节点损坏"):
     if not valid:
         raise RootfsError(reason)
+
+
+def check_deadline(deadline):
+    if deadline is not None and time.monotonic() > deadline:
+        raise RootfsError("根文件系统解包超过时间上限")
 
 
 def lzo(raw, size):
@@ -106,12 +112,13 @@ def jcrc(data):
     return zlib.crc32(data, 0xffffffff) ^ 0xffffffff
 
 
-def jffs(data, entries, nodes, blocks):
+def jffs(data, entries, nodes, blocks, deadline=None):
     e = "<" if data[:2] == b"\x85\x19" else ">"
     magic = struct.pack(e + "H", 0x1985)
     pos = count = 0
     candidates = 0
     while pos + 12 <= len(data):
+        check_deadline(deadline)
         start = data.find(magic, pos)
         if start < 0 or start + 12 > len(data):
             break
@@ -154,7 +161,7 @@ def jffs(data, entries, nodes, blocks):
     require(count and (entries or nodes), "没有可用 JFFS2 节点")
 
 
-def journal(data, read, sb, master, leb, count):
+def journal(data, read, sb, master, leb, count, deadline=None):
     """Only follow the active commit's circular log and its referenced buds."""
     commit, _, first = struct.unpack_from("<QII", master, 32)
     logs, lpt, orphan, heads = struct.unpack_from("<4I", sb, 56)
@@ -166,6 +173,7 @@ def journal(data, read, sb, master, leb, count):
     def scan(lnum, off):
         nonlocal remaining
         while off + 24 <= leb:
+            check_deadline(deadline)
             pos = lnum * leb + off
             require(pos + 24 <= len(data), "UBIFS 日志块截断")
             header = data[pos:pos+8]
@@ -189,6 +197,7 @@ def journal(data, read, sb, master, leb, count):
 
     start = None
     for i in range(logs):
+        check_deadline(deadline)
         lnum = 3 + (first - 3 + i) % logs
         empty = True
         for typ, seq, node in scan(lnum, 0):
@@ -213,8 +222,10 @@ def journal(data, read, sb, master, leb, count):
             break
     require(start is not None, "UBIFS 缺少当前提交记录")
     for lnum, (off, _) in refs.items():
+        check_deadline(deadline)
         grouped = []
         for typ, seq, node in scan(lnum, off):
+            check_deadline(deadline)
             require(typ in (0, 1, 2, 3, 4) and seq not in changes, "UBIFS 日志节点异常")
             group = node[21]
             require(group in (0, 1, 2) and (group or not grouped), "UBIFS 日志组不完整")
@@ -229,7 +240,7 @@ def journal(data, read, sb, master, leb, count):
         yield typ, seq, node
 
 
-def ubifs(data, entries, nodes, blocks, writer, fscrypt_key):
+def ubifs(data, entries, nodes, blocks, writer, fscrypt_key, deadline=None):
     def read(pos, limit, expected=None):
         magic, crc, seq, length, typ = struct.unpack_from("<IIQIB", data[pos:pos+24])
         require(magic == 0x06101831 and 24 <= length <= min(limit, 65536)
@@ -246,7 +257,9 @@ def ubifs(data, entries, nodes, blocks, writer, fscrypt_key):
     masters = []
     step = ((512 + io - 1) // io) * io
     for start in (leb, 2 * leb):
+        check_deadline(deadline)
         for pos in range(start, min(start + leb, len(data)) - 511, step):
+            check_deadline(deadline)
             if data[pos:pos + 4] == b"\xff" * 4:
                 break
             typ, seq, master = read(pos, 512, 512)
@@ -306,6 +319,7 @@ def ubifs(data, entries, nodes, blocks, writer, fscrypt_key):
         require(len(entries) <= MAX_FILES * 2 and len(nodes) <= MAX_FILES * 2)
 
     while todo:
+        check_deadline(deadline)
         lnum, off, length, level = todo.pop()
         pos = lnum * leb + off
         budget -= length
@@ -319,12 +333,14 @@ def ubifs(data, entries, nodes, blocks, writer, fscrypt_key):
             require(0 < num <= 512 and 28 + num * 20 == length and depth <= 32
                     and level in (None, depth))
             for i in range(num):
+                check_deadline(deadline)
                 todo.append((*struct.unpack_from("<III", node, 28 + i * 20), depth - 1))
             continue
         apply(typ, seq, node, pos)
     if master[40] & 1:
         updates = 0
-        for typ, seq, node in journal(data, read, sb, master, leb, count):
+        for typ, seq, node in journal(data, read, sb, master, leb, count, deadline):
+            check_deadline(deadline)
             apply(typ, seq, node)
             updates += 1
         writer.note(f"已只读回放 {updates} 条 UBIFS 日志记录")
@@ -342,13 +358,14 @@ def ubifs(data, entries, nodes, blocks, writer, fscrypt_key):
 
 def unpack(data, kind, folder, *, fscrypt_key=None):
     writer = _SafeWriter.image(folder)
+    deadline = writer.deadline
     entries, nodes, blocks = {}, {}, defaultdict(list)
     ubi = kind == "ubifs"
     try:
         if ubi:
-            compressed = ubifs(data, entries, nodes, blocks, writer, fscrypt_key)
+            compressed = ubifs(data, entries, nodes, blocks, writer, fscrypt_key, deadline)
         else:
-            jffs(data, entries, nodes, blocks)
+            jffs(data, entries, nodes, blocks, deadline)
         children = defaultdict(list)
         for (parent, name), (_, ino) in entries.items():
             if ino:
@@ -359,6 +376,7 @@ def unpack(data, kind, folder, *, fscrypt_key=None):
         pending, visited = [(1, "", 0)], set()
         budget = work = writer.max_bytes
         while pending:
+            check_deadline(deadline)
             parent, path, depth = pending.pop()
             require(parent not in visited and depth <= MAX_DEPTH, "目录循环或层级过深")
             visited.add(parent)
@@ -367,6 +385,7 @@ def unpack(data, kind, folder, *, fscrypt_key=None):
                 writer.note("加密目录未解锁，已跳过受保护内容。默认 fscrypt v2 策略可用 takeapart/ubifs_keys.py --key-file 指定匹配的 64 字节主密钥离线提取")
                 continue
             for name, ino in children[parent]:
+                check_deadline(deadline)
                 meta = nodes.get(ino)
                 require(meta, "目录引用缺失的 inode")
                 if meta.get("encrypted") and not stat.S_ISDIR(meta["mode"]):
@@ -387,6 +406,7 @@ def unpack(data, kind, folder, *, fscrypt_key=None):
                     limit, pieces = size, []
                     for ver, current, off, n, method, raw in sorted(
                             blocks[ino], key=lambda b: b[0], reverse=True):
+                        check_deadline(deadline)
                         work -= n + 1
                         require(work >= 0, "历史块过多")
                         if current is not None:

@@ -38,6 +38,10 @@ def main():
         assert project["total_bytes"] < project["budget_bytes"]
         fw_items = {item["kind"] for item in all_open["items"]}
         assert {"firmware", "rootfs"}.issubset(fw_items), all_open
+        mgr.set_firmware_context("", "")
+        assert mgr.state()["has_firmware"] is False
+        current_kinds = {item["kind"] for item in mgr.context_preview("current_target")["items"]}
+        assert not current_kinds.intersection({"firmware", "rootfs"})
         only_rootfs = AgentManager(root, root / "config2.json", Dummy(), Dummy(), Dummy())
         only_rootfs.set_firmware_context("", rootfs)
         assert only_rootfs.context_preview("current_target")["items"][0]["kind"] == "rootfs"
@@ -49,6 +53,10 @@ def main():
         }
         quick = model_only.quick_overview()
         assert "快速剖析（模型）" in quick["text"] and Path(quick["path"]).is_file(), quick
+        firmware_only = AgentManager(root, root / "config4.json", Dummy(), Dummy(), Dummy())
+        firmware_only.set_firmware_context(root / "firmware.bin", "")
+        fw_quick = firmware_only.quick_overview()
+        assert "快速剖析（固件）" in fw_quick["text"] and Path(fw_quick["path"]).is_file(), fw_quick
     print("AGENT SCOPE SMOKE: PASS")
 
 

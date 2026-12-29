@@ -44,6 +44,21 @@ def main():
                     assert exc.status_code == 403
                 else:
                     raise AssertionError(f"dangerous runner option was accepted: {bad}")
+            for bad in ("--hf-repo", "--mmproj", "--image", "--chat-template-file"):
+                try:
+                    server._validate_runner_argv(["llama-cli.exe", bad])
+                except HTTPException as exc:
+                    assert exc.status_code == 403
+                else:
+                    raise AssertionError(f"external model option was accepted: {bad}")
+            for bad in (["ollama.exe", "pull", "demo"], ["ollama.exe", "serve"]):
+                try:
+                    server._validate_runner_argv(bad)
+                except HTTPException as exc:
+                    assert exc.status_code == 403
+                else:
+                    raise AssertionError(f"unsafe Ollama command was accepted: {bad}")
+            server._validate_runner_argv(["ollama.exe", "run", "demo"])
             public = server._runner_public_argv([str(model), "--model", str(model), "prompt secret"])
             assert public[0] == "model.gguf" and public[1:] == ["--model", "<arg>", "<arg>"]
 

@@ -604,7 +604,10 @@ def _copy_limited(src, dst, remain, deadline=None):
     total = 0
     temp = dst.with_name(dst.name + ".part")
     try:
-        with open(temp, "wb") as f:
+        # Exclusive creation refuses an existing file or symlink at the
+        # temporary path. The final destination is still resolved by the
+        # caller immediately before this write.
+        with open(temp, "xb") as f:
             while total < remain:
                 if deadline is not None and time.monotonic() > deadline:
                     raise TimeoutError("归档解包超过时间上限")
@@ -613,6 +616,32 @@ def _copy_limited(src, dst, remain, deadline=None):
                     break
                 f.write(chunk)
                 total += len(chunk)
+        os.replace(temp, dst)
+    except Exception:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+    return total
+
+
+def _copy_blob_limited(blob, start, length, dst, deadline=None):
+    """Copy a bounded cpio member without creating another full bytes slice."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    temp = dst.with_name(dst.name + ".part")
+    end = min(len(blob), max(0, int(start)) + max(0, int(length)))
+    pos = max(0, int(start))
+    total = 0
+    try:
+        with open(temp, "xb") as f:
+            while pos < end:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError("归档解包超过时间上限")
+                nxt = min(end, pos + (1 << 20))
+                f.write(blob[pos:nxt])
+                total += nxt - pos
+                pos = nxt
         os.replace(temp, dst)
     except Exception:
         try:
@@ -725,6 +754,8 @@ def _unpack_tar(blob, base, offset=0, size=0):
     files = total = 0
     skipped = 0
     note = ""
+    truncated = False
+    stop_reason = ""
     deadline = time.monotonic() + MAX_ARCHIVE_SECONDS
     view = _archive_view(blob, offset, size)
     try:
@@ -735,6 +766,7 @@ def _unpack_tar(blob, base, offset=0, size=0):
                         raise TimeoutError("归档解包超过时间上限")
                     if files >= MAX_FILES or total >= MAX_UNPACK:
                         note = "达到解包上限"
+                        truncated, stop_reason = True, "output_budget"
                         break
                     if m.isdir():
                         dst = _safe_archive_dst(base, m.name)
@@ -745,10 +777,12 @@ def _unpack_tar(blob, base, offset=0, size=0):
                         continue
                     dst = _safe_archive_dst(base, m.name)
                     if not dst:
+                        skipped += 1
                         continue
                     remain = MAX_UNPACK - total
                     if m.size > remain:
                         note = "达到解包上限"
+                        truncated, stop_reason = True, "output_budget"
                         break
                     try:
                         src = tf.extractfile(m)
@@ -767,25 +801,33 @@ def _unpack_tar(blob, base, offset=0, size=0):
                         skipped += 1
                         continue
                     files += 1
-            except (tarfile.TarError, OSError) as e:
-                note = _note_add(note, f"解包中断: {e}")
             except TimeoutError as e:
                 note = _note_add(note, str(e))
+                truncated, stop_reason = True, "deadline"
+            except (tarfile.TarError, OSError) as e:
+                note = _note_add(note, f"解包中断: {e}")
+                truncated, stop_reason = True, "archive_error"
     finally:
         view.close()
     if skipped:
         note = _note_add(note, f"跳过 {skipped} 个无法读取的条目")
-    return files, total, note
+        truncated = True
+        stop_reason = stop_reason or "skipped_entries"
+    return files, total, note, truncated, stop_reason
 
 
 def _unpack_zip(blob, base, offset=0, size=0):
     files = total = 0
     skipped = 0
     note = ""
+    truncated = False
+    stop_reason = ""
     deadline = time.monotonic() + MAX_ARCHIVE_SECONDS
     view = _archive_view(blob, offset, size)
     try:
         count = _zip_entry_count(view)
+        if count is None:
+            raise RuntimeError("无法验证 ZIP 中央目录条目数，已拒绝该归档")
         if count is not None and count > MAX_FILES:
             raise RuntimeError(f"ZIP 条目超过 {MAX_FILES} 个，已拒绝")
         with zipfile.ZipFile(view) as zf:
@@ -798,6 +840,7 @@ def _unpack_zip(blob, base, offset=0, size=0):
                     raise TimeoutError("归档解包超过时间上限")
                 if files >= MAX_FILES or total >= MAX_UNPACK:
                     note = "达到解包上限"
+                    truncated, stop_reason = True, "output_budget"
                     break
                 if info.is_dir():
                     dst = _safe_archive_dst(base, info.filename)
@@ -806,10 +849,12 @@ def _unpack_zip(blob, base, offset=0, size=0):
                     continue
                 dst = _safe_archive_dst(base, info.filename)
                 if not dst:
+                    skipped += 1
                     continue
                 remain = MAX_UNPACK - total
                 if info.file_size > remain:
                     note = "达到解包上限"
+                    truncated, stop_reason = True, "output_budget"
                     break
                 if info.file_size > max(1, info.compress_size) * MAX_ARCHIVE_RATIO:
                     skipped += 1
@@ -826,62 +871,95 @@ def _unpack_zip(blob, base, offset=0, size=0):
                 files += 1
     except TimeoutError as e:
         note = _note_add(note, str(e))
+        truncated, stop_reason = True, "deadline"
     finally:
         view.close()
     if skipped:
         note = _note_add(note, f"跳过 {skipped} 个无法读取的条目")
-    return files, total, note
+        truncated = True
+        stop_reason = stop_reason or "skipped_entries"
+    return files, total, note, truncated, stop_reason
 
 
 def _unpack_cpio(blob, base):
     files = total = 0
+    skipped = 0
     note = ""
+    truncated = False
+    stop_reason = ""
+    saw_trailer = False
+    deadline = time.monotonic() + MAX_ARCHIVE_SECONDS
     pos = 0
     while pos + 110 <= len(blob):
+        if time.monotonic() > deadline:
+            note = _note_add(note, "归档解包超过时间上限")
+            truncated, stop_reason = True, "deadline"
+            break
         hdr = blob[pos:pos + 110]
         if hdr[:6] not in (b"070701", b"070702"):
             note = "cpio 头结束" if pos else "不是 newc/crc cpio"
+            truncated, stop_reason = True, "archive_header"
             break
         try:
             vals = [int(hdr[6 + i * 8:14 + i * 8], 16) for i in range(13)]
         except ValueError:
             note = "cpio 头损坏"
+            truncated, stop_reason = True, "archive_header"
             break
         mode, fsize, namesize = vals[1], vals[6], vals[11]
         if namesize < 1 or namesize > 4096:
             note = "cpio 文件名长度异常"
+            truncated, stop_reason = True, "archive_header"
             break
         name_start = pos + 110
         name_end = name_start + namesize
         if name_end > len(blob):
             note = "cpio 文件名越界"
+            truncated, stop_reason = True, "archive_eof"
             break
         name = blob[name_start:name_end - 1].decode("utf-8", "replace")
         data_start = pos + ((110 + namesize + 3) & ~3)
         if fsize > len(blob) - data_start:
             note = "cpio 数据截断"
+            truncated, stop_reason = True, "archive_eof"
             break
         if name == "TRAILER!!!":
+            saw_trailer = True
             break
-        dst = _dst_for(base, name)
+        dst = _safe_archive_dst(base, name)
+        if dst is None:
+            skipped += 1
+            pos = data_start + ((fsize + 3) & ~3)
+            continue
         ftype = mode & 0o170000
         if ftype == 0o040000 and dst:
             dst.mkdir(parents=True, exist_ok=True)
         elif ftype == 0o100000 and dst:
             if files >= MAX_FILES or total >= MAX_UNPACK:
                 note = "达到解包上限"
+                truncated, stop_reason = True, "output_budget"
                 break
             remain = MAX_UNPACK - total
             if fsize > remain:
                 note = "达到解包上限"
+                truncated, stop_reason = True, "output_budget"
                 break
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            with open(dst, "wb") as f:
-                f.write(blob[data_start:data_start + fsize])
-            total += fsize
+            try:
+                total += _copy_blob_limited(blob, data_start, fsize, dst, deadline)
+            except TimeoutError:
+                note = _note_add(note, "归档解包超过时间上限")
+                truncated, stop_reason = True, "deadline"
+                break
             files += 1
         pos = data_start + ((fsize + 3) & ~3)
-    return files, total, note
+    if not saw_trailer and not truncated:
+        truncated, stop_reason = True, "archive_eof"
+        note = _note_add(note, "cpio 未发现 TRAILER!!! 结束记录")
+    if skipped:
+        truncated = True
+        stop_reason = stop_reason or "skipped_entries"
+        note = _note_add(note, f"跳过 {skipped} 个不安全条目")
+    return files, total, note, truncated, stop_reason
 
 
 def _unpack_firmware(path, source, kind, offset, size=0):
@@ -890,13 +968,14 @@ def _unpack_firmware(path, source, kind, offset, size=0):
     stem = Path(path).stem.replace(" ", "_")[:40] or "firmware"
     base = _unique_dir(out_dir, stem, offset, kind)
     if kind == "tar":
-        files, total, note = _unpack_tar(source, base, offset, size)
+        files, total, note, truncated, stop_reason = _unpack_tar(source, base, offset, size)
     elif kind == "zip":
-        files, total, note = _unpack_zip(source, base, offset, size)
+        files, total, note, truncated, stop_reason = _unpack_zip(source, base, offset, size)
     else:
-        files, total, note = _unpack_cpio(blob, base)
+        files, total, note, truncated, stop_reason = _unpack_cpio(source, base)
     return {"path": str(base), "size": total, "files": files, "kind": kind,
-            "source": str(path), "offset": offset, "note": note, "dir": True}
+            "source": str(path), "offset": offset, "note": note, "dir": True,
+            "truncated": bool(truncated), "stop_reason": stop_reason}
 
 
 def _cap_decompressed(out, note):

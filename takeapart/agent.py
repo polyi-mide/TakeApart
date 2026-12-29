@@ -1313,6 +1313,7 @@ class AgentManager:
                 "has_static": bool(self.static.meta),
                 "has_hardware": bool(self.hw is not None and getattr(self.hw, "path", "")),
                 "has_model": bool(isinstance(self._model_data, dict) and self._model_data.get("path")),
+                "has_firmware": bool(self._firmware_context.get("path") or self._firmware_context.get("dir")),
                 "local": self.local.status(),
             }
 
@@ -3292,6 +3293,10 @@ class AgentManager:
                 result = self._model_overview()
                 result["context"] = context
                 return result
+            if self._firmware_context.get("path") or self._firmware_context.get("dir"):
+                result = self._firmware_overview()
+                result["context"] = context
+                return result
             raise RuntimeError("尚未打开文件：请先在“静态分析”页打开目标（硬件文件用“硬件分析”页）")
         data = self.tool_recon({})
         previews = []
@@ -3344,6 +3349,54 @@ class AgentManager:
                   "3. RKLLM 文件当前只按扩展名识别，不猜测内部格式。"]
         text = "\n".join(lines)
         path = self._write_report(Path(str(brief.get("path") or "model")).stem + "_model_overview", text)
+        self._event("assistant", source="quick", text=text + f"\n\n---\n报告已保存：`{path}`")
+        return {"path": str(path), "size": path.stat().st_size, "text": text}
+
+    def _firmware_overview(self):
+        """Create a bounded local report when only a firmware image/rootfs is selected."""
+        from .firmware import scan_firmware
+        from .fwhealth import analyze_rootfs
+
+        fw_path = str(self._firmware_context.get("path") or "").strip()
+        fw_dir = str(self._firmware_context.get("dir") or "").strip()
+        lines = ["# TakeApart 快速剖析（固件）", ""]
+        report_path = Path(fw_dir or fw_path or "firmware")
+        if fw_path:
+            try:
+                scanned = scan_firmware(fw_path)
+                hits = scanned.get("hits") or []
+                lines += [f"- 镜像：`{fw_path}`",
+                          f"- 文件大小：{int(scanned.get('file_size') or 0):,} 字节",
+                          f"- 扫描范围：{int(scanned.get('scanned') or 0):,} 字节",
+                          f"- 结构命中：{len(hits)} 个" + ("（结果已截断）" if scanned.get("hit_truncated") else "")]
+                if hits:
+                    lines += ["", "## 重要结构"]
+                    for hit in hits[:16]:
+                        lines.append("- %s @ 0x%x，长度 %s" % (
+                            hit.get("kind") or hit.get("label") or "unknown",
+                            int(hit.get("offset") or 0),
+                            int(hit.get("size") or 0)))
+                if scanned.get("notice"):
+                    lines += ["", "## 扫描提示", "- " + str(scanned["notice"])]
+            except Exception as exc:
+                lines += [f"- 镜像：`{fw_path}`", f"- 扫描失败：{exc}"]
+        if fw_dir:
+            try:
+                health = analyze_rootfs(fw_dir, reveal=False)
+                summary = health.get("summary") or {}
+                lines += ["", f"- 解包目录：`{fw_dir}`",
+                          f"- 体检文件：{int(health.get('files') or 0):,}",
+                          f"- 风险统计：高危 {summary.get('high', 0)} / 中危 {summary.get('medium', 0)} / 低危 {summary.get('low', 0)} / 提示 {summary.get('info', 0)}"]
+                if health.get("truncated"):
+                    lines.append("- 体检结果已截断，只覆盖预算允许的文件范围。")
+            except Exception as exc:
+                lines += [f"- 解包目录：`{fw_dir}`", f"- 体检失败：{exc}"]
+        lines += ["", "## 下一步",
+                  "1. 对扫描到的 FIT/RKFW/UBI/ext4/JFFS2/UBIFS 结构选择提取并记录原始偏移。",
+                  "2. 对解包目录运行固件体检、差分和软硬联动分析。",
+                  "3. 对加密 UBIFS 仅使用匹配的本地主密钥文件，不在助手中猜测密钥。"]
+        text = "\n".join(lines)
+        path = self._write_report(report_path.stem + "_firmware_overview", text)
         self._event("assistant", source="quick", text=text + f"\n\n---\n报告已保存：`{path}`")
         return {"path": str(path), "size": path.stat().st_size, "text": text}
 

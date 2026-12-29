@@ -50,7 +50,9 @@ DATA.mkdir(parents=True, exist_ok=True)
 DROP_DIR = DATA / "drops"
 MAX_UPLOAD_BYTES = 16 * 1024 ** 3
 MAX_UPLOAD_TOTAL_BYTES = MAX_UPLOAD_BYTES + 512 * 1024 ** 2
-_UPLOAD_LOCK = threading.Lock()
+MAX_UPLOAD_SECONDS = 15 * 60
+_UPLOAD_LOCK = asyncio.Lock()
+_UPLOAD_ACTIVE = {}
 SETTINGS_PATH = DATA / "config.json"
 
 static = StaticEngine(DATA)
@@ -1134,13 +1136,18 @@ async def upload_drop(request: Request, name: str = ""):
     if declared > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="文件超过 16GB 上限")
     DROP_DIR.mkdir(parents=True, exist_ok=True)
-    # Serialize uploads so two simultaneous requests cannot exceed the shared
-    # drops budget or choose the same destination. The final name appears only
-    # after the .part file is complete and atomically replaced.
-    with _UPLOAD_LOCK:
+    # Reserve a destination and the declared size briefly. The body itself is
+    # streamed without holding the global lock so a slow client cannot block
+    # unrelated uploads. Each chunk reserves its bytes before writing, which
+    # keeps the shared budget safe even when several uploads run concurrently.
+    async with _UPLOAD_LOCK:
         _prune_drops()
         existing = _drop_bytes()
-        if declared and existing + declared > MAX_UPLOAD_TOTAL_BYTES:
+        active_reserved = sum(
+            max(int(v.get("actual", 0)), int(v.get("reservation", 0)))
+            for v in _UPLOAD_ACTIVE.values()
+        )
+        if declared and existing + active_reserved + declared > MAX_UPLOAD_TOTAL_BYTES:
             raise HTTPException(status_code=413, detail="上传目录总容量超过限制，请先释放旧文件")
         stamp = time.strftime("%Y%m%d-%H%M%S")
         dest = DROP_DIR / f"{stamp}_{fname}"
@@ -1149,32 +1156,83 @@ async def upload_drop(request: Request, name: str = ""):
             dest = DROP_DIR / f"{stamp}-{n}_{fname}"
             n += 1
         part = dest.with_name(dest.name + ".part")
-        size = 0
-        try:
-            with open(part, "wb") as out:
+        _UPLOAD_ACTIVE[str(part)] = {"actual": 0, "reservation": declared}
+
+    size = 0
+    try:
+        def _active_reserved_with(current_path, current_size):
+            total = 0
+            for key, value in _UPLOAD_ACTIVE.items():
+                if key == current_path:
+                    actual = current_size
+                else:
+                    actual = int(value.get("actual", 0))
+                total += max(actual, int(value.get("reservation", 0)))
+            return total
+
+        async def _stream_to_part():
+            nonlocal size
+            with open(part, "xb") as out:
                 async for chunk in request.stream():
                     if not chunk:
                         continue
-                    size += len(chunk)
-                    if size > MAX_UPLOAD_BYTES or existing + size > MAX_UPLOAD_TOTAL_BYTES:
+                    next_size = size + len(chunk)
+                    if next_size > MAX_UPLOAD_BYTES:
                         raise HTTPException(status_code=413, detail="上传文件或目录总容量超过限制")
+                    async with _UPLOAD_LOCK:
+                        existing_now = _drop_bytes()
+                        active_now = _active_reserved_with(str(part), next_size)
+                        if existing_now + active_now > MAX_UPLOAD_TOTAL_BYTES:
+                            raise HTTPException(status_code=413, detail="上传文件或目录总容量超过限制")
+                        state = _UPLOAD_ACTIVE.get(str(part))
+                        if state is None:
+                            raise HTTPException(status_code=409, detail="上传状态已失效")
+                        state["actual"] = next_size
                     out.write(chunk)
+                    size = next_size
             if size == 0:
                 raise HTTPException(status_code=400, detail="收到空文件")
+
+        await asyncio.wait_for(_stream_to_part(), timeout=MAX_UPLOAD_SECONDS)
+        async with _UPLOAD_LOCK:
+            state = _UPLOAD_ACTIVE.get(str(part))
+            if state is None or int(state.get("actual", 0)) != size:
+                raise HTTPException(status_code=409, detail="上传状态已失效")
             os.replace(part, dest)
-        except HTTPException:
-            try:
-                part.unlink()
-            except OSError:
-                pass
-            raise
-        except Exception as e:
-            try:
-                part.unlink()
-            except OSError:
-                pass
-            raise HTTPException(status_code=500, detail=f"写入失败: {e}")
-        _prune_drops()
+            _UPLOAD_ACTIVE.pop(str(part), None)
+            _prune_drops()
+    except asyncio.CancelledError:
+        async with _UPLOAD_LOCK:
+            _UPLOAD_ACTIVE.pop(str(part), None)
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise
+    except asyncio.TimeoutError:
+        async with _UPLOAD_LOCK:
+            _UPLOAD_ACTIVE.pop(str(part), None)
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise HTTPException(status_code=408, detail="上传超时")
+    except HTTPException:
+        async with _UPLOAD_LOCK:
+            _UPLOAD_ACTIVE.pop(str(part), None)
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise
+    except Exception as e:
+        async with _UPLOAD_LOCK:
+            _UPLOAD_ACTIVE.pop(str(part), None)
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise HTTPException(status_code=500, detail=f"写入失败: {e}")
     hint = ""
     try:
         probe = modelfmt.probe(str(dest))
@@ -1456,6 +1514,8 @@ _RUNNER_DENY_OPTIONS = (
     "--plugin", "--grammar-file", "--lora", "--lora-init-with-cpu",
     "--adapter", "--model-url", "--prompt-file", "--download", "--http",
     "--socket", "--rpc", "--api-key", "--auth", "--cert", "--key",
+    "--hf-repo", "--hf-file", "--mmproj", "--image", "--audio",
+    "--control-vector", "--vocab", "--chat-template-file", "--lookup",
 )
 
 
@@ -1480,6 +1540,11 @@ def _runner_executable(argv):
 def _validate_runner_argv(argv):
     if len(argv) > _RUNNER_MAX_ARGS:
         raise HTTPException(status_code=400, detail="运行器参数过多")
+    runner_name = os.path.basename(str(argv[0] or "")).lower() if argv else ""
+    if runner_name == "ollama.exe" or runner_name == "ollama":
+        if len(argv) < 2 or str(argv[1]).strip().lower() != "run":
+            raise HTTPException(status_code=403,
+                                detail="Ollama 试跑只允许 run 子命令，已拒绝下载或服务管理操作")
     for arg in argv:
         value = str(arg or "")
         if len(value) > _RUNNER_MAX_ARG_CHARS:
@@ -1554,7 +1619,8 @@ def model_run(req: ModelRunReq):
         raise HTTPException(status_code=409, detail="试跑功能未启用（默认关闭，请在模型分析 → 试跑中打开）")
     prompt = (req.prompt or "")[:20000]
     inp = _runner_input_path(src, (req.input or "").strip().strip('"'))
-    argv = _expand_runner(cfg, os.path.abspath(src), prompt, inp)
+    src = str(Path(src).expanduser().resolve())
+    argv = _expand_runner(cfg, src, prompt, inp)
     exe = _runner_executable(argv)
     argv[0] = exe
     _validate_runner_argv(argv)
@@ -1565,7 +1631,9 @@ def model_run(req: ModelRunReq):
         if os.environ.get(key):
             safe_env[key] = os.environ[key]
     exe_dir = str(Path(exe).parent)
-    safe_env["PATH"] = exe_dir + os.pathsep + safe_env.get("PATH", "")
+    # Do not inherit a user-controlled PATH into the model runner. The
+    # executable and its adjacent DLLs are enough for the supported runners.
+    safe_env["PATH"] = exe_dir
     try:
         with tempfile.TemporaryDirectory(prefix="takeapart_runner_", dir=str(DATA)) as run_dir:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
@@ -2613,10 +2681,13 @@ def agent_local_status():
 
 
 @app.get("/api/agent/context")
-def agent_context(scope: str = "current_target", fw_path: str = "", fw_dir: str = ""):
+def agent_context(scope: str = "current_target", fw_path: Optional[str] = None, fw_dir: Optional[str] = None):
     try:
-        if fw_path or fw_dir:
-            agent.set_firmware_context(fw_path, fw_dir)
+        # When the UI supplies either query parameter, treat the pair as the
+        # complete current selection. Explicit empty values clear stale state.
+        # An old caller that omits both keeps its existing context.
+        if fw_path is not None or fw_dir is not None:
+            agent.set_firmware_context(fw_path or "", fw_dir or "")
         return agent.context_preview(scope)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -2664,8 +2735,9 @@ def agent_chat(req: AgentChatReq):
 @app.post("/api/agent/quick")
 def agent_quick(req: Optional[AgentQuickReq] = None):
     try:
+        provided = req is not None
         req = req or AgentQuickReq()
-        if req.fw_path or req.fw_dir:
+        if provided:
             agent.set_firmware_context(req.fw_path, req.fw_dir)
         return agent.quick_overview(req.scope)
     except Exception as e:

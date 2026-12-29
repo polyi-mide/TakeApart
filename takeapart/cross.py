@@ -497,18 +497,58 @@ def _extract_embedded_dtb(data: bytes):
     return None
 
 
-def _bounded_files(root, limit):
-    """Yield at most ``limit`` files without materializing a recursive list."""
+def _bounded_files(root, limit, skip_dirs=(), deadline=None, stats=None):
+    """Yield bounded files with lazy scandir traversal and no giant name list."""
     yielded = 0
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True,
-                                                followlinks=False,
-                                                onerror=lambda _e: None):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-        for fn in sorted(filenames):
-            yield Path(dirpath) / fn
-            yielded += 1
-            if yielded >= limit:
+    stack = []
+    try:
+        try:
+            stack.append(os.scandir(root))
+        except OSError:
+            return
+        if stats is not None:
+            stats["visited_dirs"] = stats.get("visited_dirs", 0) + 1
+        while stack and yielded < limit:
+            if deadline is not None and time.monotonic() > deadline:
+                if stats is not None:
+                    stats["truncated"] = True
+                    stats["stop_reason"] = "deadline"
                 return
+            it = stack[-1]
+            try:
+                entry = next(it)
+            except StopIteration:
+                it.close()
+                stack.pop()
+                continue
+            except OSError:
+                it.close()
+                stack.pop()
+                continue
+            if entry.name.startswith(".") or entry.is_symlink():
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    rel_dir = Path(entry.path).relative_to(Path(root)).as_posix()
+                    if entry.name in skip_dirs or rel_dir in skip_dirs or any(
+                            rel_dir.startswith(str(x).rstrip("/") + "/") for x in skip_dirs):
+                        continue
+                    stack.append(os.scandir(entry.path))
+                    if stats is not None:
+                        stats["visited_dirs"] = stats.get("visited_dirs", 0) + 1
+                elif entry.is_file(follow_symlinks=False):
+                    if stats is not None:
+                        stats["visited_files"] = stats.get("visited_files", 0) + 1
+                    yield Path(entry.path)
+                    yielded += 1
+            except OSError:
+                continue
+    finally:
+        for it in reversed(stack):
+            try:
+                it.close()
+            except OSError:
+                pass
 
 
 def _pinpoint_rootfs_targets(root_p: Path):
@@ -569,67 +609,61 @@ def _pinpoint_rootfs_targets(root_p: Path):
     ai_models = []
     scanned_elfs = 0
     visited = 0
-    for dirpath, dirnames, filenames in os.walk(root_p, topdown=True, followlinks=False, onerror=lambda e: None):
+    walk_stats = {}
+    for fp in _bounded_files(root_p, MAX_ROOTFS_SCAN_FILES,
+                             skip_dirs=("proc", "sys", "dev", "usr/share", "lib/modules"),
+                             deadline=deadline, stats=walk_stats):
         if time.monotonic() > deadline:
             truncated, stop_reason = True, "deadline"
             break
-        if visited >= MAX_ROOTFS_SCAN_FILES:
-            truncated, stop_reason = True, "file_budget"
-            break
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in ("proc", "sys", "dev", "usr/share", "lib/modules"))
-        for fn in sorted(filenames):
-            visited += 1
-            if visited > MAX_ROOTFS_SCAN_FILES:
-                truncated, stop_reason = True, "file_budget"
-                break
-            if time.monotonic() > deadline:
-                truncated, stop_reason = True, "deadline"
-                break
-            fp = Path(dirpath) / fn
-            try:
-                rel = fp.relative_to(root_p).as_posix()
-                if fp.is_symlink() or not fp.is_file():
+        visited += 1
+        try:
+            rel = fp.relative_to(root_p).as_posix()
+            sz = fp.stat().st_size
+        except OSError:
+            continue
+        fn = fp.name
+        ext = fp.suffix.lower()
+        if ext in _MODEL_EXTS and len(ai_models) < 16:
+            ai_models.append({"rel": rel, "path": str(fp), "name": fn, "size": sz, "size_label": _fmt_size(sz), "format": ext.lstrip(".")})
+            continue
+        if sz < 256 or sz > 16 * 1024 * 1024 or scanned_elfs >= 180:
+            continue
+        if any(fn.startswith(p) for p in _SKIP_LIBS) or fn == "busybox":
+            continue
+        try:
+            with fp.open("rb") as f:
+                head = f.read(64)
+                if head[:4] != b"\x7fELF":
                     continue
-                sz = fp.stat().st_size
-            except OSError:
-                continue
-            ext = fp.suffix.lower()
-            if ext in _MODEL_EXTS and len(ai_models) < 16:
-                ai_models.append({"rel": rel, "path": str(fp), "name": fn, "size": sz, "size_label": _fmt_size(sz), "format": ext.lstrip(".")})
-                continue
-            if sz < 256 or sz > 16 * 1024 * 1024 or scanned_elfs >= 180:
-                continue
-            if any(fn.startswith(p) for p in _SKIP_LIBS) or fn == "busybox":
-                continue
-            try:
-                with fp.open("rb") as f:
-                    head = f.read(64)
-                    if head[:4] != b"\x7fELF":
-                        continue
-                    f.seek(0)
-                    blob = f.read(min(sz, 2 * 1024 * 1024))
-            except OSError:
-                continue
-            scanned_elfs += 1
-            roles = []
-            clues = []
-            for rlabel, pats in _ROLE_PATTERNS:
-                matched = [pt.decode("ascii", "ignore") for pt in pats if pt in blob]
-                if matched:
-                    roles.append(rlabel)
-                    for mc in matched[:2]:
-                        if mc not in clues:
-                            clues.append(mc)
-            started = fn in init_bins
-            if not roles and not started:
-                continue
-            elf_targets.append({
-                "rel": rel, "path": str(fp), "name": fn,
-                "arch": _elf_arch(head), "size_label": _fmt_size(sz),
-                "started_by_init": started,
-                "roles": roles, "clues": clues[:6],
-                "score": len(roles) * 2 + (3 if started else 0),
-            })
+                f.seek(0)
+                blob = f.read(min(sz, 2 * 1024 * 1024))
+        except OSError:
+            continue
+        scanned_elfs += 1
+        roles = []
+        clues = []
+        for rlabel, pats in _ROLE_PATTERNS:
+            matched = [pt.decode("ascii", "ignore") for pt in pats if pt in blob]
+            if matched:
+                roles.append(rlabel)
+                for mc in matched[:2]:
+                    if mc not in clues:
+                        clues.append(mc)
+        started = fn in init_bins
+        if not roles and not started:
+            continue
+        elf_targets.append({
+            "rel": rel, "path": str(fp), "name": fn,
+            "arch": _elf_arch(head), "size_label": _fmt_size(sz),
+            "started_by_init": started,
+            "roles": roles, "clues": clues[:6],
+            "score": len(roles) * 2 + (3 if started else 0),
+        })
+    if walk_stats.get("truncated"):
+        truncated, stop_reason = True, walk_stats.get("stop_reason") or "deadline"
+    elif visited >= MAX_ROOTFS_SCAN_FILES:
+        truncated, stop_reason = True, "file_budget"
     elf_targets.sort(key=lambda x: (-x["score"], x["rel"]))
     return {
         "init_cmds": init_cmds[:16],
@@ -761,84 +795,55 @@ def _rootfs_evidence(root, rootfs_info, dtb_out=None):
         return ev
     scanned = 0
     total = 0
-    visited_dirs = 0
     deadline = time.monotonic() + MAX_ROOTFS_SCAN_SECONDS
     truncated = False
     stop_reason = ""
     dtb_done = 0
     seen = set()
-    try:
-        for p in sorted(root_p.iterdir()):
-            if time.monotonic() > deadline:
-                truncated, stop_reason = True, "deadline"
-                break
-            if not p.is_file():
-                continue
-            low = p.name.lower()
-            if low.endswith(".dtb") and dtb_done < MAX_DTB_FILES:
-                dtb_done += 1
-                _dtb_evidence(p, p.name, ev, dtb_out)
-            elif low in ("uenv.txt", "u-boot.txt"):
-                try:
-                    raw = p.read_bytes()[:MAX_EVIDENCE_FILE_BYTES]
-                    _rootfs_text_evidence(raw.decode("utf-8", "replace"), p.name, ev)
-                except OSError:
-                    pass
-    except OSError:
-        pass
-    for base_rel in ("etc", "boot", "usr/local/etc", "root", "opt"):
-        base = root_p / base_rel
-        if not base.is_dir():
+    walk_stats = {}
+    for p in _bounded_files(root_p, MAX_ROOTFS_SCAN_FILES,
+                            skip_dirs=("proc", "sys", "dev"),
+                            deadline=deadline, stats=walk_stats):
+        if time.monotonic() > deadline:
+            truncated, stop_reason = True, "deadline"
+            break
+        if scanned >= MAX_ROOTFS_EVIDENCE_FILES or total >= MAX_ROOTFS_EVIDENCE_BYTES:
+            truncated, stop_reason = True, "evidence_budget"
+            break
+        try:
+            rel = p.relative_to(root_p).as_posix()
+        except ValueError:
             continue
-        for dirpath, dirnames, filenames in os.walk(
-                base, topdown=True, followlinks=False, onerror=lambda e: None):
-            visited_dirs += 1
-            if time.monotonic() > deadline:
-                truncated, stop_reason = True, "deadline"
-                break
-            dirnames[:] = sorted(d for d in dirnames
-                                 if not d.startswith(".") and d not in ("proc", "sys", "dev"))
-            for fn in sorted(filenames):
-                if time.monotonic() > deadline:
-                    truncated, stop_reason = True, "deadline"
-                    break
-                if scanned >= MAX_ROOTFS_EVIDENCE_FILES or total >= MAX_ROOTFS_EVIDENCE_BYTES:
-                    truncated, stop_reason = True, "evidence_budget"
-                    break
-                p = Path(dirpath) / fn
-                try:
-                    rel = p.relative_to(root_p).as_posix()
-                except ValueError:
-                    continue
-                if rel in seen:
-                    continue
-                seen.add(rel)
-                if fn.lower().endswith(".dtb") and dtb_done < MAX_DTB_FILES:
-                    dtb_done += 1
-                    _dtb_evidence(p, rel, ev, dtb_out)
-                    continue
-                try:
-                    if p.is_symlink() or not p.is_file():
-                        continue
-                    st = p.stat()
-                except OSError:
-                    continue
-                if st.st_size > MAX_EVIDENCE_FILE_BYTES:
-                    continue
-                try:
-                    raw = p.read_bytes()
-                except OSError:
-                    continue
-                if b"\x00" in raw[:1024]:
-                    continue
-                scanned += 1
-                total += len(raw)
-                _rootfs_text_evidence(raw.decode("utf-8", "replace"), rel, ev)
-            if scanned >= MAX_ROOTFS_EVIDENCE_FILES or total >= MAX_ROOTFS_EVIDENCE_BYTES:
-                truncated, stop_reason = True, "evidence_budget"
-                break
+        if rel in seen:
+            continue
+        seen.add(rel)
+        if p.name.lower().endswith(".dtb") and dtb_done < MAX_DTB_FILES:
+            dtb_done += 1
+            _dtb_evidence(p, rel, ev, dtb_out)
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_size > MAX_EVIDENCE_FILE_BYTES:
+            continue
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:1024]:
+            continue
+        scanned += 1
+        total += len(raw)
+        _rootfs_text_evidence(raw.decode("utf-8", "replace"), rel, ev)
+    if walk_stats.get("truncated"):
+        truncated, stop_reason = True, walk_stats.get("stop_reason") or "deadline"
+    elif walk_stats.get("visited_files", 0) >= MAX_ROOTFS_SCAN_FILES:
+        truncated, stop_reason = True, "file_budget"
     ev["_scan"] = {"scanned_files": scanned, "scanned_bytes": total,
-                   "visited_dirs": visited_dirs, "truncated": truncated,
+                   "visited_dirs": walk_stats.get("visited_dirs", 0),
+                   "visited_files": walk_stats.get("visited_files", 0),
+                   "truncated": truncated,
                    "stop_reason": stop_reason}
     return ev
 

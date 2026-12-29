@@ -38,7 +38,7 @@ def main():
             zf.writestr("safe/normal.txt", b"z")
         out = root / "zip-out"
         out.mkdir()
-        files, total, _note = firmware._unpack_zip(buf.getvalue(), out)
+        files, total, _note, _truncated, _stop_reason = firmware._unpack_zip(buf.getvalue(), out)
         assert files == 3 and total == 3
         assert not (root / "escape.txt").exists()
         assert all(out in p.parents for p in out.rglob("*"))

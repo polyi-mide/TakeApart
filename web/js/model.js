@@ -1,5 +1,5 @@
 /* TakeApart 模型分析工作区 —— 通用模型文件静态分析（只读，不加载、不执行模型代码） */
-const MDL = { path: "", data: null, busy: false, stringsLoaded: false, lastOffset: 0 };
+const MDL = { path: "", data: null, busy: false, stringsLoaded: false, lastOffset: 0, closePromise: null };
 const MDL_RUN = { loaded: false, cfg: null, detected: {}, userSet: false };
 const MDL_STRUCT_FMTS = new Set(["gguf", "safetensors"]);
 const MDL_META_EDITABLE = new Set(["UINT8", "INT8", "UINT16", "INT16", "UINT32", "INT32",
@@ -51,7 +51,10 @@ async function mdlOpen(path) {
     await mdlLoadHex(0);
     toast(`${d.name} · ${d.format_name || d.format}`, "ok", 2600);
   } catch (e) {
-    MDL.data = null;
+    // A failed switch must invalidate the previous model view as well. Keep
+    // stale tensors/metadata out of the UI and clear the assistant's active
+    // model context before showing the error.
+    await mdlClose();
     mdlChip("打开失败", "err");
     status(e.message, true);
     toast(e.message, "error", 6000);
@@ -60,19 +63,20 @@ async function mdlOpen(path) {
   }
 }
 
-function mdlClose() {
+async function _mdlCloseImpl() {
   // Invalidate queued requestAnimationFrame batches before clearing panes.
   // Otherwise a closed model can have rows appended back into the UI.
   for (const id of ["#mdlTensorList", "#mdlMetaList"]) {
     const box = $(id);
     if (box) box._mdlRenderToken = (box._mdlRenderToken || 0) + 1;
   }
-  const had = !!MDL.path;
+  MDL.busy = true;
   MDL.path = "";
   MDL.data = null;
   MDL.stringsLoaded = false;
-  MDL.busy = false;
-  if (had) api("/api/model/close", { method: "POST" }).catch(() => {});
+  // Always clear the backend too. A page refresh can leave a model context in
+  // the server while the new page has no local MDL.path to report.
+  try { await api("/api/model/close", { method: "POST" }); } catch (e) { /* best effort */ }
   $("#mdlPath").value = "";
   mdlChip("未打开", "gray");
   $("#mdlInfo").textContent = "";
@@ -95,6 +99,20 @@ function mdlClose() {
   $("#mdlDetailTitle").textContent = "详情";
   $("#mdlDetail").className = "mdldetail dim";
   $("#mdlDetail").textContent = "点击张量 / 字符串 / 全局引用查看详情，并可跳转十六进制";
+  MDL.busy = false;
+}
+
+async function mdlClose() {
+  if (MDL.closePromise) return MDL.closePromise;
+  // Serialize repeated close clicks so a second click cannot clear busy while
+  // the first backend close request is still in flight.
+  const task = _mdlCloseImpl();
+  MDL.closePromise = task;
+  try {
+    await task;
+  } finally {
+    if (MDL.closePromise === task) MDL.closePromise = null;
+  }
 }
 
 /* ---------------- renderers ---------------- */

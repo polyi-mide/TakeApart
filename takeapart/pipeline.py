@@ -76,16 +76,56 @@ def _file_uri(path_str: str) -> str:
     return Path(s).name
 
 
-def _bounded_files(root: Path, limit: int):
-    seen = 0
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False,
-                                                onerror=lambda _e: None):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-        for fn in sorted(filenames):
-            yield Path(dirpath) / fn
-            seen += 1
-            if seen >= limit:
+def _bounded_files(root: Path, limit: int, skip_dirs=(), deadline=None, stats=None):
+    """Yield bounded files with lazy scandir traversal and no giant name list."""
+    yielded = 0
+    stack = []
+    try:
+        try:
+            stack.append(os.scandir(root))
+        except OSError:
+            return
+        if stats is not None:
+            stats["visited_dirs"] = stats.get("visited_dirs", 0) + 1
+        while stack and yielded < limit:
+            if deadline is not None and time.monotonic() > deadline:
+                if stats is not None:
+                    stats["truncated"] = True
+                    stats["stop_reason"] = "deadline"
                 return
+            it = stack[-1]
+            try:
+                entry = next(it)
+            except StopIteration:
+                it.close()
+                stack.pop()
+                continue
+            except OSError:
+                it.close()
+                stack.pop()
+                continue
+            if entry.name.startswith(".") or entry.is_symlink():
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    rel_dir = Path(entry.path).relative_to(Path(root)).as_posix()
+                    if entry.name in skip_dirs or rel_dir in skip_dirs or any(
+                            rel_dir.startswith(str(x).rstrip("/") + "/") for x in skip_dirs):
+                        continue
+                    stack.append(os.scandir(entry.path))
+                    if stats is not None:
+                        stats["visited_dirs"] = stats.get("visited_dirs", 0) + 1
+                elif entry.is_file(follow_symlinks=False):
+                    yield Path(entry.path)
+                    yielded += 1
+            except OSError:
+                continue
+    finally:
+        for it in reversed(stack):
+            try:
+                it.close()
+            except OSError:
+                pass
 
 
 def _scan_rootfs_deep_links(root_dir: Path, model_basenames: list[str]) -> dict:
@@ -153,93 +193,91 @@ def _scan_rootfs_deep_links(root_dir: Path, model_basenames: list[str]) -> dict:
     discovered_models: list[Path] = []
 
     walked = 0
-    for dirpath, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False, onerror=lambda e: None):
+    walk_stats = {}
+    for fp in _bounded_files(root_dir, MAX_ROOTFS_SCAN_FILES,
+                             skip_dirs=("proc", "sys", "dev", "usr/share"),
+                             deadline=deadline, stats=walk_stats):
         if time.monotonic() > deadline:
             truncated, stop_reason = True, "deadline"
             break
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in ("proc", "sys", "dev", "usr/share"))
-        for fn in sorted(filenames):
-            if time.monotonic() > deadline:
-                truncated, stop_reason = True, "deadline"
-                break
-            if walked >= MAX_ROOTFS_SCAN_FILES:
-                truncated, stop_reason = True, "file_budget"
-                break
-            fp = Path(dirpath) / fn
-            try:
-                if fp.is_symlink() or not fp.is_file():
+        try:
+            sz = fp.stat().st_size
+            rel = fp.relative_to(root_dir).as_posix()
+        except OSError:
+            continue
+        walked += 1
+        visited_files += 1
+        fn = fp.name
+        ext = fp.suffix.lower()
+        if ext == ".dtb" and len(dtb_files) < 4:
+            dtb_files.append(fp)
+            continue
+        if ext in _MODEL_EXTS:
+            if len(discovered_models) < MAX_AUTO_MODELS:
+                discovered_models.append(fp)
+            continue
+        if sz < 32 or any(fn.startswith(p) for p in _SKIP_ELF_PREFIXES) or fn == "busybox":
+            continue
+
+        is_script = ext in (".py", ".sh", ".lua", ".conf", ".json", ".yaml", ".yml", ".ini", ".service")
+        max_rd = MAX_SCRIPT_PROBE_BYTES if is_script else MAX_BINARY_PROBE_BYTES
+        if sz > 24 * 1024 * 1024:
+            continue
+        try:
+            with fp.open("rb") as f:
+                head = f.read(64)
+                is_elf = head[:4] == b"\x7fELF"
+                if not is_elf and not is_script:
                     continue
-                sz = fp.stat().st_size
-                rel = fp.relative_to(root_dir).as_posix()
-            except OSError:
-                continue
-            walked += 1
-            visited_files += 1
-            ext = fp.suffix.lower()
-            if ext == ".dtb" and len(dtb_files) < 4:
-                dtb_files.append(fp)
-                continue
-            if ext in _MODEL_EXTS:
-                if len(discovered_models) < MAX_AUTO_MODELS:
-                    discovered_models.append(fp)
-                continue
-            if sz < 32 or any(fn.startswith(p) for p in _SKIP_ELF_PREFIXES) or fn == "busybox":
-                continue
+                f.seek(0)
+                blob = f.read(min(sz, max_rd))
+        except OSError:
+            continue
 
-            is_script = ext in (".py", ".sh", ".lua", ".conf", ".json", ".yaml", ".yml", ".ini", ".service")
-            max_rd = MAX_SCRIPT_PROBE_BYTES if is_script else MAX_BINARY_PROBE_BYTES
-            if sz > 24 * 1024 * 1024:
-                continue
-            try:
-                with fp.open("rb") as f:
-                    head = f.read(64)
-                    is_elf = head[:4] == b"\x7fELF"
-                    if not is_elf and not is_script:
-                        continue
-                    f.seek(0)
-                    blob = f.read(min(sz, max_rd))
-            except OSError:
-                continue
+        elf_meta = fwhealth._elf_info(blob) if is_elf else None
+        devs = sorted({m.group(0).decode("ascii", "ignore") for m in _RE_DEV_NODE.finditer(blob)})[:10]
+        runtimes = []
+        for rt_name, sigs in _RUNTIME_SIGS:
+            if any(s in blob for s in sigs):
+                runtimes.append(rt_name)
+        ref_models = [mn for (mn, mb) in model_name_bytes if mb and mb in blob]
+        has_net = any(ns in blob for ns in _NET_SIGS)
+        init_scripts = init_map.get(fn) or []
 
-            elf_meta = fwhealth._elf_info(blob) if is_elf else None
-            devs = sorted({m.group(0).decode("ascii", "ignore") for m in _RE_DEV_NODE.finditer(blob)})[:10]
-            runtimes = []
-            for rt_name, sigs in _RUNTIME_SIGS:
-                if any(s in blob for s in sigs):
-                    runtimes.append(rt_name)
-            ref_models = [mn for (mn, mb) in model_name_bytes if mb and mb in blob]
-            has_net = any(ns in blob for ns in _NET_SIGS)
-            init_scripts = init_map.get(fn) or []
+        if not (devs or runtimes or ref_models or init_scripts):
+            continue
 
-            if not (devs or runtimes or ref_models or init_scripts):
-                continue
+        unhardened = []
+        if elf_meta:
+            if not elf_meta.get("pie"):
+                unhardened.append("No PIE")
+            if not elf_meta.get("canary"):
+                unhardened.append("No Canary")
+            if elf_meta.get("nx") is False:
+                unhardened.append("No NX")
 
-            unhardened = []
-            if elf_meta:
-                if not elf_meta.get("pie"):
-                    unhardened.append("No PIE")
-                if not elf_meta.get("canary"):
-                    unhardened.append("No Canary")
-                if elf_meta.get("nx") is False:
-                    unhardened.append("No NX")
+        b_entry = {
+            "name": fn,
+            "rel": rel,
+            "path": str(fp),
+            "kind": "ELF" if is_elf else "Script",
+            "arch": (elf_meta or {}).get("arch") or ("Script" if is_script else ""),
+            "size_label": _fmt_bytes(sz),
+            "unhardened": unhardened,
+            "init_scripts": init_scripts,
+            "dev_nodes": devs,
+            "runtimes": runtimes,
+            "models": ref_models,
+            "network_facing": has_net,
+        }
+        binaries.append(b_entry)
+        for mn in ref_models:
+            consumers_by_model.setdefault(mn, []).append(b_entry)
 
-            b_entry = {
-                "name": fn,
-                "rel": rel,
-                "path": str(fp),
-                "kind": "ELF" if is_elf else "Script",
-                "arch": (elf_meta or {}).get("arch") or ("Script" if is_script else ""),
-                "size_label": _fmt_bytes(sz),
-                "unhardened": unhardened,
-                "init_scripts": init_scripts,
-                "dev_nodes": devs,
-                "runtimes": runtimes,
-                "models": ref_models,
-                "network_facing": has_net,
-            }
-            binaries.append(b_entry)
-            for mn in ref_models:
-                consumers_by_model.setdefault(mn, []).append(b_entry)
+    if walk_stats.get("truncated"):
+        truncated, stop_reason = True, walk_stats.get("stop_reason") or "deadline"
+    elif walked >= MAX_ROOTFS_SCAN_FILES:
+        truncated, stop_reason = True, "file_budget"
 
     return {
         "binaries": binaries[:40],
@@ -274,17 +312,14 @@ def _collect_model_paths(explicit_models: list[str], root_dir: Path | None, acti
     if active_model_path:
         _push(active_model_path)
     if root_dir and root_dir.is_dir():
-        walked = 0
-        for dirpath, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False, onerror=lambda e: None):
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in ("proc", "sys", "dev"))
-            for fn in sorted(filenames):
-                walked += 1
-                if walked > MAX_ROOTFS_SCAN_FILES or len(out) >= MAX_AUTO_MODELS:
-                    break
-                if Path(fn).suffix.lower() in _MODEL_EXTS:
-                    _push(Path(dirpath) / fn)
-            if walked > MAX_ROOTFS_SCAN_FILES or len(out) >= MAX_AUTO_MODELS:
+        scan_deadline = time.monotonic() + MAX_ROOTFS_SCAN_SECONDS
+        for fp in _bounded_files(
+                root_dir, MAX_ROOTFS_SCAN_FILES,
+                skip_dirs=("proc", "sys", "dev"), deadline=scan_deadline):
+            if len(out) >= MAX_AUTO_MODELS or time.monotonic() > scan_deadline:
                 break
+            if fp.suffix.lower() in _MODEL_EXTS:
+                _push(fp)
     return out
 
 
