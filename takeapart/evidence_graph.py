@@ -90,6 +90,47 @@ def _safe_confidence(value, default=0.68) -> float:
     return round(max(0.0, min(1.0, number)), 3)
 
 
+_PROVENANCE_ALIASES = {
+    "observed": "observed", "direct": "observed", "measured": "observed",
+    "locator": "observed", "observed_locator": "observed",
+    "provider": "provider", "parsed": "provider", "declared": "provider",
+    "imported": "provider", "parser": "provider",
+    "inferred": "inferred", "derived": "inferred", "heuristic": "inferred",
+    "linked": "inferred", "related": "inferred",
+    "unknown": "unknown", "unresolved": "unknown", "unsupported": "unknown",
+    "partial": "unknown",
+}
+
+
+def _provenance(value=None, *, confidence=None, default="inferred") -> str:
+    """Normalize untrusted provenance labels to four reviewable categories."""
+    raw = str(value or "").strip()
+    key = raw.casefold().replace("-", "_").replace(" ", "_")
+    if not key:
+        try:
+            if confidence is not None and float(confidence) < 0.4:
+                return "unknown"
+        except (TypeError, ValueError, OverflowError):
+            pass
+        return default if default in {"observed", "provider", "inferred", "unknown"} else "inferred"
+    if key in _PROVENANCE_ALIASES:
+        return _PROVENANCE_ALIASES[key]
+    return "unknown"
+
+
+def _edge_provenance(relation, explicit=None, confidence=None) -> str:
+    if explicit:
+        return _provenance(explicit, confidence=confidence, default="inferred")
+    rel = str(relation or "").strip().casefold()
+    if rel.endswith("unknown") or rel in {"cfg_dataflow_unknown", "cfg_unknown"}:
+        return "unknown"
+    if rel.startswith("cfg_") or rel in {"contains", "contains_partition", "routes", "declares"}:
+        return "observed"
+    if rel in {"mmio_xref", "references", "contains_function"}:
+        return "provider"
+    return "inferred"
+
+
 def build(report: dict) -> dict:
     """从 pipeline report 生成 bounded graph，并回填 hops/locations 的 evidence_id。"""
     if not isinstance(report, dict):
@@ -98,7 +139,7 @@ def build(report: dict) -> dict:
     nodes: dict[str, dict] = {}
     edges: dict[tuple[str, str, str], dict] = {}
 
-    def add_node(layer, path, label, *, confidence=None, extra=None):
+    def add_node(layer, path, label, *, confidence=None, extra=None, provenance=None):
         label = str(label or "").strip()[:400]
         path = str(path or "").strip()[:1024]
         layer = str(layer or "unknown").strip()[:64] or "unknown"
@@ -107,6 +148,15 @@ def build(report: dict) -> dict:
         eid = _node_id(layer, path, label)
         if eid not in nodes and len(nodes) < MAX_NODES:
             addr = _ADDR_RE.search(label)
+            extra_map = extra if isinstance(extra, dict) else {}
+            node_provenance = _provenance(
+                provenance if provenance is not None else (
+                    extra_map.get("provenance") or extra_map.get("evidence_type")
+                    or extra_map.get("source_kind")
+                ),
+                confidence=confidence,
+                default="inferred",
+            )
             nodes[eid] = {
                 "evidence_id": eid,
                 "layer": layer,
@@ -116,6 +166,7 @@ def build(report: dict) -> dict:
                 "address": addr.group(0) if addr else "",
                 "confidence": _safe_confidence(confidence),
                 "confidence_basis": "direct locator" if _safe_confidence(confidence) >= 0.8 else "derived link",
+                "provenance": node_provenance,
             }
             if isinstance(extra, dict):
                 # Keep locator metadata alongside the opaque id.  These fields
@@ -147,7 +198,7 @@ def build(report: dict) -> dict:
                     nodes[eid][key] = value
         return eid if eid in nodes else ""
 
-    def add_edge(source, target, relation, *, confidence=None, chain_id=""):
+    def add_edge(source, target, relation, *, confidence=None, chain_id="", provenance=None):
         if not source or not target or source == target or len(edges) >= MAX_EDGES:
             return
         relation = str(relation or "related").strip()[:120] or "related"
@@ -163,6 +214,7 @@ def build(report: dict) -> dict:
             "target": target,
             "relation": relation,
             "confidence": _safe_confidence(confidence),
+            "provenance": _edge_provenance(relation, provenance, confidence),
         }
         if chain_id:
             edges[key]["chain_id"] = str(chain_id)[:120]
@@ -188,7 +240,7 @@ def build(report: dict) -> dict:
         _path = _stage.get("path") or _stage.get("firmware_path") or _stage.get("static_path") or ""
         _label = _stage.get("name") or _stage.get("title") or _reserved_labels[_stage_name]
         add_node(_stage_name, _path, f"{_reserved_labels[_stage_name]}: {_label}",
-                 confidence=0.95, extra={"stage": _stage_name})
+                 confidence=0.95, extra={"stage": _stage_name}, provenance="provider")
     _reserved_fw = reserved_stages.get("firmware")
     if isinstance(_reserved_fw, dict):
         _fw_path = _reserved_fw.get("firmware_path") or _reserved_fw.get("static_path") or ""
@@ -206,6 +258,7 @@ def build(report: dict) -> dict:
                 f"分区 {_name} @ 0x{max(0, _offset):x}", confidence=0.94,
                 extra={"partition": _name, "offset": max(0, _offset),
                        "size": max(0, _size), "format": _part.get("format") or ""},
+                provenance="provider",
             )
 
     for chain in _bounded_rows(report.get("chains"), 80):
@@ -220,7 +273,12 @@ def build(report: dict) -> dict:
             action = hop.get("action") if isinstance(hop.get("action"), dict) else {}
             path = action.get("path") or hop.get("path") or ""
             label = hop.get("label") or hop.get("detail") or layer
-            eid = add_node(layer, path, label, confidence=_confidence(hop, index), extra=hop)
+            hop_confidence = _confidence(hop, index)
+            hop_provenance = hop.get("provenance") or hop.get("evidence_type")
+            if not hop_provenance:
+                hop_provenance = "observed" if action else "inferred"
+            eid = add_node(layer, path, label, confidence=hop_confidence, extra=hop,
+                           provenance=hop_provenance)
             if not eid:
                 continue
             hop["evidence_id"] = eid
@@ -235,7 +293,8 @@ def build(report: dict) -> dict:
             if not isinstance(loc, dict):
                 continue
             eid = add_node(loc.get("layer") or "unknown", loc.get("path") or "",
-                           loc.get("label") or loc.get("path") or "evidence", confidence=0.82)
+                           loc.get("label") or loc.get("path") or "evidence", confidence=0.82,
+                           extra=loc, provenance=loc.get("provenance") or "provider")
             if eid:
                 loc["evidence_id"] = eid
 
@@ -258,7 +317,7 @@ def build(report: dict) -> dict:
         label = stage.get("name") or stage.get("title") or stage_labels[stage_name]
         stage_nodes[stage_name] = add_node(
             stage_name, path, f"{stage_labels[stage_name]}: {label}",
-            confidence=0.95, extra={"stage": stage_name},
+            confidence=0.95, extra={"stage": stage_name}, provenance="provider",
         )
 
     hw = stages.get("hardware") if isinstance(stages.get("hardware"), dict) else {}
@@ -463,12 +522,14 @@ def build(report: dict) -> dict:
                 confidence=0.28, extra={"address": address, "stage": "dataflow",
                                        "register": register,
                                        "source_evidence_id": str(item.get("evidence_id") or "")[:80]},
+                provenance="unknown",
             )
             add_edge(target_block, unknown_flow, "cfg_dataflow_unknown", confidence=0.28)
         if not anchor.get("decoder_available") and fid:
             reason = str(anchor.get("reason") or "自研解码器不可用")[:120]
             unknown = add_node("firmware", static_path, f"CFG 未解析 {ea_text}: {reason}",
-                               confidence=0.35, extra={"address": ea_text, "stage": "cfg"})
+                               confidence=0.35, extra={"address": ea_text, "stage": "cfg"},
+                               provenance="unknown")
             add_edge(fid, unknown, "cfg_unknown", confidence=0.35)
 
     model_stage = stages.get("models") if isinstance(stages.get("models"), dict) else {}
@@ -476,12 +537,14 @@ def build(report: dict) -> dict:
         if not isinstance(model, dict):
             continue
         mid = add_node("models", model.get("path") or "", model.get("name") or model.get("format") or "model",
-                       confidence=0.9, extra={"format": model.get("format") or ""})
+                       confidence=0.9, extra={"format": model.get("format") or ""},
+                       provenance="provider")
         add_edge(stage_nodes.get("models", ""), mid, "contains")
 
     graph = {
         "version": 1,
         "id_scheme": "sha256(layer|normalized_full_source|label)[:16]",
+        "provenance_schema": ["observed", "provider", "inferred", "unknown"],
         "nodes": list(nodes.values()),
         "edges": list(edges.values()),
         "truncated": len(nodes) >= MAX_NODES or len(edges) >= MAX_EDGES,
@@ -495,4 +558,142 @@ def attach(report: dict) -> dict:
         return report
     report["evidence_graph"] = build(report)
     return report
+
+
+_DIFF_NODE_FIELDS = (
+    "evidence_id", "layer", "source_path", "source_name", "label", "address",
+    "confidence", "confidence_basis", "provenance", "offset", "partition",
+    "designator", "net", "node", "base", "peripheral", "register", "format",
+    "size", "stage", "status", "source_evidence_id",
+)
+_DIFF_EDGE_FIELDS = ("source", "target", "relation", "confidence", "provenance", "chain_id")
+
+
+def _diff_scalar(value, *, limit=1024):
+    """Return a bounded JSON scalar for a diff payload."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return max(-(1 << 64), min(value, (1 << 64) - 1))
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return value.replace("\x00", "")[:limit]
+    return None
+
+
+def _diff_record(item, fields):
+    if not isinstance(item, dict):
+        return {}
+    record = {}
+    for field in fields:
+        if field not in item:
+            continue
+        value = _diff_scalar(item.get(field))
+        if value is not None and value != "":
+            record[field] = value
+    return record
+
+
+def _diff_graph_payload(value):
+    """Accept a graph or report and return a bounded graph-shaped mapping."""
+    if not isinstance(value, dict):
+        return {}
+    graph = value.get("evidence_graph")
+    return graph if isinstance(graph, dict) else value
+
+
+def _index_diff_rows(graph, field, key_fn, cap):
+    indexed = {}
+    for row in _bounded_rows(graph.get(field), cap):
+        if not isinstance(row, dict):
+            continue
+        key = key_fn(row)
+        if not key or key in indexed:
+            continue
+        indexed[key] = row
+    return indexed
+
+
+def diff(left, right, *, max_items=256):
+    """Compare two bounded evidence graphs without reading source files.
+
+    ``left`` and ``right`` may be graph payloads or full pipeline reports.  The
+    result contains only selected scalar locator fields, so hostile reports
+    cannot make a version comparison duplicate arbitrary nested data.  Nodes
+    and edges are matched by their stable IDs and endpoints respectively.
+    """
+    try:
+        cap = max(1, min(int(max_items), 1000))
+    except (TypeError, ValueError, OverflowError):
+        cap = 256
+    left_graph = _diff_graph_payload(left)
+    right_graph = _diff_graph_payload(right)
+    left_nodes = _index_diff_rows(left_graph, "nodes", lambda row: str(row.get("evidence_id") or "")[:160], MAX_NODES)
+    right_nodes = _index_diff_rows(right_graph, "nodes", lambda row: str(row.get("evidence_id") or "")[:160], MAX_NODES)
+
+    def edge_key(row):
+        source = str(row.get("source") or "")[:160]
+        target = str(row.get("target") or "")[:160]
+        relation = str(row.get("relation") or "related")[:120]
+        return "|".join((source, target, relation)) if source and target else ""
+
+    left_edges = _index_diff_rows(left_graph, "edges", edge_key, MAX_EDGES)
+    right_edges = _index_diff_rows(right_graph, "edges", edge_key, MAX_EDGES)
+
+    def compare_rows(before, after, fields):
+        before_record = _diff_record(before, fields)
+        after_record = _diff_record(after, fields)
+        changed = [field for field in fields
+                   if before_record.get(field) != after_record.get(field)
+                   and (field in before_record or field in after_record)]
+        return before_record, after_record, changed
+
+    result = {
+        "version": 1,
+        "left_version": _diff_scalar(left_graph.get("version"), limit=32),
+        "right_version": _diff_scalar(right_graph.get("version"), limit=32),
+        "nodes": {"added": [], "removed": [], "changed": []},
+        "edges": {"added": [], "removed": [], "changed": []},
+        "summary": {"nodes_added": 0, "nodes_removed": 0, "nodes_changed": 0,
+                    "edges_added": 0, "edges_removed": 0, "edges_changed": 0},
+        "truncated": False,
+    }
+
+    def append(bucket, item):
+        if sum(len(rows) for section in result["nodes"].values() for rows in [section]) + \
+                sum(len(rows) for section in result["edges"].values() for rows in [section]) >= cap:
+            result["truncated"] = True
+            return
+        bucket.append(item)
+
+    for key in sorted(set(right_nodes) - set(left_nodes)):
+        append(result["nodes"]["added"], _diff_record(right_nodes[key], _DIFF_NODE_FIELDS))
+    for key in sorted(set(left_nodes) - set(right_nodes)):
+        append(result["nodes"]["removed"], _diff_record(left_nodes[key], _DIFF_NODE_FIELDS))
+    for key in sorted(set(left_nodes) & set(right_nodes)):
+        before, after, changed = compare_rows(left_nodes[key], right_nodes[key], _DIFF_NODE_FIELDS)
+        if changed:
+            append(result["nodes"]["changed"], {"evidence_id": key, "fields": changed,
+                                                  "before": before, "after": after})
+
+    for key in sorted(set(right_edges) - set(left_edges)):
+        append(result["edges"]["added"], _diff_record(right_edges[key], _DIFF_EDGE_FIELDS))
+    for key in sorted(set(left_edges) - set(right_edges)):
+        append(result["edges"]["removed"], _diff_record(left_edges[key], _DIFF_EDGE_FIELDS))
+    for key in sorted(set(left_edges) & set(right_edges)):
+        before, after, changed = compare_rows(left_edges[key], right_edges[key], _DIFF_EDGE_FIELDS)
+        if changed:
+            append(result["edges"]["changed"], {"edge_key": key[:420], "fields": changed,
+                                                  "before": before, "after": after})
+
+    result["summary"] = {
+        "nodes_added": len(result["nodes"]["added"]),
+        "nodes_removed": len(result["nodes"]["removed"]),
+        "nodes_changed": len(result["nodes"]["changed"]),
+        "edges_added": len(result["edges"]["added"]),
+        "edges_removed": len(result["edges"]["removed"]),
+        "edges_changed": len(result["edges"]["changed"]),
+    }
+    return result
 

@@ -12,6 +12,7 @@
 """
 
 import copy
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -333,6 +334,167 @@ def _wrap_tool_content(name, text):
     safe_name = re.sub(r"[^A-Za-z0-9_]", "", name or "")[:40]
     body = re.sub(r"<(/?)tool_result", r"&lt;\1tool_result", str(text or ""), flags=re.I)
     return f'<tool_result name="{safe_name}">\n{body}\n</tool_result>'
+
+
+# Tool responses consumed by the assistant share a small, bounded evidence
+# contract.  Keeping this at the agent boundary means older providers and
+# parser implementations can continue returning their native payloads while
+# the model always receives a reviewable locator list.
+_EVIDENCE_CONTRACT_TOOLS = frozenset({
+    "recon", "decompile", "disasm", "pseudo", "xrefs", "relations",
+    "reverse_graph", "cfg", "native_scan", "fw_scan", "fw_deep",
+    "fw_health", "fw_diff", "hw_info", "hw_components", "hw_nets",
+    "hw_query", "hw_locate", "hw_audit", "hwmap_info", "cross_analyze",
+    "hw_threat", "full_chain_audit", "model_info", "model_tensors",
+    "model_security", "model_strings", "model_hex", "hw_layers", "hw_debug",
+})
+_EVIDENCE_CONTRACT_MAX = 64
+_EVIDENCE_PROVENANCE = {
+    "observed": "observed", "direct": "observed", "measured": "observed",
+    "provider": "provider", "parsed": "provider", "declared": "provider",
+    "inferred": "inferred", "derived": "inferred", "heuristic": "inferred",
+    "unknown": "unknown", "unresolved": "unknown", "unsupported": "unknown",
+}
+
+
+def _contract_provenance(value, *, confidence=None, unknown_reason=""):
+    raw = str(value or "").strip().casefold().replace("-", "_").replace(" ", "_")
+    if raw in _EVIDENCE_PROVENANCE:
+        result = _EVIDENCE_PROVENANCE[raw]
+    elif raw:
+        result = "unknown"
+    else:
+        result = "unknown" if unknown_reason else "inferred"
+    try:
+        if confidence is not None and float(confidence) < 0.4:
+            result = "unknown"
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return result
+
+
+def _evidence_contract_id(tool, source, locator, kind):
+    material = "|".join((str(tool or ""), str(source or ""),
+                          str(locator or ""), str(kind or "")))
+    return "tool-ev-" + hashlib.sha256(material.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _attach_evidence_contract(name, data, args=None, meta=None):
+    """Add bounded, structured locators to a read-only tool result.
+
+    The fields are deliberately scalar and JSON-safe.  Existing graph
+    ``evidence_id`` values are preserved, while tools without a graph still
+    expose a deterministic ID, source, address/offset when available, and an
+    explicit unknown reason when the provider could not locate one.
+    """
+    if name not in _EVIDENCE_CONTRACT_TOOLS or not isinstance(data, dict):
+        return data
+    if isinstance(data.get("evidence_refs"), list):
+        return data
+    args = args if isinstance(args, dict) else {}
+    meta = meta if isinstance(meta, dict) else {}
+    refs = []
+    truncated = False
+
+    def add(*, source="", address=None, offset=None, confidence=None,
+            evidence_id="", kind="result", provenance="provider",
+            unknown_reason=""):
+        nonlocal truncated
+        if len(refs) >= _EVIDENCE_CONTRACT_MAX:
+            truncated = True
+            return
+        source = str(source or "")[:1024]
+        locator = address if address not in (None, "") else offset
+        if locator in (None, ""):
+            locator = kind
+        try:
+            conf = float(confidence)
+            if not (0 <= conf <= 1):
+                raise ValueError
+            confidence_value = round(conf, 3)
+        except (TypeError, ValueError, OverflowError):
+            confidence_value = 0.0 if unknown_reason else 0.68
+        try:
+            if address not in (None, ""):
+                address_value = int(address, 0) if isinstance(address, str) else int(address)
+            else:
+                address_value = None
+        except (TypeError, ValueError, OverflowError):
+            address_value = str(address)[:128] if address not in (None, "") else None
+        try:
+            offset_value = int(offset, 0) if isinstance(offset, str) else (int(offset) if offset is not None else None)
+        except (TypeError, ValueError, OverflowError):
+            offset_value = None
+        eid = str(evidence_id or "")[:96] or _evidence_contract_id(name, source, locator, kind)
+        refs.append({
+            "evidence_id": eid,
+            "source": source,
+            "address": (hex(address_value) if isinstance(address_value, int) else address_value),
+            "offset": offset_value,
+            "confidence": confidence_value,
+            "provenance": _contract_provenance(
+                provenance, confidence=confidence_value, unknown_reason=unknown_reason),
+            "unknown_reason": str(unknown_reason or "")[:240],
+        })
+
+    default_source = data.get("path") or data.get("file") or meta.get("path") or args.get("path") or ""
+    if name == "reverse_graph":
+        for node in (data.get("nodes") or []):
+            if not isinstance(node, dict):
+                continue
+            add(source=node.get("source_path") or default_source,
+                address=node.get("address"), offset=node.get("offset"),
+                confidence=node.get("confidence"), evidence_id=node.get("evidence_id"),
+                kind=node.get("layer") or "node", provenance=node.get("provenance") or "unknown",
+                unknown_reason="来源未解析" if node.get("provenance") == "unknown" else "")
+    elif name in {"decompile", "disasm", "pseudo"}:
+        add(source=default_source, address=data.get("ea") or data.get("start"),
+            confidence=0.95 if data.get("ea") is not None else 0.68,
+            kind=name, unknown_reason="工具未返回函数地址" if data.get("ea") in (None, "") else "")
+    elif name == "cfg":
+        fn = data.get("function") if isinstance(data.get("function"), dict) else {}
+        add(source=default_source, address=fn.get("ea"), confidence=0.9,
+            kind="cfg", unknown_reason="CFG 未返回入口地址" if not fn.get("ea") else "")
+        if data.get("indirect_jumps") or data.get("unknown_blocks"):
+            add(source=default_source, kind="cfg-unknown", provenance="unknown",
+                unknown_reason="存在无法解析的间接控制流")
+    elif name in {"fw_scan", "fw_deep"}:
+        hits = data.get("hits") or data.get("results") or []
+        for hit in hits:
+            if not isinstance(hit, dict):
+                continue
+            add(source=default_source, offset=hit.get("offset"), confidence=0.9,
+                kind=hit.get("type") or hit.get("kind") or "firmware-hit",
+                unknown_reason="命中未提供偏移" if hit.get("offset") in (None, "") else "")
+        if not refs:
+            add(source=default_source, kind="firmware", unknown_reason="扫描未返回可定位命中")
+    elif name == "fw_diff":
+        for key in ("path_a", "path_b"):
+            add(source=str(args.get(key) or data.get(key) or ""), kind=key,
+                confidence=0.8, unknown_reason="差异项未返回文件偏移")
+    elif name in {"hw_components", "hw_nets", "hw_query", "hw_locate"}:
+        rows = data.get("components") or data.get("nets") or data.get("items") or data.get("matches") or []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            locator = row.get("designator") or row.get("位号") or row.get("网络") or row.get("net") or row.get("name")
+            add(source=default_source, address=row.get("address"), offset=row.get("offset"),
+                confidence=0.82 if locator else 0.55, kind=str(locator or name),
+                unknown_reason="器件/网络未提供稳定定位字段" if not locator else "")
+    elif name == "fw_health":
+        add(source=default_source, kind="rootfs", confidence=0.8,
+            unknown_reason="体检结果未包含原始文件偏移")
+    else:
+        add(source=default_source, kind=name, unknown_reason="工具未返回结构化定位字段")
+    if not refs:
+        add(source=default_source, kind=name, provenance="unknown", unknown_reason="工具未返回可复核证据")
+    data["evidence_refs"] = refs[:_EVIDENCE_CONTRACT_MAX]
+    data["evidence_contract"] = {
+        "version": 1,
+        "fields": ["evidence_id", "source", "address", "offset", "confidence", "provenance", "unknown_reason"],
+        "truncated": truncated,
+    }
+    return data
 
 
 # ---- 需要人工确认的“看似只读”调用：表达式副作用 / 授权目录之外的路径 ----
@@ -1771,6 +1933,11 @@ class AgentManager:
             if not spec:
                 raise RuntimeError(f"未知工具: {name}")
             data = getattr(self, spec["fn"])(prep["args"])
+            # Normalize read-only analysis results at the assistant boundary.
+            # Native tool payloads remain available unchanged alongside the
+            # bounded evidence_refs list.
+            data = _attach_evidence_contract(
+                name, data, prep["args"], getattr(self.static, "meta", None))
             ok = True
             text = json.dumps(data, ensure_ascii=False, indent=1)
         except Exception as e:

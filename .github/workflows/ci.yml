@@ -114,6 +114,9 @@ jobs:
           python tests/smoke_reverse_boundaries.py
           python tests/smoke_redteam_boundaries.py
           python tests/smoke_partition_evidence.py
+          python tests/smoke_evidence_provenance.py
+          python tests/smoke_agent_evidence_contract.py
+          python tests/smoke_evidence_diff.py
 
       - name: Firmware smoke (scanner / unpack / health masking; Ghidra checks auto-skip)
         run: python tests/smoke_firmware.py

@@ -2938,6 +2938,18 @@ const EVIDENCE_LAYER_LABEL = {
   models: "端侧模型",
 };
 
+const EVIDENCE_PROVENANCE_LABEL = {
+  observed: "已观测",
+  provider: "解析器提供",
+  inferred: "推断",
+  unknown: "未知",
+};
+
+function evidenceProvenanceLabel(value) {
+  const key = String(value || "").toLowerCase();
+  return EVIDENCE_PROVENANCE_LABEL[key] || "";
+}
+
 function hwEvidenceNodeLabel(node) {
   const label = String((node && node.label) || node && node.source_name || "证据");
   return label.length > 72 ? label.slice(0, 69) + "…" : label;
@@ -2979,7 +2991,8 @@ function hwEvidenceGraphHtml(pipe) {
     const b = positions.get(String(edge.target));
     const confidence = Number(edge.confidence);
     const opacity = Number.isFinite(confidence) ? Math.max(.2, Math.min(1, confidence)) : .55;
-    return `<line class="evidence-edge" x1="${a.x + 220}" y1="${a.y + 24}" x2="${b.x}" y2="${b.y + 24}" opacity="${opacity.toFixed(2)}"><title>${esc(edge.relation || "related")} · 置信度 ${Number.isFinite(confidence) ? confidence.toFixed(2) : "?"}</title></line>`;
+    const provenance = evidenceProvenanceLabel(edge.provenance);
+    return `<line class="evidence-edge" x1="${a.x + 220}" y1="${a.y + 24}" x2="${b.x}" y2="${b.y + 24}" opacity="${opacity.toFixed(2)}"><title>${esc(edge.relation || "related")} · 置信度 ${Number.isFinite(confidence) ? confidence.toFixed(2) : "?"}${provenance ? ` · ${esc(provenance)}` : ""}</title></line>`;
   }).join("");
   const nodeHtml = visible.map((node) => {
     const pos = positions.get(String(node.evidence_id));
@@ -2987,10 +3000,11 @@ function hwEvidenceGraphHtml(pipe) {
     const low = Number.isFinite(confidence) && confidence < .5 ? " low" : "";
     const rawLayer = String(node.layer || "firmware").toLowerCase();
     const layer = rawLayer === "model" ? "models" : rawLayer;
+    const provenance = evidenceProvenanceLabel(node.provenance);
     return `<button type="button" class="evidence-node ev-layer-${esc(layer)}${low}" data-evidence-node="${esc(node.evidence_id)}" style="left:${(pos.x / 1000 * 100).toFixed(2)}%;top:${pos.y}px;width:22%;" title="${esc(node.label || node.evidence_id)}">
       <span class="evidence-node-layer">${esc(EVIDENCE_LAYER_LABEL[layer] || layer)}</span>
       <span class="evidence-node-label">${esc(hwEvidenceNodeLabel(node))}</span>
-      <span class="evidence-node-id">${esc(node.evidence_id)} · ${Number.isFinite(confidence) ? confidence.toFixed(2) : "?"}</span>
+      <span class="evidence-node-id">${esc(node.evidence_id)} · ${Number.isFinite(confidence) ? confidence.toFixed(2) : "?"}${provenance ? ` · ${esc(provenance)}` : ""}</span>
     </button>`;
   }).join("");
   const hidden = Math.max(0, allNodes.length - visible.length);
@@ -3016,6 +3030,8 @@ function hwEvidenceNodeDetail(node) {
     `evidence_id <code>${esc(node.evidence_id || "")}</code>`,
     `置信度 <span class="chip ${Number.isFinite(confidence) && confidence >= .8 ? "ok" : confidence < .5 ? "err" : "gray"}">${Number.isFinite(confidence) ? confidence.toFixed(3) : "?"}</span> · ${esc(node.confidence_basis || "")}`,
   ];
+  const provenance = evidenceProvenanceLabel(node.provenance);
+  if (provenance) rows.push(`证据来源 <span class="chip ${node.provenance === "unknown" ? "err" : node.provenance === "inferred" ? "busy" : "gray"}">${esc(provenance)}</span>`);
   if (node.source_path) rows.push(`来源 <code>${esc(node.source_path)}</code>`);
   const meta = ["partition", "offset", "size", "designator", "net", "node", "address", "register", "format"]
     .filter((key) => node[key] !== undefined && node[key] !== null && node[key] !== "")

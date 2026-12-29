@@ -21,12 +21,16 @@
 - 直接调试表达式接口复用助手的副作用检查，拒绝赋值、自增减、函数调用和函数指针调用，避免通过 HTTP 入口绕过审批边界。助手批量调用只并行低峰值只读工具，深度固件、模型和全链路任务保持串行。
 - MCP 每服务最多 4 个并发调用，JSON-RPC 出站单行限制为 8 MiB。环境变量覆盖模型或 llama.cpp 下载地址时校验 HTTPS、默认端口、允许主机和每次重定向，降低供应链与 SSRF 风险。
 - P0 证据图已加入有界 RKFW/RKAF/FIT 分区索引，记录分区名、原始偏移和长度，不复制整张升级镜像。
+- 源码运行时数据默认写入 Windows `%LOCALAPPDATA%\\TakeApart\\data`，便携包继续使用随包 `data\\`，也可用绝对路径环境变量 `TAKEAPART_DATA_DIR` 覆盖；固件解包、Ghidra 工程、助手会话和桌面日志共用这一边界。
+- 证据图节点和边增加固定四类来源标签 `observed`、`provider`、`inferred`、`unknown`。新增证据图版本差异比较函数，输出新增、删除、字段变化、摘要计数和截断状态，且不读取源文件。
+- 自研 CFG 对明确的“寄存器立即数写入 → 间接调用/跳转”只生成低置信度 `candidate`，无法解析的目标仍标记为 `unknown`，避免把推测当成确定边。
+- 分析助手的只读固件、硬件、模型、反编译和 CFG 工具统一附加有界 `evidence_refs`，包含 `evidence_id`、来源、地址/偏移、置信度、来源类型和未知原因。
 
 ## 下一步建议
 
 ### P0 软硬联动证据图
 
-当前版本已落地第一阶段。`takeapart/evidence_graph.py` 会从四层 pipeline 的链路 hop、finding location 和 RKFW/RKAF/FIT 分区索引生成有上限的节点/边图，回填稳定 `evidence_id`，并在 Markdown 报告中显示来源路径、地址、偏移和置信度。`takeapart/reverse_core.py` 进一步把静态函数和 `func_rel` 结果整理成有界函数 dossier、调用边、外部 unknown 节点和可复核的入出度，并由 `/api/static/reverse` 与助手的 `reverse_graph` 复用。`takeapart/cfg_core.py`、`/api/static/cfg` 和助手的 `cfg` 已补上独立的指令 IR、基本块、控制流边、寄存器摘要和 reaching-definition 数据流。四层流水线现在会把 MMIO 函数继续接到 CFG 基本块和数据流证据。下一阶段继续把更多原理图网表细节和 Ghidra 函数索引纳入同一图。
+当前版本已落地第一阶段。`takeapart/evidence_graph.py` 会从四层 pipeline 的链路 hop、finding location 和 RKFW/RKAF/FIT 分区索引生成有上限的节点/边图，回填稳定 `evidence_id`，并在 Markdown 报告中显示来源路径、地址、偏移、置信度和来源类型。它还提供两个已构建图之间的有界差异比较。`takeapart/reverse_core.py` 进一步把静态函数和 `func_rel` 结果整理成有界函数 dossier、调用边、外部 unknown 节点和可复核的入出度，并由 `/api/static/reverse` 与助手的 `reverse_graph` 复用。`takeapart/cfg_core.py`、`/api/static/cfg` 和助手的 `cfg` 已补上独立的指令 IR、基本块、控制流边、寄存器摘要、reaching-definition 数据流，以及明确标注的间接控制流候选。四层流水线现在会把 MMIO 函数继续接到 CFG 基本块和数据流证据。下一阶段继续把更多原理图网表细节和 Ghidra 函数索引纳入同一图。
 
 给器件位号、网络、设备树节点、固件分区、函数地址、模型文件分配稳定的内部 ID。报告和助手工具统一返回 `evidence_id`、来源路径、偏移/地址和置信度。这样从板上 SWD 测试点跳到驱动函数时，用户可以复核每一跳，而不是只看到自然语言推断。算法边界和独立实现说明见[逆向核心设计](reverse_core.md)。
 
