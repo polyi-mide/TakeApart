@@ -5,6 +5,7 @@ Altium 公开格式与社区逆向资料自行实现；不依赖 Altium、KiCad 
 """
 
 import csv
+import contextvars
 import io
 import math
 import os
@@ -20,6 +21,33 @@ from . import lifecycle
 MIL_MM = 0.0254
 BMIL_MM = MIL_MM / 10000.0
 SCH_UNIT_MM = 0.254
+MAX_OLE_STREAM_BYTES = 512 * 1024 * 1024
+MAX_OLE_TOTAL_BYTES = 768 * 1024 * 1024
+MAX_OLE_STREAMS = 128
+
+
+class _OleReadBudget:
+    """Per-document byte and stream budget for untrusted OLE containers."""
+    def __init__(self, total=MAX_OLE_TOTAL_BYTES, streams=MAX_OLE_STREAMS):
+        self.total = int(total)
+        self.streams = int(streams)
+        self.used = 0
+        self.count = 0
+
+    def reserve(self, size):
+        size = max(0, int(size))
+        if self.count >= self.streams:
+            raise RuntimeError("OLE 流数量超过安全上限")
+        if self.used + size > self.total:
+            raise RuntimeError("OLE 文档累计读取量超过 768 MiB 安全上限")
+        self.count += 1
+        self.used += size
+
+    def refund(self, size):
+        self.used = max(0, self.used - max(0, int(size)))
+
+
+_OLE_BUDGET = contextvars.ContextVar("takeapart_ole_budget", default=None)
 
 PCB_LAYER_COLORS = {
     1: "#d95f5f", 2: "#b07a4a", 3: "#b07a4a", 4: "#b07a4a", 5: "#b07a4a",
@@ -73,6 +101,37 @@ V9_SYSTEM_LAYERS = {
 
 def _u8(data, off, default=0):
     return data[off] if 0 <= off < len(data) else default
+
+
+def _ole_read(ole, name, limit=MAX_OLE_STREAM_BYTES):
+    """Read one untrusted OLE stream after checking its declared size.
+
+    The vendored OLE reader materializes a stream while opening it, so the
+    metadata check must happen before ``openstream``.  This prevents a crafted
+    ``.SchDoc``/``.PcbDoc`` from requesting an unbounded allocation.
+    """
+    try:
+        declared = int(ole.get_size(name))
+    except Exception as exc:
+        raise RuntimeError(f"无法读取 OLE 流 {name}: {exc}") from exc
+    if declared < 0 or declared > int(limit):
+        raise RuntimeError(f"OLE 流 {name} 超过 {int(limit) // (1024 * 1024)} MiB 安全上限")
+    budget = _OLE_BUDGET.get()
+    if budget is not None:
+        budget.reserve(declared)
+    stream = ole.openstream(name)
+    try:
+        data = stream.read(int(limit) + 1)
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+    if budget is not None and len(data) < declared:
+        budget.refund(declared - len(data))
+    if len(data) > int(limit):
+        raise RuntimeError(f"OLE 流 {name} 超过安全上限")
+    return data
 
 
 def _i16(data, off, default=0):
@@ -369,7 +428,7 @@ def _extract_preview(ole):
     if not ole.exists("Preview"):
         return None
     try:
-        raw = ole.openstream("Preview").read().decode("latin1", "ignore")
+        raw = _ole_read(ole, "Preview", 128 * 1024 * 1024).decode("latin1", "ignore")
     except Exception:
         return None
     vals = {}
@@ -1128,8 +1187,10 @@ class HardwareEngine:
             elif suffix == ".prjpcb":
                 model, preview, svg = self._load_project(p)
             else:
-                ole = OleFileIO(str(p))
+                budget_token = _OLE_BUDGET.set(_OleReadBudget())
+                ole = None
                 try:
+                    ole = OleFileIO(str(p))
                     streams = {"/".join(x) for x in ole.listdir()}
                     if suffix in (".pcbdoc", ".pcblib") or any(s.startswith("Pads6/") or s.startswith("Tracks6/") for s in streams):
                         model = self._load_pcb(p, ole)
@@ -1141,9 +1202,11 @@ class HardwareEngine:
                         raise RuntimeError("这是 OLE 文件，但没有找到 Altium 原理图/PCB 数据流")
                 finally:
                     try:
-                        ole.close()
+                        if ole is not None:
+                            ole.close()
                     except Exception:
                         pass
+                    _OLE_BUDGET.reset(budget_token)
         except RuntimeError:
             raise
         except Exception as e:
@@ -1189,15 +1252,19 @@ class HardwareEngine:
             from .hw_import import load as load_hw_import
             pcb_model, pcb_svg = load_hw_import(Path(key))
         else:
-            ole = OleFileIO(key)
+            budget_token = _OLE_BUDGET.set(_OleReadBudget())
+            ole = None
             try:
+                ole = OleFileIO(key)
                 pcb_model = self._load_pcb(Path(key), ole)
                 pcb_svg = _render_pcb(pcb_model)
             finally:
                 try:
-                    ole.close()
+                    if ole is not None:
+                        ole.close()
                 except Exception:
                     pass
+                _OLE_BUDGET.reset(budget_token)
         # 单块多层大 PCB 的图元与矢量 SVG 可占上百 MB，只保留当前活跃的 1 块 PCB 缓存
         if len(self._pcb_cache) >= 1:
             self._pcb_cache.clear()
@@ -1221,16 +1288,20 @@ class HardwareEngine:
                 self._pcb_locate_cache.clear()
             self._pcb_locate_cache[key] = lite
             return lite
-        ole = OleFileIO(key)
+        budget_token = _OLE_BUDGET.set(_OleReadBudget(total=256 * 1024 * 1024))
+        ole = None
         try:
+            ole = OleFileIO(key)
             nets = self._pcb_nets(ole)
             components = self._pcb_components(ole)
             pads = self._pcb_pads(ole, {}, [])
         finally:
             try:
-                ole.close()
+                if ole is not None:
+                    ole.close()
             except Exception:
                 pass
+            _OLE_BUDGET.reset(budget_token)
         net_names = [n["name"] for n in nets]
         for pad in pads:
             raw = pad.get("net", -1)
@@ -1611,7 +1682,7 @@ class HardwareEngine:
         warnings = []
         board_props = {}
         if ole.exists("Board6/Data"):
-            for props in _len_records(ole.openstream("Board6/Data").read()):
+            for props in _len_records(_ole_read(ole, "Board6/Data")):
                 if props:
                     board_props = props
                     break
@@ -1619,7 +1690,7 @@ class HardwareEngine:
         outline = []
         contours = []
         if ole.exists("BoardRegions/Data"):
-            for typ, body in _type_records(ole.openstream("BoardRegions/Data").read(), {0x0B}):
+            for typ, body in _type_records(_ole_read(ole, "BoardRegions/Data"), {0x0B}):
                 pts, props = _region_points(body)
                 if pts and (props.get("OBJECTKIND") == "BoardRegion" or props.get("ISBOARDCUTOUT") == "TRUE" or not contours):
                     contours.append(pts)
@@ -1755,7 +1826,7 @@ class HardwareEngine:
         if not ole.exists("Tracks6/Data"):
             return []
         out = []
-        for typ, body in _type_records(ole.openstream("Tracks6/Data").read(), {0x04}):
+        for typ, body in _type_records(_ole_read(ole, "Tracks6/Data"), {0x04}):
             if len(body) < 33:
                 continue
             out.append({
@@ -1771,7 +1842,7 @@ class HardwareEngine:
         if not ole.exists("Vias6/Data"):
             return []
         out = []
-        for typ, body in _type_records(ole.openstream("Vias6/Data").read(), {0x03}):
+        for typ, body in _type_records(_ole_read(ole, "Vias6/Data"), {0x03}):
             if len(body) < 29:
                 continue
             out.append({
@@ -1786,7 +1857,7 @@ class HardwareEngine:
         if not ole.exists("Arcs6/Data"):
             return []
         out = []
-        for typ, body in _type_records(ole.openstream("Arcs6/Data").read(), {0x01}):
+        for typ, body in _type_records(_ole_read(ole, "Arcs6/Data"), {0x01}):
             if len(body) < 45:
                 continue
             out.append({
@@ -1802,7 +1873,7 @@ class HardwareEngine:
         if not ole.exists("Fills6/Data"):
             return []
         out = []
-        for typ, body in _type_records(ole.openstream("Fills6/Data").read(), {0x06}):
+        for typ, body in _type_records(_ole_read(ole, "Fills6/Data"), {0x06}):
             if len(body) < 37:
                 continue
             out.append({
@@ -1816,7 +1887,7 @@ class HardwareEngine:
     def _pcb_pads(self, ole, board_props, warnings):
         if not ole.exists("Pads6/Data"):
             return []
-        data = ole.openstream("Pads6/Data").read()
+        data = _ole_read(ole, "Pads6/Data")
         out = []
         pos = 0
         guard = 0
@@ -1868,7 +1939,7 @@ class HardwareEngine:
         if not ole.exists("Regions6/Data"):
             return []
         out = []
-        for typ, body in _type_records(ole.openstream("Regions6/Data").read(), {0x0B}):
+        for typ, body in _type_records(_ole_read(ole, "Regions6/Data"), {0x0B}):
             pts, props = _region_points(body)
             if not pts:
                 continue
@@ -1884,7 +1955,7 @@ class HardwareEngine:
     def _pcb_texts(self, ole, warnings):
         if not ole.exists("Texts6/Data"):
             return []
-        data = ole.openstream("Texts6/Data").read()
+        data = _ole_read(ole, "Texts6/Data")
         out = []
         pos = 0
         guard = 0
@@ -1922,7 +1993,7 @@ class HardwareEngine:
         if not ole.exists("Polygons6/Data"):
             return []
         out = []
-        for props in _len_records(ole.openstream("Polygons6/Data").read()):
+        for props in _len_records(_ole_read(ole, "Polygons6/Data")):
             pts = _polygon_points(props)
             if not pts:
                 continue
@@ -1937,7 +2008,7 @@ class HardwareEngine:
     def _pcb_nets(self, ole):
         out = []
         if ole.exists("Nets6/Data"):
-            for props in _len_records(ole.openstream("Nets6/Data").read()):
+            for props in _len_records(_ole_read(ole, "Nets6/Data")):
                 name = props.get("NAME", "")
                 if name:
                     out.append({"name": name})
@@ -1947,7 +2018,7 @@ class HardwareEngine:
         out = []
         if not ole.exists("Components6/Data"):
             return out
-        for idx, props in enumerate(_len_records(ole.openstream("Components6/Data").read())):
+        for idx, props in enumerate(_len_records(_ole_read(ole, "Components6/Data"))):
             des = props.get("SOURCEDESIGNATOR") or props.get("DESIGNATOR") or ""
             out.append({
                 "index": idx,
@@ -3027,7 +3098,7 @@ def _sch_tree(ole):
     """读取 SchDoc 的 FileHeader/Additional，按 OWNERINDEX 还原对象树。"""
     records = []
     try:
-        records = list(_sch_records(ole.openstream("FileHeader")))
+        records = list(_sch_records(io.BytesIO(_ole_read(ole, "FileHeader"))))
     except Exception:
         records = []
     if not records:
@@ -3052,7 +3123,7 @@ def _sch_tree(ole):
     if ole.exists("Additional"):
         try:
             add = []
-            for k, (typ, payload) in enumerate(_sch_records(ole.openstream("Additional"))):
+            for k, (typ, payload) in enumerate(_sch_records(io.BytesIO(_ole_read(ole, "Additional")))):
                 if k == 0:
                     pr0 = _sch_props(payload)
                     if "RECORD" not in pr0:
@@ -3526,4 +3597,12 @@ def _load_project_impl(path):
     return model, None, "".join(parts)
 
 
-HardwareEngine._load_project = lambda self, path: _load_project_impl(path)
+def _load_project_scoped(self, path):
+    token = _OLE_BUDGET.set(_OleReadBudget())
+    try:
+        return _load_project_impl(path)
+    finally:
+        _OLE_BUDGET.reset(token)
+
+
+HardwareEngine._load_project = _load_project_scoped

@@ -28,6 +28,8 @@ TakeApart 假设操作系统、当前用户、安装目录和选用的调试工�
 
 使用远程模型时，提问、路径、字符串、反编译结果和工具输出可能发送到服务提供方。只允许本机处理的数据应使用离线功能，并核查模型端点、命令行工具和 MCP 服务的实际去向。工具的只读标记无法保证第三方服务的行为。
 
+助手 HTTP 客户端会拒绝回环以外的私网、链路本地、保留地址、云元数据地址和常见内部域名，也会拒绝 URL 中内嵌用户名或密码。公网服务仍需用户自行确认域名、证书、服务商的留存和合规要求。模型响应有 32 MiB 上限，请求有总时限。模型试跑只允许已探测的 llama.cpp / Ollama runner，输入文件必须与模型同目录或位于项目 `data/`，运行器使用临时工作目录、受限环境和有界输出。
+
 ## 固件解密与明文留存
 
 裸 UBIFS 镜像使用 fscrypt v2 默认策略（AES-256-XTS / CBC-CTS）时，可在项目根目录运行以下命令。请将示例路径替换为实际路径。
@@ -41,7 +43,7 @@ TakeApart 假设操作系统、当前用户、安装目录和选用的调试工�
 ## 数据留存与分发
 
 - Windows 上的 API 密钥使用 DPAPI 保护。更换用户或电脑后可能需要重新填写。对话、报告和工程路径仍需单独保护。
-- `data/agent_sessions/` 默认保留最近 20 份自动保存的对话，可能包含工具输出。可用“清除历史记录”删除。导出的 `data/reports/`、解包结果和另存的副本需要单独管理。
+- `data/agent_sessions/` 默认保留最近 20 份自动保存的对话，可能包含工具输出。自动保存和“导出对话”都会先脱敏常见密钥、令牌、PEM 和长十六进制材料，但仍应按敏感资料管理。可用“清除历史记录”删除。导出的 `data/reports/`、解包结果和另存的副本需要单独管理。
 - 发布前检查包内配置、日志和样本。[Ghidra 下载脚本](../scripts/fetch-ghidra.ps1)包含版本和校验值。遇到校验失败先查明来源。固件体检返回 `truncated=true` 时，报告只覆盖部分文件。
 
 ## English
@@ -66,6 +68,7 @@ Responses use `no-store` and a content security policy restricts script sources.
 - Assignments, increments, decrements and function calls in `dbg_eval` can change state. Approval checks cannot sandbox the target.
 - The project, `data/` and current target directory are in the default read scope. Approving another file covers that file. Approving a directory extends access to its contents. Protect sensitive files such as `config.json` and `session.token`.
 - Firmware checks mask credentials by default. Approving `fw_health` with `reveal=true` may put plaintext in the model context. Remote providers may receive prompts, paths, strings, decompiled code and tool results. For local-only work, verify the actual model endpoints, CLI tools and MCP services before use.
+- The assistant HTTP client rejects non-loopback private, link-local, reserved and cloud-metadata destinations, along with common internal names and credentials embedded in URLs. Public endpoints still require your review of the domain, certificate, provider retention and compliance. Responses are capped at 32 MiB and each request has a total deadline. Model test runs accept only detected llama.cpp / Ollama runners, keep the input beside the model or under project `data/`, and use a temporary working directory, restricted environment and bounded output.
 
 ### Firmware decryption and plaintext
 
@@ -73,6 +76,6 @@ For a raw UBIFS image using the default fscrypt v2 policy (AES-256-XTS / CBC-CTS
 
 ### Retention and distribution
 
-Windows protects API keys with DPAPI. Changing accounts or machines may require re-entry. Protect project paths, transcripts and reports separately. The latest 20 autosaved chats in `data/agent_sessions/` may contain tool output. Use **清除历史记录** to clear them. Manage exported files under `data/reports/`, extracted firmware and copies separately.
+Windows protects API keys with DPAPI. Changing accounts or machines may require re-entry. Protect project paths, transcripts and reports separately. The latest 20 autosaved chats in `data/agent_sessions/` may contain tool output. Autosave and **导出对话** redact common keys, tokens, PEM blocks and long hexadecimal material, but still treat the files as sensitive. Use **清除历史记录** to clear them. Manage exported files under `data/reports/`, extracted firmware and copies separately.
 
 Inspect packages for logs, settings and samples before sharing. Check the pinned versions and hashes in the [Ghidra download script](../scripts/fetch-ghidra.ps1) if verification fails. A firmware health result with `truncated=true` covers only part of the tree.

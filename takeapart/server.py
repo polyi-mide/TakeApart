@@ -9,6 +9,7 @@ import re
 import shutil
 import string
 import subprocess
+import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -914,6 +915,69 @@ def health():
     }
 
 
+def _resource_snapshot():
+    snap = lifecycle.process_tree_memory()
+    rows = list(snap.get("children") or [])
+    groups = {"ghidra": 0, "gdb": 0, "model": 0, "mcp": 0, "unknown": 0}
+    for row in rows:
+        name = str(row.get("name") or "").lower()
+        # Names are best-effort.  Keep inaccessible processes in unknown so the
+        # UI never presents an unverified type as an actual Ghidra/GDB process.
+        if any(x in name for x in ("java", "ghidra")):
+            key = "ghidra"
+        elif any(x in name for x in ("gdb", "qemu")):
+            key = "gdb"
+        elif any(x in name for x in ("llama", "python", "model")):
+            key = "model"
+        elif any(x in name for x in ("node", "npm", "npx")):
+            key = "mcp"
+        else:
+            key = "unknown"
+        groups[key] += int(row.get("rss") or 0)
+    return {
+        "pid": snap.get("pid"),
+        "rss": snap.get("rss", 0),
+        "total_rss": snap.get("total_rss", 0),
+        "children": len(rows),
+        "groups": groups,
+        "static_open": bool(static.meta),
+        "static_busy": bool(static.busy()),
+        "debug_active": bool(gdb.active),
+        "probe_active": bool(bridge.proc and bridge.proc.poll() is None),
+        "model_running": bool(agent.local.status().get("running")),
+    }
+
+
+@app.get("/api/resources")
+def resources():
+    """Return bounded local process-memory telemetry for the status bar."""
+    return _resource_snapshot()
+
+
+@app.post("/api/resources/release")
+def resources_release():
+    """Release idle Python caches without closing an active analysis session."""
+    before = _resource_snapshot()
+    clear_firmware_caches()
+    _clear_pipeline_cache()
+    # Releasing idle caches must not invalidate the address delta used by an
+    # active debugger session. The delta is recomputed when the session stops.
+    delta_preserved = bool(gdb.active)
+    if not delta_preserved:
+        _reset_delta()
+    lifecycle.cleanup_stale_temp()
+    lifecycle.trim_process_memory()
+    after = _resource_snapshot()
+    return {
+        "ok": True,
+        "before": before,
+        "after": after,
+        "delta_preserved": delta_preserved,
+        "reclaimed": max(0, int(before.get("total_rss") or 0) - int(after.get("total_rss") or 0)),
+        "note": "仅清理空闲缓存，未关闭当前静态分析、调试或硬件会话",
+    }
+
+
 @app.get("/api/settings")
 def get_settings():
     return _load_settings()
@@ -1337,6 +1401,48 @@ def _expand_runner(cfg, model, prompt, inp):
     return argv
 
 
+_SAFE_MODEL_RUNNERS = {"llama-cli.exe", "llama-server.exe", "main.exe", "ollama.exe",
+                       "llama-cli", "llama-server", "main", "ollama"}
+
+
+def _runner_executable(argv):
+    if not argv:
+        raise HTTPException(status_code=400, detail="运行器命令为空")
+    raw = str(argv[0] or "").strip()
+    resolved = shutil.which(raw) if not os.path.dirname(raw) else raw
+    if not resolved or not os.path.isfile(resolved):
+        raise HTTPException(status_code=400, detail=f"找不到运行器: {raw}")
+    path = Path(resolved).resolve()
+    if path.name.lower() not in _SAFE_MODEL_RUNNERS:
+        raise HTTPException(status_code=403,
+                            detail="只允许 llama.cpp / Ollama 运行器，已拒绝任意脚本或解释器")
+    vendor_root = (BASE / "vendor" / "llama.cpp" / "bin").resolve()
+    detected = {Path(x).resolve() for x in _detect_runners().values() if x}
+    if path not in detected and not (path == vendor_root / path.name):
+        raise HTTPException(status_code=403, detail="运行器不在已探测的可信路径中")
+    return str(path)
+
+
+def _runner_input_path(src, inp):
+    if not inp:
+        return ""
+    p = Path(inp).expanduser().resolve()
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail=f"输入文件不存在: {inp}")
+    src_root = Path(src).expanduser().resolve().parent
+    data_root = DATA.resolve()
+    try:
+        p.relative_to(src_root)
+        return str(p)
+    except ValueError:
+        try:
+            p.relative_to(data_root)
+            return str(p)
+        except ValueError:
+            raise HTTPException(status_code=403,
+                                detail="试跑输入必须与模型同目录或位于 data/ 下")
+
+
 @app.get("/api/model/runtimes")
 def model_runtimes():
     return {"cfg": _load_model_test(), "detected": _detect_runners()}
@@ -1366,30 +1472,38 @@ def model_run(req: ModelRunReq):
     if not cfg.get("enabled"):
         raise HTTPException(status_code=409, detail="试跑功能未启用（默认关闭，请在模型分析 → 试跑中打开）")
     prompt = (req.prompt or "")[:20000]
-    inp = (req.input or "").strip().strip('"')
-    if inp and not os.path.isfile(inp):
-        raise HTTPException(status_code=404, detail=f"输入文件不存在: {inp}")
+    inp = _runner_input_path(src, (req.input or "").strip().strip('"'))
     argv = _expand_runner(cfg, os.path.abspath(src), prompt, inp)
-    exe = argv[0]
-    if not (os.path.isfile(exe) or shutil.which(exe)):
-        raise HTTPException(status_code=400, detail=f"找不到运行器: {exe}")
+    exe = _runner_executable(argv)
+    argv[0] = exe
     t0 = time.time()
     creation = 0x08000000 if os.name == "nt" else 0
+    safe_env = {}
+    for key in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "LOCALAPPDATA"):
+        if os.environ.get(key):
+            safe_env[key] = os.environ[key]
+    exe_dir = str(Path(exe).parent)
+    safe_env["PATH"] = exe_dir + os.pathsep + safe_env.get("PATH", "")
     try:
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                creationflags=creation)
-        lifecycle.track(proc)
-        try:
-            try:
-                out, _ = proc.communicate(timeout=cfg.get("timeout", 120))
-            except subprocess.TimeoutExpired:
-                lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
-                proc.communicate()
-                raise HTTPException(status_code=504,
-                                    detail=f"运行超时（{cfg.get('timeout', 120)}s），已终止运行器")
-        finally:
-            lifecycle.untrack(proc)
+        with tempfile.TemporaryDirectory(prefix="takeapart_runner_", dir=str(DATA)) as run_dir:
+            with tempfile.TemporaryFile() as output_file:
+                proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                        stdout=output_file, stderr=subprocess.STDOUT,
+                                        cwd=run_dir, env=safe_env,
+                                        creationflags=creation)
+                lifecycle.track(proc)
+                try:
+                    try:
+                        proc.communicate(timeout=cfg.get("timeout", 120))
+                    except subprocess.TimeoutExpired:
+                        lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+                        proc.communicate()
+                        raise HTTPException(status_code=504,
+                                            detail=f"运行超时（{cfg.get('timeout', 120)}s），已终止运行器")
+                    output_file.seek(0)
+                    out = output_file.read(200001)
+                finally:
+                    lifecycle.untrack(proc)
     except HTTPException:
         raise
     except Exception as e:
@@ -2305,6 +2419,7 @@ class AgentChatReq(BaseModel):
     hw_view: str = ""
     fw_path: str = ""
     fw_dir: str = ""
+    scope: str = "current_target"
 
 
 class AgentConfigReq(BaseModel):
@@ -2315,6 +2430,7 @@ class AgentConfigReq(BaseModel):
     api_key: str = ""
     clear_key: bool = False
     max_steps: Optional[int] = None
+    request_timeout: Optional[int] = None
     confirm_writes: Optional[bool] = None
     ack_disable_guard: bool = False
 
@@ -2330,6 +2446,12 @@ class AgentTestReq(BaseModel):
 class AgentApproveReq(BaseModel):
     id: str
     approve: bool = False
+
+
+class AgentQuickReq(BaseModel):
+    scope: str = "current_target"
+    fw_path: str = ""
+    fw_dir: str = ""
 
 
 @app.get("/api/agent/state")
@@ -2361,6 +2483,8 @@ def agent_config_set(req: AgentConfigReq):
         patch["api_key"] = ""
     if req.max_steps is not None:
         patch["max_steps"] = max(1, min(int(req.max_steps), 40))
+    if req.request_timeout is not None:
+        patch["request_timeout"] = max(5, min(int(req.request_timeout), 600))
     if req.confirm_writes is not None:
         if not req.confirm_writes and not req.ack_disable_guard:
             raise HTTPException(
@@ -2377,6 +2501,16 @@ def agent_config_set(req: AgentConfigReq):
 @app.get("/api/agent/local")
 def agent_local_status():
     return agent.local.status()
+
+
+@app.get("/api/agent/context")
+def agent_context(scope: str = "current_target", fw_path: str = "", fw_dir: str = ""):
+    try:
+        if fw_path or fw_dir:
+            agent.set_firmware_context(fw_path, fw_dir)
+        return agent.context_preview(scope)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/agent/local/prepare")
@@ -2412,15 +2546,19 @@ def agent_chat(req: AgentChatReq):
             "addr": req.addr, "func": req.func, "view": req.view,
             "ws": req.ws, "hw_comp": req.hw_comp, "hw_net": req.hw_net,
             "hw_view": req.hw_view, "fw_path": req.fw_path, "fw_dir": req.fw_dir,
+            "scope": req.scope,
         })
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/agent/quick")
-def agent_quick():
+def agent_quick(req: Optional[AgentQuickReq] = None):
     try:
-        return agent.quick_overview()
+        req = req or AgentQuickReq()
+        if req.fw_path or req.fw_dir:
+            agent.set_firmware_context(req.fw_path, req.fw_dir)
+        return agent.quick_overview(req.scope)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 

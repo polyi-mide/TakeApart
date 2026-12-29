@@ -337,6 +337,53 @@ def child_pids(parent_pid=None, names=None):
         return []
 
 
+def process_name(pid):
+    """Return a short executable name for a PID when the OS permits it.
+
+    Process telemetry is best effort.  A protected process can deny the query,
+    so callers must keep handling an empty string.  The full executable path is
+    deliberately not returned here to avoid leaking command-line locations in
+    the status API.
+    """
+    try:
+        target = int(pid)
+    except (TypeError, ValueError):
+        return ""
+    if target <= 0:
+        return ""
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = _kernel32()
+            if k32 is None:
+                return ""
+            h = k32.OpenProcess(0x1000, False, target)
+            if not h:
+                return ""
+            try:
+                query = getattr(k32, "QueryFullProcessImageNameW", None)
+                if query is None:
+                    query = k32.QueryFullProcessImageNameW
+                    query.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                      wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+                    query.restype = wintypes.BOOL
+                buf = ctypes.create_unicode_buffer(32768)
+                size = wintypes.DWORD(len(buf))
+                if not query(h, 0, buf, ctypes.byref(size)):
+                    return ""
+                return os.path.basename(buf.value[:size.value])[:128]
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return ""
+    try:
+        link = os.readlink(f"/proc/{target}/exe")
+        return os.path.basename(link)[:128]
+    except Exception:
+        return ""
+
+
 def kill_children(parent_pid=None, names=None, timeout=2.5):
     """结束指定父进程下的全部（或指定名称的）直接子进程树。"""
     killed = 0
@@ -401,6 +448,100 @@ def trim_process_memory():
             k32._psapi.EmptyWorkingSet(k32.GetCurrentProcess())
     except Exception:
         pass
+
+
+def process_memory_bytes(pid=None):
+    """Return the current working-set size for a process without adding a dependency.
+
+    The Windows implementation closes the query handle on every call.  On other
+    platforms ``resource`` is used as a best-effort fallback so the resource
+    endpoint remains useful during development and CI.
+    """
+    try:
+        target = int(pid if pid is not None else os.getpid())
+    except (TypeError, ValueError):
+        return 0
+    if target <= 0:
+        return 0
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = _kernel32()
+            if k32 is None:
+                return 0
+            # PROCESS_QUERY_INFORMATION + PROCESS_VM_READ is required by
+            # GetProcessMemoryInfo on older Windows builds.  Fall back to the
+            # limited query right on locked-down hosts.
+            h = k32.OpenProcess(0x0400 | 0x0010, False, target)
+            if not h:
+                h = k32.OpenProcess(0x1000, False, target)
+            if not h:
+                return 0
+            try:
+                psapi = getattr(k32, "_psapi_memory", None)
+                if psapi is None:
+                    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+                    k32._psapi_memory = psapi
+                # The structure is local to keep this helper self-contained.
+                # Rebind argtypes on every call because ctypes caches the
+                # function object while the structure class is recreated.
+                psapi.GetProcessMemoryInfo.argtypes = [
+                    wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wintypes.DWORD]
+                psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+                counters = PROCESS_MEMORY_COUNTERS()
+                counters.cb = ctypes.sizeof(counters)
+                if psapi.GetProcessMemoryInfo(h, ctypes.byref(counters), counters.cb):
+                    return int(counters.WorkingSetSize)
+            finally:
+                k32.CloseHandle(h)
+            return 0
+        except Exception:
+            return 0
+    try:
+        import resource
+        value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        return value * (1024 if value < 1024 * 1024 else 1)
+    except Exception:
+        return 0
+
+
+def process_tree_memory(parent_pid=None, limit=128):
+    """Return a bounded snapshot of the process tree and its working sets."""
+    root = int(parent_pid if parent_pid is not None else os.getpid())
+    queue = [root]
+    seen = {root}
+    rows = []
+    while queue and len(rows) < max(1, int(limit or 128)):
+        parent = queue.pop(0)
+        children = child_pids(parent_pid=parent)
+        for pid in children:
+            if pid in seen:
+                continue
+            seen.add(pid)
+            rows.append({"pid": pid, "ppid": parent, "name": process_name(pid),
+                         "rss": process_memory_bytes(pid)})
+            queue.append(pid)
+            if len(rows) >= max(1, int(limit or 128)):
+                break
+    main = process_memory_bytes(root)
+    return {"pid": root, "rss": main, "children": rows,
+            "total_rss": main + sum(int(r.get("rss") or 0) for r in rows)}
 
 
 def start_exit_watchdog(timeout_sec=12.0, exit_code=0):

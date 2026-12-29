@@ -63,6 +63,8 @@ For Cortex-M, open the **硬件探针 · SWD** (Hardware Probe) panel from the h
 - **Check the evidence.** Press `Ctrl+J` to open the assistant beside your work. Ask about a selected function, component or firmware image and compare the answer with the tool output.
 - **Analyze locally.** Board parsing, firmware extraction and decompilation run on your machine without a cloud model.
 - **Prepare an offline lab.** Python, GDB and other dependencies live in `vendor\`. Include Ghidra and the JDK when building a portable package.
+- **Keep long sessions observable.** The status bar shows the main and child-process working set. The assistant has a total request deadline and cooperative stop, while the resource button clears idle caches without closing an active session.
+- **Keep context reviewable.** Quick overview can use the current target, current workspace or project directory. It previews the file list and sizes first, and limits project discovery to a small set of sibling files instead of recursively scanning the disk.
 
 <details>
 <summary>See the assistant’s quick overview</summary>
@@ -95,7 +97,7 @@ The command above creates `dist\TakeApart-portable-<version>.zip`. Omit `-Bundle
 
 > **Safety** · Only analyze authorized targets. Debugging executes target code. Connecting a probe may halt or reset a device. Isolate untrusted samples and review what you can share before using a remote model. See the [threat model and security boundaries](docs/security.md#english).
 
-**Documentation** · [Startup troubleshooting](docs/troubleshooting.md#english) · [Security boundaries](docs/security.md#english) · [CI status](https://github.com/polyi-mide/TakeApart/actions/workflows/ci.yml)
+**Documentation** · [Startup troubleshooting](docs/troubleshooting.md#english) · [Security boundaries](docs/security.md#english) · [Roadmap](docs/roadmap.md) · [CI status](https://github.com/polyi-mide/TakeApart/actions/workflows/ci.yml)
 
 ## License and credits
 

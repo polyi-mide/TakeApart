@@ -36,6 +36,7 @@ MAX_ROOTFS_EVIDENCE_FILES = 260
 MAX_ROOTFS_EVIDENCE_BYTES = 8 * 1024 * 1024
 MAX_EVIDENCE_FILE_BYTES = 256 * 1024
 MAX_DTB_FILES = 4
+MAX_ROOTFS_SCAN_FILES = 2400
 
 _SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 _SRC_LABEL = {"joint": "软硬联合", "hw": "硬件审查", "fw": "固件体检"}
@@ -494,6 +495,20 @@ def _extract_embedded_dtb(data: bytes):
     return None
 
 
+def _bounded_files(root, limit):
+    """Yield at most ``limit`` files without materializing a recursive list."""
+    yielded = 0
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True,
+                                                followlinks=False,
+                                                onerror=lambda _e: None):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for fn in sorted(filenames):
+            yield Path(dirpath) / fn
+            yielded += 1
+            if yielded >= limit:
+                return
+
+
 def _pinpoint_rootfs_targets(root_p: Path):
     """在解包根文件系统里定位启动链拉起的守护进程、硬件交互目标 ELF 与端侧 AI 模型文件。"""
     if not root_p or not root_p.is_dir():
@@ -502,8 +517,8 @@ def _pinpoint_rootfs_targets(root_p: Path):
     init_bins = set()
     for rel_dir in ("etc/inittab", "etc/rc.local", "etc/init.d", "etc/systemd/system", "lib/systemd/system"):
         p = root_p / rel_dir
-        files = [p] if p.is_file() else (sorted(p.rglob("*")) if p.is_dir() else [])
-        for fp in files[:80]:
+        files = [p] if p.is_file() else (_bounded_files(p, 80) if p.is_dir() else [])
+        for fp in files:
             try:
                 if fp.is_symlink() or not fp.is_file() or fp.stat().st_size > 128 * 1024:
                     continue
@@ -526,22 +541,28 @@ def _pinpoint_rootfs_targets(root_p: Path):
 
     _SKIP_LIBS = ("libc.so", "libc-", "libm.so", "libgcc", "libstdc++", "libpthread",
                   "libdl.so", "librt.so", "ld-linux", "ld-musl", "ld-uClibc", "libcrypto", "libssl")
-    _MODEL_EXTS = {".rknn", ".tflite", ".onnx", ".gguf", ".ggml", ".safetensors", ".ncnn", ".pdmodel"}
+    _MODEL_EXTS = {".rknn", ".rkllm", ".tflite", ".onnx", ".gguf", ".ggml", ".safetensors", ".ncnn", ".pdmodel"}
     _ROLE_PATTERNS = (
         ("看门狗喂狗", (b"/dev/watchdog", b"WDIOC_KEEPALIVE", b"WDIOC_SETTIMEOUT", b"watchdog_feed")),
         ("串口/调试通信", (b"/dev/ttyS", b"/dev/ttyFIQ", b"/dev/ttyAMA", b"/dev/ttyUSB", b"/dev/ttyACM", b"cfsetospeed")),
         ("工业总线(CAN/485)", (b"can0", b"PF_CAN", b"RS485", b"TIOCSRS485", b"modbus")),
         ("外设总线(I2C/SPI/GPIO)", (b"/dev/i2c-", b"/dev/spidev", b"/sys/class/gpio", b"/dev/gpiochip")),
         ("闪存/分区改写", (b"/dev/mtd", b"MEMERASE", b"fw_setenv", b"mtd_write")),
-        ("端侧NPU/模型推理", (b"rknn_init", b"librknnrt", b"TfLiteInterpreter", b"OrtSession", b".rknn", b".tflite", b".onnx")),
+        ("端侧NPU/模型推理", (b"rknn_init", b"librknnrt", b"TfLiteInterpreter", b"OrtSession", b".rknn", b".rkllm", b".tflite", b".onnx")),
         ("蜂窝/AT指令", (b"AT+CSQ", b"AT+CGMI", b"AT+CPIN", b"/dev/cdc-wdm")),
     )
     elf_targets = []
     ai_models = []
     scanned_elfs = 0
+    visited = 0
     for dirpath, dirnames, filenames in os.walk(root_p, topdown=True, followlinks=False, onerror=lambda e: None):
+        if visited >= MAX_ROOTFS_SCAN_FILES:
+            break
         dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in ("proc", "sys", "dev", "usr/share", "lib/modules"))
         for fn in sorted(filenames):
+            visited += 1
+            if visited > MAX_ROOTFS_SCAN_FILES:
+                break
             fp = Path(dirpath) / fn
             try:
                 rel = fp.relative_to(root_p).as_posix()

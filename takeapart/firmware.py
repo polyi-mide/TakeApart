@@ -22,8 +22,18 @@ from pathlib import Path
 from . import fwcontainers, rootfs
 
 MAX_SCAN = 512 * 1024 * 1024
+MAX_BUFFERED_ROOTFS = 512 * 1024 * 1024
 MAX_HITS = 300
 PER_SIGNATURE_HITS = 80
+_STRUCTURAL_KINDS = frozenset({
+    "rkfw", "rkaf", "fit", "ubi", "android_sparse", "ext", "squashfs",
+    "cramfs", "jffs2", "ubifs", "fat", "uimage", "tar", "zip", "cpio",
+})
+_STRUCTURAL_PRIORITY = {
+    "rkfw": 0, "rkaf": 1, "fit": 2, "ubi": 3, "android_sparse": 4,
+    "uimage": 5, "ext": 6, "squashfs": 7, "cramfs": 8, "jffs2": 9,
+    "ubifs": 10, "fat": 11, "tar": 12, "zip": 13, "cpio": 14,
+}
 MAX_DEEP = 32 * 1024 * 1024
 DEFAULT_DEEP = 8 * 1024 * 1024
 MAX_UNPACK = 512 * 1024 * 1024
@@ -324,6 +334,30 @@ def _scan_notice(result, length, offset):
                             + "如文件已加密，请先用原配工具解密，再扫描解密后的镜像。")
 
 
+def _prioritize_hits(hits):
+    """Keep structural firmware anchors visible when a large image is noisy.
+
+    A full update image can contain thousands of valid ELF/DTB signatures in a
+    rootfs.  The old first-300 truncation was offset-ordered and could hide a
+    later ext4 or FIT partition.  Structural containers are selected first,
+    while the remaining slots retain the earliest ordinary evidence.
+    """
+    if len(hits) <= MAX_HITS:
+        return hits
+    ranked = sorted(
+        enumerate(hits),
+        key=lambda item: (
+            0 if item[1].get("kind") in _STRUCTURAL_KINDS else 1,
+            _STRUCTURAL_PRIORITY.get(item[1].get("kind"), 99),
+            int(item[1].get("offset") or 0),
+            item[0],
+        ),
+    )
+    chosen = [item[1] for item in ranked[:MAX_HITS]]
+    chosen.sort(key=lambda h: (int(h.get("offset") or 0), str(h.get("kind") or "")))
+    return chosen
+
+
 def scan_firmware(path: str, offset: int = 0):
     p = Path(path)
     if not p.is_file():
@@ -436,14 +470,16 @@ def scan_firmware(path: str, offset: int = 0):
         finally:
             view.close()
 
+    raw_hit_count = len(hits)
     result = {
         "path": str(p),
         "file_size": size,
         "scanned": base + window,
         "truncated": truncated,
         "entropy": _entropy_counts(counts),
-        "hits": hits[:MAX_HITS],
-        "hit_truncated": capped or len(hits) > MAX_HITS,
+        "hits": _prioritize_hits(hits),
+        "hit_count": raw_hit_count,
+        "hit_truncated": capped or raw_hit_count > MAX_HITS,
     }
     _scan_notice(result, window, offset)
     with _SCAN_LOCK:
@@ -554,6 +590,60 @@ def _copy_limited(src, dst, remain):
     return total
 
 
+class _WindowFile:
+    """Seekable bounded view over a firmware file for archive readers."""
+    def __init__(self, raw, start, size):
+        self.raw = raw
+        self.start = max(0, int(start))
+        self.size = max(0, int(size))
+        self.pos = 0
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def writable(self):
+        return False
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=0):
+        if whence == 0:
+            pos = int(offset)
+        elif whence == 1:
+            pos = self.pos + int(offset)
+        elif whence == 2:
+            pos = self.size + int(offset)
+        else:
+            raise ValueError("invalid whence")
+        self.pos = max(0, min(self.size, pos))
+        self.raw.seek(self.start + self.pos)
+        return self.pos
+
+    def read(self, count=-1):
+        if self.pos >= self.size:
+            return b""
+        remain = self.size - self.pos
+        count = remain if count is None or count < 0 else min(int(count), remain)
+        self.raw.seek(self.start + self.pos)
+        out = self.raw.read(count)
+        self.pos += len(out)
+        return out
+
+    def close(self):
+        try:
+            self.raw.close()
+        except Exception:
+            pass
+
+    @property
+    def closed(self):
+        return bool(getattr(self.raw, "closed", False))
+
+
 def _unique_dir(out_dir, stem, offset, kind):
     base = out_dir / f"{stem}_{offset:08x}_{kind}"
     n = 1
@@ -564,80 +654,100 @@ def _unique_dir(out_dir, stem, offset, kind):
     return base
 
 
-def _unpack_tar(blob, base):
+def _archive_view(source, offset=0, size=0):
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return io.BytesIO(bytes(source))
+    if hasattr(source, "read") and hasattr(source, "seek"):
+        return _WindowFile(source, offset, size)
+    return _WindowFile(Path(source).open("rb"), offset, size)
+
+
+def _unpack_tar(blob, base, offset=0, size=0):
     files = total = 0
     skipped = 0
     note = ""
-    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:*") as tf:
-        try:
-            for m in tf:
-                if files >= MAX_FILES or total >= MAX_UNPACK:
-                    note = "达到解包上限"
-                    break
-                if m.isdir():
+    view = _archive_view(blob, offset, size)
+    try:
+        with tarfile.open(fileobj=view, mode="r:*") as tf:
+            try:
+                for m in tf:
+                    if files >= MAX_FILES or total >= MAX_UNPACK:
+                        note = "达到解包上限"
+                        break
+                    if m.isdir():
+                        dst = _dst_for(base, m.name)
+                        if dst:
+                            dst.mkdir(parents=True, exist_ok=True)
+                        continue
+                    if not m.isfile():
+                        continue
                     dst = _dst_for(base, m.name)
-                    if dst:
-                        dst.mkdir(parents=True, exist_ok=True)
-                    continue
-                if not m.isfile():
-                    continue
-                dst = _dst_for(base, m.name)
-                if not dst:
-                    continue
-                remain = MAX_UNPACK - total
-                if m.size > remain:
-                    note = "达到解包上限"
-                    break
-                try:
-                    src = tf.extractfile(m)
-                except (tarfile.TarError, OSError):
-                    skipped += 1
-                    continue
-                if src is None:
-                    skipped += 1
-                    continue
-                try:
-                    with src:
-                        total += _copy_limited(src, dst, remain)
-                except (tarfile.TarError, OSError):
-                    skipped += 1
-                    continue
-                files += 1
-        except (tarfile.TarError, OSError) as e:
-            note = _note_add(note, f"解包中断: {e}")
+                    if not dst:
+                        continue
+                    remain = MAX_UNPACK - total
+                    if m.size > remain:
+                        note = "达到解包上限"
+                        break
+                    try:
+                        src = tf.extractfile(m)
+                    except (tarfile.TarError, OSError):
+                        skipped += 1
+                        continue
+                    if src is None:
+                        skipped += 1
+                        continue
+                    try:
+                        with src:
+                            total += _copy_limited(src, dst, remain)
+                    except (tarfile.TarError, OSError):
+                        skipped += 1
+                        continue
+                    files += 1
+            except (tarfile.TarError, OSError) as e:
+                note = _note_add(note, f"解包中断: {e}")
+    finally:
+        view.close()
     if skipped:
         note = _note_add(note, f"跳过 {skipped} 个无法读取的条目")
     return files, total, note
 
 
-def _unpack_zip(blob, base):
+def _unpack_zip(blob, base, offset=0, size=0):
     files = total = 0
     skipped = 0
     note = ""
-    with zipfile.ZipFile(io.BytesIO(blob)) as zf:
-        for info in zf.infolist():
-            if files >= MAX_FILES or total >= MAX_UNPACK:
-                note = "达到解包上限"
-                break
-            if info.is_dir():
+    view = _archive_view(blob, offset, size)
+    try:
+        with zipfile.ZipFile(view) as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_FILES:
+                note = f"条目超过 {MAX_FILES} 个，已截断"
+                infos = infos[:MAX_FILES]
+            for info in infos:
+                if files >= MAX_FILES or total >= MAX_UNPACK:
+                    note = "达到解包上限"
+                    break
+                if info.is_dir():
+                    dst = _dst_for(base, info.filename)
+                    if dst:
+                        dst.mkdir(parents=True, exist_ok=True)
+                    continue
                 dst = _dst_for(base, info.filename)
-                if dst:
-                    dst.mkdir(parents=True, exist_ok=True)
-                continue
-            dst = _dst_for(base, info.filename)
-            if not dst:
-                continue
-            remain = MAX_UNPACK - total
-            if info.file_size > remain:
-                note = "达到解包上限"
-                break
-            try:
-                with zf.open(info) as src:
-                    total += _copy_limited(src, dst, remain)
-            except (RuntimeError, NotImplementedError, zipfile.BadZipFile, OSError):
-                skipped += 1
-                continue
-            files += 1
+                if not dst:
+                    continue
+                remain = MAX_UNPACK - total
+                if info.file_size > remain:
+                    note = "达到解包上限"
+                    break
+                try:
+                    with zf.open(info) as src:
+                        total += _copy_limited(src, dst, remain)
+                except (RuntimeError, NotImplementedError, zipfile.BadZipFile, OSError):
+                    skipped += 1
+                    continue
+                files += 1
+    finally:
+        view.close()
     if skipped:
         note = _note_add(note, f"跳过 {skipped} 个无法读取的条目")
     return files, total, note
@@ -694,15 +804,15 @@ def _unpack_cpio(blob, base):
     return files, total, note
 
 
-def _unpack_firmware(path, blob, kind, offset):
+def _unpack_firmware(path, source, kind, offset, size=0):
     out_dir = Path(__file__).resolve().parent.parent / "data" / "fw"
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = Path(path).stem.replace(" ", "_")[:40] or "firmware"
     base = _unique_dir(out_dir, stem, offset, kind)
     if kind == "tar":
-        files, total, note = _unpack_tar(blob, base)
+        files, total, note = _unpack_tar(source, base, offset, size)
     elif kind == "zip":
-        files, total, note = _unpack_zip(blob, base)
+        files, total, note = _unpack_zip(source, base, offset, size)
     else:
         files, total, note = _unpack_cpio(blob, base)
     return {"path": str(base), "size": total, "files": files, "kind": kind,
@@ -833,11 +943,16 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0, *, f
         kind = "fit"
     if kind in ("tar", "zip", "cpio"):
         want = min(limit, available)
-        with p.open("rb") as f:
-            f.seek(offset)
-            blob = f.read(want)
         try:
-            return _unpack_firmware(p, blob, kind, offset)
+            if kind == "cpio":
+                # cpio parsing is slice-based, so keep its strict bounded buffer.
+                with p.open("rb") as f:
+                    f.seek(offset)
+                    blob = f.read(want)
+                return _unpack_firmware(p, blob, kind, offset, want)
+            # tar/zip receive a seekable bounded file view and never duplicate
+            # the whole archive window in Python heap memory.
+            return _unpack_firmware(p, p, kind, offset, want)
         except Exception as e:
             raise RuntimeError(f"{kind} 解包失败: {e}")
 
@@ -868,12 +983,21 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0, *, f
         try:
             with p.open("rb") as f:
                 if mapped:
+                    # Ext/SquashFS/flashfs readers use bounded slicing/indexing,
+                    # so a large image stays a read-only mapping instead of a
+                    # giant Python bytes allocation.
                     view = _ImageWindow(f, offset, need)
                     try:
                         stats = rootfs.unpack(view, kind, base, fscrypt_key=fscrypt_key)
                     finally:
                         view.mapping.close()
                 else:
+                    # CramFS/FAT rely on the Python buffer protocol and cannot
+                    # consume _ImageWindow.  Keep a strict cap before reading
+                    # these legacy formats so an untrusted image cannot request
+                    # an unbounded heap allocation.
+                    if need > MAX_BUFFERED_ROOTFS:
+                        raise RuntimeError("该根文件系统超过 512 MiB 缓冲上限，请先切出较小镜像")
                     f.seek(offset)
                     stats = rootfs.unpack(f.read(need), kind, base)
         except rootfs.UnsupportedRootfs as e:

@@ -68,6 +68,9 @@ jobs:
       - name: Agent eval selftest (scoring harness, no LLM)
         run: python tests/agent_eval.py --selftest
 
+      - name: README and license documentation gate
+        run: python scripts/check_docs_consistency.py
+
       - name: Hardware smoke (offline Altium engine)
         run: python tests/smoke_hw.py
 
@@ -80,11 +83,25 @@ jobs:
       - name: Memory regression (caps + polling soak)
         run: python tests/smoke_memory.py
 
+      - name: Resource telemetry and cache release checks
+        run: |
+          python tests/smoke_resources.py
+          python tests/smoke_agent_transport.py
+          python tests/smoke_model_runner.py
+          python tests/smoke_agent_transcript.py
+          python tests/smoke_agent_scope.py
+          python tests/smoke_hw_limits.py
+          python tests/smoke_fw_scan_priority.py
+          python tests/smoke_model_rkllm.py
+
       - name: MCP smoke (mock stdio server)
         run: python tests/smoke_mcp.py
 
       - name: Security smoke (token / Host / DPAPI / approval gate / gdb / tags)
         run: python tests/smoke_security.py
+
+      - name: Offline red-team malformed input smoke
+        run: python tests/smoke_redteam_offline.py
 
       - name: Firmware smoke (scanner / unpack / health masking; Ghidra checks auto-skip)
         run: python tests/smoke_firmware.py
@@ -144,6 +161,44 @@ jobs:
       - name: Debugger and worker lifecycle
         run: python tests/smoke_runtime_fixes.py
 
+      - name: API and assistant end-to-end smoke
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:TAKEAPART_TEST = "1"
+          $log = Join-Path $env:RUNNER_TEMP "takeapart-api.log"
+          $errlog = Join-Path $env:RUNNER_TEMP "takeapart-api.err.log"
+          $server = Start-Process -FilePath "$PWD\vendor\python\python.exe" `
+            -ArgumentList @("run.py", "--no-browser", "--port", "8721") `
+            -WorkingDirectory $PWD -RedirectStandardOutput $log -RedirectStandardError $errlog `
+            -WindowStyle Hidden -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 120; $i++) {
+              if ($server.HasExited) { throw "TakeApart server exited early: $(Get-Content $log -Raw) $(Get-Content $errlog -Raw)" }
+              try {
+                $token = (Get-Content data/session.token -Raw).Trim()
+                $r = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:8721/api/health" `
+                  -Headers @{"X-TakeApart-Token" = $token} -TimeoutSec 2
+                if ($r.StatusCode -eq 200) { $ready = $true; break }
+              } catch { }
+              Start-Sleep -Milliseconds 250
+            }
+            if (-not $ready) { throw "TakeApart API did not become ready: $(Get-Content $log -Raw) $(Get-Content $errlog -Raw)" }
+            & "$PWD\vendor\python\python.exe" tests/smoke_api.py
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            & "$PWD\vendor\python\python.exe" tests/smoke_agent.py
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $env:TAKEAPART_PORT = "8721"
+            $env:TAKEAPART_PRESSURE_ROUNDS = "3"
+            $env:TAKEAPART_PRESSURE_WORKERS = "3"
+            $env:TAKEAPART_PRESSURE_REQUESTS = "10"
+            & "$PWD\vendor\python\python.exe" tests/smoke_api_pressure.py
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally {
+            if ($server -and -not $server.HasExited) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
+          }
+
       - name: Install Playwright for Microsoft Edge
         run: npm install --no-save --no-package-lock --ignore-scripts playwright@1.62.1
 
@@ -152,3 +207,6 @@ jobs:
 
       - name: Probe UI in Edge
         run: node tests/smoke_probe_ui.cjs
+
+      - name: Release lifecycle regression
+        run: python tests/smoke_release.py

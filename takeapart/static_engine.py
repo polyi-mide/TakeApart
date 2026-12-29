@@ -627,6 +627,9 @@ class StaticEngine:
             self._shutting_down = True
         self._abort_open = True
         acquired = False
+        graceful = False
+        wait_timeout = False
+        had_proc = self._proc is not None
         try:
             acquired = self._lock.acquire(timeout=0.2)
             if acquired and self.alive() and not self.busy():
@@ -641,8 +644,9 @@ class StaticEngine:
                 if proc is not None:
                     try:
                         proc.wait(timeout=timeout)
+                        graceful = proc.poll() is not None
                     except Exception:
-                        pass
+                        wait_timeout = True
         except Exception:
             pass
         finally:
@@ -651,4 +655,15 @@ class StaticEngine:
                     self._lock.release()
                 except Exception:
                     pass
+        if not acquired:
+            # Lock contention is observable by the caller, while force_kill
+            # remains the final bounded cleanup path.
+            wait_timeout = False
         self.force_kill()
+        return {
+            "graceful": bool(graceful),
+            "wait_timeout": bool(wait_timeout),
+            "lock_timeout": not bool(acquired),
+            "force_killed": bool(had_proc and not graceful),
+            "cleanup_errors": [],
+        }

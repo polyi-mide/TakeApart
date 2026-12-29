@@ -75,6 +75,7 @@ const S = {
     cfg: null, brain: null, local: null, toolSig: "",
     approving: false, quickBusy: false, mcp: null, mcpBusy: false,
   },
+  resources: { last: null, busy: false },
 };
 
 const $ = (s) => document.querySelector(s);
@@ -92,12 +93,54 @@ function basename(p) { return String(p || "").split(/[\\/]/).pop() || ""; }
 function fmtSize(n) {
   if (n < 1024) return n + " B";
   if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
-  return (n / 1024 / 1024).toFixed(1) + " MB";
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " MB";
+  return (n / 1024 / 1024 / 1024).toFixed(2) + " GB";
+}
+function resourceText(n) {
+  n = Number(n) || 0;
+  if (!n) return "未知";
+  return fmtSize(n);
 }
 function status(msg, isErr) {
   const el = $("#statusMsg");
   el.textContent = msg;
   el.className = isErr ? "err" : "";
+}
+
+async function refreshResources() {
+  const chip = $("#resourceChip");
+  if (!chip || S.resources.busy) return;
+  try {
+    const r = await api("/api/resources");
+    S.resources.last = r;
+    chip.className = "ghost small";
+    chip.textContent = `资源 ${resourceText(r.total_rss)} · 子进程 ${r.children || 0}`;
+    chip.title = `主进程 ${resourceText(r.rss)}，进程树 ${resourceText(r.total_rss)}。点击清理空闲缓存，不关闭当前会话`;
+    if (Number(r.total_rss || 0) >= 8 * 1024 * 1024 * 1024) chip.classList.add("resource-warn");
+  } catch (e) {
+    chip.textContent = "资源：不可用";
+    chip.title = e.message || "资源接口不可用";
+  }
+}
+
+async function releaseResources() {
+  const chip = $("#resourceChip");
+  if (!chip || S.resources.busy) return;
+  if (!confirm("只清理固件/流水线等空闲缓存，不会关闭当前静态、调试或硬件会话。继续？")) return;
+  S.resources.busy = true;
+  chip.className = "ghost small resource-busy";
+  chip.textContent = "资源：释放中…";
+  try {
+    const r = await api("/api/resources/release", { method: "POST" });
+    const reclaimed = Number(r.reclaimed || 0);
+    toast(`已清理空闲缓存${reclaimed ? `，回收约 ${resourceText(reclaimed)}` : ""}`, "ok", 4500);
+    await refreshResources();
+  } catch (e) {
+    toast(e.message, "error", 5000);
+  } finally {
+    S.resources.busy = false;
+    await refreshResources();
+  }
 }
 function toast(msg, type = "", ms = 3800) {
   const box = $("#toasts");
@@ -244,7 +287,7 @@ function colorC(text, links) {
 /* ============================ file open ============================ */
 const HW_EXT = /\.(schdoc|pcbdoc|pcblib|schlib|prjpcb|kicad_sch|kicad_pcb|kicad_pro|pdf)$/i;
 function hwIsFile(path) { return HW_EXT.test(String(path || "").trim()); }
-const MODEL_EXT = /\.(gguf|ggml|safetensors|onnx|pt|pth|ckpt|pkl|pickle|joblib|pdmodel|pdparams|rknn|tflite|mlmodel|h5|hdf5|npz|npy|ncnn|param)$/i;
+const MODEL_EXT = /\.(gguf|ggml|safetensors|onnx|pt|pth|ckpt|pkl|pickle|joblib|pdmodel|pdparams|rknn|rkllm|tflite|mlmodel|h5|hdf5|npz|npy|ncnn|param)$/i;
 function mdlIsFile(path) { return MODEL_EXT.test(String(path || "").trim()); }
 
 function setOpenBusy(busy) {
@@ -4174,6 +4217,7 @@ async function runFwScan() {
     const flags = [];
     if (r.truncated) flags.push(`仅扫描前 ${fmtSize(r.scanned)}`);
     if (r.hit_truncated) flags.push("命中过多，已截断");
+    if (r.hit_count && r.hit_count > r.hits.length) flags.push(`结构命中优先（原始 ${r.hit_count}）`);
     if (r.suspected_encrypted) flags.push("疑似加密或高度压缩");
     $("#fwSummary").textContent =
       `${fmtSize(r.file_size)} · 熵 ${r.entropy} · ${r.hits.length} 个特征` +
@@ -4470,6 +4514,7 @@ const AG_QUICK_PROMPTS = {
   verify: "定位负责校验/注册/口令的函数，反编译它，用证据（地址+代码片段）解释关键逻辑，并说明怎样满足校验条件。",
   pwn: "评估这个目标的利用面：检查危险导入、可疑字符串、可执行段和可用 gadget，给出漏洞利用 / pwn 路线。",
   debug: "结合当前调试状态解释程序停在哪里、关键寄存器和栈帧是什么含义，并给出下一步断点或步进验证计划。",
+  chain: "结合当前板图、设备树/SVD、固件或解包目录、静态目标和端侧模型，调用 full_chain_audit 建立四层证据链。先列出缺失层，再给出带文件路径、器件位号、设备树节点、函数地址或模型名的可验证结论。不要把推测写成事实。",
   report: "把目前的分析结论整理成中文报告，用 save_report 保存到报告目录，文件名以目标名开头。",
 };
 const AG_TOOL_LABEL = {
@@ -4635,7 +4680,7 @@ function agInfoRow(k, v) {
 function renderAgentInfo(st) {
   const c = st.config || {};
   const brain = st.brain || {};
-  const target = S.meta ? basename(S.meta.path) : "未打开";
+  const target = S.meta ? basename(S.meta.path) : (S.hw.state ? basename(S.hw.state.path) : "未打开");
   let stateTxt = st.running ? `执行中 · 第 ${st.steps || 1} 步` : "空闲";
   if (st.pending) stateTxt = "等待你确认操作";
   $("#agInfo").innerHTML = [
@@ -4645,8 +4690,8 @@ function renderAgentInfo(st) {
     agInfoRow("写操作", c.confirm_writes ? "需要确认" : "自动执行"),
     agInfoRow("步数上限", String(c.max_steps || "?")),
   ].join("");
-  if (!st.has_static) {
-    $("#agInfo").innerHTML += `<div class="agi"><span class="k">提示</span><span class="v" style="color:var(--orange)">先在静态分析页打开目标，工具才有对象可分析</span></div>`;
+  if (!st.has_static && !st.has_hardware && !st.has_model) {
+    $("#agInfo").innerHTML += `<div class="agi"><span class="k">提示</span><span class="v" style="color:var(--orange)">先打开二进制、板图或模型目标，工具才有对象可分析</span></div>`;
   }
 }
 
@@ -4747,10 +4792,11 @@ function applyAgentState(st) {
   $("#btnAgSend").disabled = S.agent.running;
   $("#btnAgStop").classList.toggle("hidden", !S.agent.running);
   const quickBtn = $("#btnAgQuick");
-  quickBtn.disabled = !st.has_static || S.agent.running || S.agent.quickBusy;
-  quickBtn.title = st.has_static
+  const hasAgentTarget = !!(st.has_static || st.has_hardware || st.has_model);
+  quickBtn.disabled = !hasAgentTarget || S.agent.running || S.agent.quickBusy;
+  quickBtn.title = hasAgentTarget
     ? "不调用大模型，直接跑内置剖析流程"
-    : "先在静态分析页打开目标，快速剖析才有对象";
+    : "先打开二进制、板图或模型目标，快速剖析才有对象";
   $$("#wsAgent .agquick button").forEach((b) => { b.disabled = !!st.running; });
   $("#agInput").placeholder = S.agent.running
     ? "助手正在执行…（可点“停止”中断）"
@@ -4807,6 +4853,7 @@ async function agSendText(text) {
       hw_view: (S.hw.state && S.hw.state.active_view) || "",
       fw_path: S.fwPath || "",
       fw_dir: S.fwLastDir || "",
+      scope: $("#agScope")?.value || "current_target",
     };
     await api("/api/agent/chat", {
       method: "POST",
@@ -4872,7 +4919,13 @@ async function agQuickOverview() {
   btn.disabled = true;
   btn.textContent = "剖析中…";
   try {
-    const r = await api("/api/agent/quick", { method: "POST" });
+    const r = await api("/api/agent/quick", {
+      method: "POST", body: {
+        scope: $("#agScope")?.value || "current_target",
+        fw_path: S.fwPath || "",
+        fw_dir: S.fwLastDir || "",
+      },
+    });
     toast(`快速剖析完成，报告已保存 → ${r.path}`, "ok", 7000);
     await agentPoll();
   } catch (e) {
@@ -4882,6 +4935,25 @@ async function agQuickOverview() {
     btn.disabled = false;
     btn.textContent = "快速剖析";
     agentPoll();
+  }
+}
+
+async function agRefreshContext() {
+  const scope = $("#agScope")?.value || "current_target";
+  const hint = $("#agContextHint");
+  if (!hint) return;
+  try {
+    const q = new URLSearchParams({
+      scope,
+      fw_path: S.fwPath || "",
+      fw_dir: S.fwLastDir || "",
+    });
+    const r = await api(`/api/agent/context?${q.toString()}`);
+    const size = fmtSize(r.total_bytes || 0);
+    hint.textContent = `将纳入 ${r.count || 0} 个文件 · ${size}${r.truncated ? " · 已达上限" : ""}`;
+    hint.title = (r.items || []).map((x) => `${x.kind}: ${x.path}`).join("\n");
+  } catch (e) {
+    hint.textContent = e.message || "范围读取失败";
   }
 }
 
@@ -4944,6 +5016,7 @@ function agentOpenSettings() {
   $("#agPreset").value = agMatchPreset(c.base_url);
   $("#agCliCmd").value = c.cli_cmd || "";
   $("#agMaxSteps").value = c.max_steps || 16;
+  $("#agRequestTimeout").value = c.request_timeout || 120;
   $("#agConfirmWrites").checked = c.confirm_writes !== false;
   $("#agTestMsg").textContent = "";
   $("#agTestMsg").className = "small";
@@ -5079,6 +5152,7 @@ async function agTestBrain() {
 
 async function agSaveSettings() {
   const steps = parseInt($("#agMaxSteps").value, 10);
+  const requestTimeout = parseInt($("#agRequestTimeout").value, 10);
   const confirmWrites = $("#agConfirmWrites").checked;
   const body = {
     provider: $("#agProvider").value,
@@ -5087,6 +5161,7 @@ async function agSaveSettings() {
     cli_cmd: $("#agCliCmd").value.trim(),
     api_key: $("#agApiKey").value.trim(),
     max_steps: Number.isFinite(steps) ? steps : 16,
+    request_timeout: Number.isFinite(requestTimeout) ? Math.max(5, Math.min(600, requestTimeout)) : 120,
     confirm_writes: confirmWrites,
   };
   if (!confirmWrites) {
@@ -5118,6 +5193,8 @@ function wireAgent() {
   $("#btnAgExport").addEventListener("click", agExport);
   $("#btnAgClearSessions").addEventListener("click", agClearSessions);
   $("#btnAgQuick").addEventListener("click", agQuickOverview);
+  $("#btnAgContext").addEventListener("click", agRefreshContext);
+  $("#agScope").addEventListener("change", agRefreshContext);
   $("#btnAgSettings").addEventListener("click", agentOpenSettings);
   $("#agBrain").addEventListener("click", agentOpenSettings);
   $("#btnAgTest").addEventListener("click", agTestBrain);
@@ -5147,14 +5224,15 @@ function wireAgent() {
   $("#wsAgent .agquick").addEventListener("click", (e) => {
     const b = e.target.closest("[data-agq]");
     if (!b) return;
-    if (!S.meta && b.dataset.agq !== "report") {
-      toast("先在静态分析页打开一个目标", "error");
+    if (!S.meta && !S.hw.state && b.dataset.agq !== "report") {
+      toast("先打开二进制、板图或模型目标", "error");
       return;
     }
     if (S.agent.running) { toast("助手正在执行…", "error"); return; }
     agSendText(AG_QUICK_PROMPTS[b.dataset.agq] || "");
   });
   agClearChat(true);
+  agRefreshContext();
   agMcpRefresh();
 }
 
@@ -5446,6 +5524,8 @@ function closeModal(id) { $("#" + id).classList.add("hidden"); }
   wireEvents();
   wireBrowse();
   wireProjects();
+  const resourceChip = $("#resourceChip");
+  if (resourceChip) resourceChip.addEventListener("click", releaseResources);
   try {
     const h = await api("/api/health");
     S.settings = h.settings || {};
@@ -5469,6 +5549,7 @@ function closeModal(id) { $("#" + id).classList.add("hidden"); }
       await hwRenderAll(hs);
     }
   } catch (e) { /* ignore */ }
+  refreshResources();
   await refreshDebug(true);
   agentLoadConfig();
   // 轮询节流：窗口不可见（最小化/被遮挡）且空闲时暂停；后台仍在执行的任务降频到每 4 拍（≈3.6s）；
@@ -5486,6 +5567,9 @@ function closeModal(id) { $("#" + id).classList.add("hidden"); }
     S.polling = true;
     refreshDebug(false).finally(() => { S.polling = false; });
   }, 900);
+  setInterval(() => {
+    if (!document.hidden) refreshResources();
+  }, 5000);
   setInterval(() => {
     agTick++;
     const wsActive = $("#wsAgent").classList.contains("active");

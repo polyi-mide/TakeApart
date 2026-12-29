@@ -673,6 +673,12 @@
         <button id="btnAgPopout" class="ghost small" title="弹出独立的分析助手原生小窗，给其他窗口实时联动使用">↗ 独立小窗</button>
         <button id="btnAgDockClose" class="ghost small hidden" title="收起右侧伴随抽屉（Ctrl+J）">收起侧栏</button>
         <button id="btnAgSettings" class="ghost small">大脑设置</button>
+        <select id="agScope" class="ghost small" title="选择助手快速剖析纳入的文件范围">
+          <option value="current_target">范围：当前目标</option>
+          <option value="current_workspace">范围：当前工作区</option>
+          <option value="project">范围：项目邻近文件（有限同级）</option>
+        </select>
+        <button id="btnAgContext" class="ghost small" title="预览助手将纳入的文件，不会递归读取整个磁盘">预览范围</button>
         <button id="btnAgQuick" class="ghost small" title="不调用大模型，直接跑内置剖析流程">快速剖析</button>
         <button id="btnAgExport" class="ghost small" title="把当前对话导出为 Markdown 到 data/reports">导出对话</button>
         <button id="btnAgClearSessions" class="ghost small" title="删除 data/agent_sessions 下自动保存的历史对话记录（含工具结果，可能带样本敏感字符串）">清除历史记录</button>
@@ -688,11 +694,13 @@
             <button class="ghost small" data-agq="verify">找校验逻辑</button>
             <button class="ghost small" data-agq="pwn">保护与危险函数</button>
             <button class="ghost small" data-agq="debug">断点验证计划</button>
+            <button class="ghost small" data-agq="chain">软硬联动审计</button>
             <button class="ghost small" data-agq="report">汇总报告</button>
           </div>
           <textarea id="agInput" rows="3" spellcheck="false" placeholder="例如：找到校验函数，用证据解释逻辑并给出通过条件（Enter 发送，Shift+Enter 换行）"></textarea>
           <div class="agrow">
             <span id="agCtx" class="dim small"></span>
+            <span id="agContextHint" class="dim small"></span>
             <span class="grow"></span>
             <button id="btnAgStop" class="ghost danger small hidden">停止</button>
             <button id="btnAgSend">发送</button>
@@ -729,6 +737,8 @@
 <footer id="statusbar">
   <span id="statusMsg">就绪</span>
   <span id="statusRight"></span>
+  <span class="grow"></span>
+  <button id="resourceChip" class="ghost small" title="查看本地进程占用；点击只清理空闲缓存，不关闭当前会话">资源：读取中…</button>
 </footer>
 
 <div id="toasts"></div>
@@ -917,6 +927,8 @@
       </div>
       <label>最大自动步数 <span class="dim small">（1-40）</span></label>
       <input id="agMaxSteps" type="number" min="1" max="40" value="16">
+      <label>单次模型请求超时 <span class="dim small">（5-600 秒，包含连接和读取）</span></label>
+      <input id="agRequestTimeout" type="number" min="5" max="600" value="120">
       <label class="checkline"><input id="agConfirmWrites" type="checkbox"> 写操作需要我确认（补丁 / 内存写 / 断点 / 运行 / 重命名）</label>
       <div class="modalfoot">
         <button id="btnAgTest" class="ghost">测试连接</button>

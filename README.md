@@ -63,6 +63,8 @@ TakeApart 是一款中文 Windows 桌面工具。用一个设备工程管理板�
 - **随时核对证据**。按 `Ctrl+J` 在当前视图旁打开分析助手，围绕选中的函数、器件或固件提问，对照工具返回的证据核查结论。
 - **本地分析**。板图解析、固件提取和反编译可在本机完成，无需配置云端模型。
 - **按需分发**。Python、GDB 等运行环境放在项目的 `vendor\` 目录。可把 Ghidra 和 JDK 一起打进便携包，方便在离线实验室部署。
+- **可控地长期运行**。状态栏显示主进程与子进程工作集，助手支持单次请求总超时和停止，点击资源胶囊只清理空闲缓存，不会关闭当前分析会话。
+- **上下文可核对**。快速剖析可选择当前目标、当前工作区或项目目录，先预览文件清单与大小，再生成报告；项目目录只读取有限同级文件，不递归扫描整块磁盘。
 
 <details>
 <summary>查看分析助手的「快速剖析」界面</summary>
@@ -95,7 +97,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Zip -BundleGhidra
 
 > **安全提示**　仅分析有权测试的目标。动态调试会执行目标代码，连接探针可能暂停或复位设备。请在隔离环境中处理不可信样本。启用远程模型前，请确认所选上下文允许外发。详见[威胁模型与安全边界](docs/security.md)。
 
-**文档** · [启动排错](docs/troubleshooting.md) · [威胁模型与安全边界](docs/security.md) · [CI 状态](https://github.com/polyi-mide/TakeApart/actions/workflows/ci.yml)
+**文档** · [启动排错](docs/troubleshooting.md) · [威胁模型与安全边界](docs/security.md) · [完善路线](docs/roadmap.md) · [CI 状态](https://github.com/polyi-mide/TakeApart/actions/workflows/ci.yml)
 
 ## 许可与致谢
 

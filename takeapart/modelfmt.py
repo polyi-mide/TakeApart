@@ -37,6 +37,10 @@ _FORMAT_LABELS = {
     "torch_zip": "PyTorch 检查点（zip）",
     "tflite": "TensorFlow Lite",
     "rknn": "Rockchip RKNN",
+    # RKLLM is a vendor-specific container whose public header is not stable
+    # across releases.  We only identify the extension and never claim that
+    # the bytes have been structurally decoded.
+    "rkllm": "Rockchip RKLLM（仅扩展名识别）",
     "ncnn_param": "ncnn 模型参数",
     "ncnn_bin": "ncnn 权重",
     "hdf5": "HDF5 / Keras",
@@ -249,6 +253,11 @@ def _detect(p: Path, size: int):
         return ("paddle_proto" if suffix == ".pdmodel" else "protobuf"), label, True
     if suffix == ".pdparams":
         return "pickle", _FORMAT_LABELS["pickle"], True
+    if suffix == ".rkllm":
+        # Do not infer a header or tensor layout here.  Different Rockchip
+        # toolchains have shipped incompatible RKLLM containers, so this is a
+        # safe extension hint only.  The caller receives extension_only=True.
+        return "rkllm", _FORMAT_LABELS["rkllm"], True
     if suffix in (".h5", ".hdf5"):
         return "hdf5", _FORMAT_LABELS["hdf5"], True
     if suffix == ".param":
@@ -262,7 +271,10 @@ def probe(path):
     if p.is_dir():
         return {"format": "unknown", "label": "目录（请选择文件）", "size": 0, "model": False}
     fmt, label, model = _detect(p, st.st_size)
-    return {"format": fmt, "label": label, "size": st.st_size, "model": model}
+    extension_only = fmt == "rkllm"
+    return {"format": fmt, "label": label, "size": st.st_size, "model": model,
+            "confidence": "extension" if extension_only else ("unknown" if fmt == "unknown" else "header"),
+            "extension_only": extension_only}
 
 
 # ------------------------------ 通用读取 ------------------------------
@@ -1695,6 +1707,29 @@ def _analyze_protobuf(p: Path, size: int):
             "findings": [], "notes": notes, "counts": {}}
 
 
+def _analyze_rkllm(p: Path, size: int):
+    """Provide a bounded container-level view without guessing RKLLM layout.
+
+    RKLLM files produced by different Rockchip toolchains do not expose one
+    stable public header.  Keeping this handler deliberately shallow avoids
+    treating an arbitrary ``.rkllm`` file as trusted tensor metadata.
+    """
+    head = _read_head(p, min(size, 4096))
+    printable = sum(1 for b in head if 32 <= b < 127 or b in (9, 10, 13))
+    ratio = printable / max(1, len(head))
+    summary = [["格式", _FORMAT_LABELS["rkllm"]],
+               ["文件大小", _fmt_bytes(size)],
+               ["识别置信度", "仅扩展名（未验证容器头）"],
+               ["头部可打印比例", f"{ratio:.0%}"],
+               ["头 16 字节", " ".join(f"{b:02x}" for b in head[:16])]]
+    finding = {"level": "info", "title": "RKLLM 仅完成扩展名识别",
+               "detail": "当前版本不会猜测 Rockchip RKLLM 的版本、量化或张量布局。请结合厂商工具或十六进制视图确认容器结构。"}
+    return {"summary": summary, "metadata": [], "tensors": [], "tensor_types": [],
+            "findings": [finding],
+            "notes": ["RKLLM 协议版本可能随 Rockchip 工具链变化，未进行结构化解析"],
+            "counts": {}}
+
+
 def _analyze_unknown(p: Path, size: int):
     head = _read_head(p, min(size, 8 * 1024 * 1024))
     ent = _entropy(head)
@@ -2224,8 +2259,11 @@ def analyze(path):
         raise ValueError(f"文件不存在: {path}")
     size = p.stat().st_size
     fmt, label, _model = _detect(p, size)
+    extension_only = fmt == "rkllm"
     data = {"path": str(p), "name": p.name, "size": size,
             "format": fmt, "format_name": label,
+            "format_confidence": "extension" if extension_only else ("unknown" if fmt == "unknown" else "header"),
+            "extension_only": extension_only,
             "summary": [], "metadata": [], "tensors": [], "tensor_types": [],
             "findings": [], "globals": [], "events": [], "storages": [],
             "members": [], "layers": [], "notes": [], "counts": {}, "truncated": False}
@@ -2238,6 +2276,7 @@ def analyze(path):
         "torch_zip": lambda: _analyze_torch_zip(p),
         "tflite": lambda: _analyze_tflite(p, size),
         "rknn": lambda: _analyze_rknn(p, size),
+        "rkllm": lambda: _analyze_rkllm(p, size),
         "hdf5": lambda: _analyze_hdf5(p, size),
         "npy": lambda: _analyze_npy(p, size),
         "npz": lambda: _analyze_npz(p, size),

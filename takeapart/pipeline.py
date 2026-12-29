@@ -30,7 +30,7 @@ MAX_CHAINS = 40
 MAX_FINDINGS = 80
 
 _MODEL_EXTS = frozenset({
-    ".rknn", ".onnx", ".tflite", ".gguf", ".ggml", ".safetensors",
+    ".rknn", ".rkllm", ".onnx", ".tflite", ".gguf", ".ggml", ".safetensors",
     ".pt", ".pth", ".ckpt", ".pkl", ".pickle", ".ncnn", ".pdmodel", ".h5", ".keras",
 })
 _SKIP_ELF_PREFIXES = (

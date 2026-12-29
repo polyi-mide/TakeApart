@@ -12,11 +12,14 @@
 """
 
 import copy
+import http.client
+import ipaddress
 import json
 import os
 import re
 import shlex
 import shutil
+import socket
 import struct
 import subprocess
 import threading
@@ -24,9 +27,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib import error as urlerror
 from urllib import parse as urlparse
-from urllib import request as urlrequest
 
 from . import lifecycle
 from . import modelfmt
@@ -42,6 +43,7 @@ AGENT_DEFAULTS = {
     "cli_cmd": "",
     "max_steps": 16,
     "temperature": 0.2,
+    "request_timeout": 120,
     "confirm_writes": True,
 }
 
@@ -51,6 +53,141 @@ TOOL_CACHE_MAX = 64  # 工具结果缓存条目上限（按目标路径 + 参数
 TOOL_CACHE_CHARS = 12 * 1024 * 1024  # 缓存文本总字符预算，避免大结果把内存吃满
 TOOL_CACHE_ENTRY_CHARS = 2 * 1024 * 1024  # 单条结果超过该长度不缓存（仍正常返回给模型）
 MAX_HISTORY_MSGS = 160  # 会话内保留的消息条数；超出后按“用户消息”为边界整轮丢弃
+
+_REDACT_QUOTED = re.compile(
+    r"(?i)([\"']?(?:api[_-]?key|authorization|password|passwd|secret|token|private[_-]?key)[\"']?\s*[:=]\s*[\"'])([^\"']+)([\"'])")
+_REDACT_BARE = re.compile(
+    r"(?i)(\b(?:api[_-]?key|authorization|password|passwd|secret|token|private[_-]?key)\b\s*[:=]\s*)([^\s,;}`\"]+)")
+_REDACT_PEM = re.compile(
+    r"-----BEGIN [^-]+-----.*?-----END [^-]+-----", re.S)
+_REDACT_HEX = re.compile(r"(?i)(?<![0-9a-f])[0-9a-f]{64,}(?![0-9a-f])")
+
+
+def _redact_transcript_text(value):
+    """Remove common credentials and key material before session persistence."""
+    text = str(value or "")
+    # Keep the placeholder free of credential field names so the subsequent
+    # key/value pass does not partially consume it.
+    text = _REDACT_PEM.sub("[PRIVATE_KEY_REDACTED]", text)
+    text = _REDACT_QUOTED.sub(r"\1[REDACTED]\3", text)
+    text = _REDACT_BARE.sub(r"\1[REDACTED]", text)
+    return _REDACT_HEX.sub("[REDACTED HEX KEY]", text)
+
+
+class ModelHTTPError(RuntimeError):
+    """HTTP failure from an OpenAI-compatible model endpoint."""
+    def __init__(self, status, detail="", retry_after=None):
+        self.status = int(status or 0)
+        self.detail = str(detail or "").strip()[:4096]
+        self.retry_after = retry_after
+        super().__init__(f"接口 HTTP {self.status}: {self.detail}".rstrip())
+
+
+def _validate_model_endpoint(parts):
+    """Reject local/private/metadata destinations before an assistant request.
+
+    Public OpenAI-compatible providers remain supported. Local inference is
+    limited to loopback. For hostnames we resolve all addresses and reject the
+    request if any answer is non-global, preventing common DNS-rebinding and
+    cloud-metadata SSRF targets without changing the HTTP API surface.
+    """
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        raise RuntimeError("模型接口地址缺少主机名")
+    if parts.username or parts.password:
+        raise RuntimeError("模型接口 URL 不允许内嵌用户名或密码")
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError as exc:
+        raise RuntimeError("模型接口端口无效") from exc
+    if host in ("localhost", "localhost.") or host.endswith(".localhost"):
+        return
+    try:
+        addresses = [ipaddress.ip_address(host)]
+    except ValueError:
+        if host.endswith((".local", ".internal", ".home.arpa")):
+            raise RuntimeError("网络策略拒绝本地/内部域名")
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise RuntimeError(f"无法解析模型接口主机: {host}") from exc
+        addresses = []
+        for info in infos:
+            try:
+                addresses.append(ipaddress.ip_address(info[4][0]))
+            except (ValueError, IndexError):
+                continue
+        if not addresses:
+            raise RuntimeError(f"无法解析模型接口主机: {host}")
+    for address in addresses:
+        # Loopback is the only private destination allowed for the local model.
+        if address.is_loopback:
+            continue
+        if not address.is_global:
+            raise RuntimeError(f"网络策略拒绝非公网模型接口地址: {address}")
+
+
+def _post_json_interruptible(url, body, headers, timeout, abort=None):
+    """POST JSON with a real wall-clock deadline and cooperative cancellation.
+
+    ``urllib.request.urlopen(timeout=...)`` applies the timeout to individual
+    socket operations, so a slow peer can exceed the requested total duration.
+    This small HTTP client uses one-second socket slices and checks the agent's
+    stop event between reads.  It keeps API keys in request headers and never
+    logs the response body.
+    """
+    parts = urlparse.urlsplit(str(url))
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise RuntimeError("模型接口地址必须是 http:// 或 https:// URL")
+    _validate_model_endpoint(parts)
+    limit = max(1.0, min(float(timeout or 120), 600.0))
+    deadline = time.monotonic() + limit
+    conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(parts.hostname, parts.port, timeout=1.0)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    try:
+        if abort is not None and abort.is_set():
+            raise RuntimeError("已停止模型请求")
+        conn.request("POST", path, body=raw, headers=headers)
+        response = conn.getresponse()
+        chunks = bytearray()
+        while True:
+            if abort is not None and abort.is_set():
+                raise RuntimeError("已停止模型请求")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(f"模型请求超过 {int(limit)} 秒总时限")
+            try:
+                if conn.sock is not None:
+                    conn.sock.settimeout(min(1.0, left))
+                piece = response.read(64 * 1024)
+            except socket.timeout:
+                continue
+            if not piece:
+                break
+            chunks.extend(piece)
+            if len(chunks) > 32 * 1024 * 1024:
+                raise RuntimeError("模型响应超过 32 MiB 上限")
+        if response.status >= 400:
+            detail = bytes(chunks[:4096]).decode("utf-8", "replace")
+            retry_after = response.getheader("Retry-After")
+            try:
+                retry_after = max(0, min(3600, int(float(retry_after)))) if retry_after else None
+            except (TypeError, ValueError):
+                retry_after = None
+            raise ModelHTTPError(response.status, detail, retry_after=retry_after)
+        try:
+            return json.loads(bytes(chunks).decode("utf-8", "replace"))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"模型响应不是有效 JSON: {exc}") from exc
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 # 确定性只读工具：同一目标、同一参数重复调用时直接复用结果，减少重复取证。
 _CACHEABLE_TOOLS = frozenset({
@@ -898,6 +1035,7 @@ class AgentManager:
         self._tool_cache_lock = threading.Lock()
         self._cache_epoch = 0
         self._model_data = None
+        self._firmware_context = {"path": "", "dir": ""}
         self._approved_roots = set()  # 用户在确认卡里允许过的路径（仅本次会话，精确到该文件/目录）
         self._key_error = ""          # DPAPI 解密失败原因（非空时界面提示重新填写）
         self._stored_key_raw = ""     # 无法解密的旧密文，未重新填写前不覆盖
@@ -985,6 +1123,7 @@ class AgentManager:
             "model": cfg.get("model"),
             "cli_cmd": cfg.get("cli_cmd"),
             "max_steps": cfg.get("max_steps"),
+            "request_timeout": max(5, min(int(cfg.get("request_timeout") or 120), 600)),
             "confirm_writes": bool(cfg.get("confirm_writes")),
             "api_key_set": bool(key),
             "api_key_hint": ("…" + key[-4:]) if len(key) >= 3 else "",
@@ -1076,22 +1215,12 @@ class AgentManager:
         headers = {"Content-Type": "application/json"}
         if key:
             headers["Authorization"] = "Bearer " + key
-        req = urlrequest.Request(
-            url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST",
-            headers=headers)
         t0 = time.time()
         try:
-            with urlrequest.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urlerror.HTTPError as e:
-            detail = ""
-            try:
-                err = json.loads(e.read().decode("utf-8", "ignore"))
-                detail = (err.get("error") or {}).get("message") or ""
-            except Exception:
-                pass
-            hint = "（检查 API Key / 余额 / base_url）" if e.code in (401, 403) else ""
-            raise RuntimeError(f"接口 HTTP {e.code}{hint}: {detail or e.reason}")
+            data = _post_json_interruptible(url, body, headers, 30)
+        except ModelHTTPError as e:
+            hint = "（检查 API Key / 余额 / base_url）" if e.status in (401, 403) else ""
+            raise RuntimeError(f"接口 HTTP {e.status}{hint}: {e.detail or '未提供错误详情'}")
         except Exception as e:
             raise RuntimeError(f"连接失败: {e}")
         latency = round(time.time() - t0, 2)
@@ -1134,6 +1263,8 @@ class AgentManager:
                 "tools": [{"name": t["name"], "desc": t["desc"], "write": bool(t.get("write"))}
                           for t in TOOL_SPECS],
                 "has_static": bool(self.static.meta),
+                "has_hardware": bool(self.hw is not None and getattr(self.hw, "path", "")),
+                "has_model": bool(isinstance(self._model_data, dict) and self._model_data.get("path")),
                 "local": self.local.status(),
             }
 
@@ -1148,7 +1279,9 @@ class AgentManager:
             self.running = True
             self.steps = 0
             self.abort.clear()
-        ctx = self._context_text(selection or {})
+        selection = selection or {}
+        self.set_firmware_context(selection.get("fw_path", ""), selection.get("fw_dir", ""))
+        ctx = self._context_text(selection)
         visible = text
         self._event("user", text=visible)
         with self.lock:
@@ -1309,6 +1442,15 @@ class AgentManager:
                     parts.append(f"设备树/SVD映射: {hm.get('title')} ({hm.get('kind')}) | 启用外设 {st_n} 个{cs_txt}")
             except Exception:
                 pass
+        scope = str(sel.get("scope") or "").strip().lower()
+        if scope in ("current_workspace", "project"):
+            try:
+                cp = self.context_preview(scope)
+                parts.append("助手范围: %s，已确认 %d 个文件，总计 %s 字节%s" % (
+                    cp.get("scope"), cp.get("count", 0), cp.get("total_bytes", 0),
+                    "（达到上限）" if cp.get("truncated") else ""))
+            except Exception:
+                parts.append("助手范围: 预览失败，保持当前目标范围")
         return "\n".join(parts)
 
     # ---------------- agent loop ----------------
@@ -1690,21 +1832,23 @@ class AgentManager:
         headers = {"Content-Type": "application/json"}
         if key:
             headers["Authorization"] = "Bearer " + key
-        req = urlrequest.Request(
-            url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST",
-            headers=headers)
         try:
-            with urlrequest.urlopen(req, timeout=240) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urlerror.HTTPError as e:
-            detail = ""
-            try:
-                err = json.loads(e.read().decode("utf-8", "ignore"))
-                detail = (err.get("error") or {}).get("message") or ""
-            except Exception:
-                pass
-            hint = "（检查 API Key / 余额 / base_url）" if e.code in (401, 403) else ""
-            raise RuntimeError(f"模型接口 HTTP {e.code}{hint}: {detail or e.reason}")
+            data = _post_json_interruptible(
+                url, body, headers,
+                max(5, min(int(cfg.get("request_timeout") or 120), 600)),
+                abort=self.abort)
+        except ModelHTTPError as e:
+            if e.status in (401, 403):
+                hint = "（检查 API Key、权限或 base_url）"
+            elif e.status == 429:
+                hint = f"（请求过多，请稍后重试{('，Retry-After ' + str(e.retry_after) + ' 秒') if e.retry_after is not None else ''}）"
+            elif e.status >= 500:
+                hint = "（模型服务端异常，请稍后重试）"
+            else:
+                hint = ""
+            raise RuntimeError(f"模型接口 HTTP {e.status}{hint}: {e.detail or '未提供错误详情'}")
+        except TimeoutError as e:
+            raise RuntimeError(str(e))
         except Exception as e:
             raise RuntimeError(f"连接模型接口失败: {e}")
         choices = data.get("choices") or []
@@ -2935,7 +3079,9 @@ class AgentManager:
             events = [dict(e) for e in self.events]
         if not msgs and not events:
             raise RuntimeError("当前没有可导出的对话")
-        text = self._markdown_transcript(msgs, events)
+        # Export follows the same redaction policy as automatic persistence.
+        # Tool arguments and results can contain API keys, tokens, or key material.
+        text = _redact_transcript_text(self._markdown_transcript(msgs, events))
         path = self._write_report(self._report_stem() + "_chat", text)
         return {"path": str(path), "size": path.stat().st_size, "lines": len(text.splitlines())}
 
@@ -2979,19 +3125,123 @@ class AgentManager:
                 return
             self.sessions_dir.mkdir(parents=True, exist_ok=True)
             path = self.sessions_dir / f"chat_{time.strftime('%Y%m%d_%H%M%S')}.md"
-            path.write_text(self._markdown_transcript(msgs, events), encoding="utf-8")
+            path.write_text(_redact_transcript_text(self._markdown_transcript(msgs, events)),
+                            encoding="utf-8")
             self._prune_sessions()
         except Exception:
             pass
 
-    def quick_overview(self):
+    def set_firmware_context(self, fw_path="", fw_dir=""):
+        """Remember only the explicitly selected firmware image/unpack directory.
+
+        This is metadata for assistant context. It never recursively scans the
+        directory and is cleared when a new selection replaces it.
+        """
+        self._firmware_context = {
+            "path": str(fw_path or "").strip(),
+            "dir": str(fw_dir or "").strip(),
+        }
+
+    def context_preview(self, scope="current_target"):
+        """Return a bounded, explainable list of files available to the assistant."""
+        scope = str(scope or "current_target").strip().lower()
+        if scope not in ("current_target", "current_workspace", "project"):
+            raise RuntimeError("未知助手范围，请选择 current_target/current_workspace/project")
+        candidates = []
+        meta = self.static.meta or {}
+        if meta.get("path"):
+            candidates.append(("static", Path(str(meta["path"]))))
+        if self.hw is not None and getattr(self.hw, "path", ""):
+            candidates.append(("hardware", Path(str(self.hw.path))))
+        if isinstance(self._model_data, dict) and self._model_data.get("path"):
+            candidates.append(("model", Path(str(self._model_data["path"]))))
+        fw_path = self._firmware_context.get("path")
+        fw_dir = self._firmware_context.get("dir")
+        if fw_path:
+            candidates.append(("firmware", Path(fw_path)))
+        if fw_dir:
+            candidates.append(("rootfs", Path(fw_dir)))
+        items = []
+        seen = set()
+        truncated = False
+        budget_bytes = 256 * 1024 * 1024
+        total = 0
+
+        def add(kind, path, source="active"):
+            nonlocal total, truncated
+            try:
+                p = path.expanduser().resolve()
+                if not p.is_file() or p in seen:
+                    return
+                st = p.stat()
+            except (OSError, RuntimeError):
+                return
+            if total + int(st.st_size) > budget_bytes:
+                truncated = True
+                return
+            seen.add(p)
+            items.append({"kind": kind, "path": str(p), "name": p.name,
+                          "size": int(st.st_size), "source": source})
+            total += int(st.st_size)
+
+        def add_dir(kind, path, source="active"):
+            nonlocal truncated
+            try:
+                p = path.expanduser().resolve()
+                if not p.is_dir() or p in seen:
+                    return
+            except (OSError, RuntimeError):
+                return
+            seen.add(p)
+            items.append({"kind": kind, "path": str(p), "name": p.name,
+                          "size": 0, "source": source, "directory": True})
+
+        if scope == "current_target":
+            if candidates:
+                kind, path = candidates[0]
+                add_dir(kind, path) if kind == "rootfs" else add(kind, path)
+        else:
+            for kind, path in candidates:
+                if kind == "rootfs":
+                    add_dir(kind, path)
+                else:
+                    add(kind, path)
+            if scope == "project" and candidates:
+                root = candidates[0][1].expanduser()
+                try:
+                    parent = root.parent.resolve()
+                    allowed = {".bin", ".img", ".itb", ".dtb", ".dts", ".svd", ".elf",
+                               ".exe", ".so", ".dll", ".gguf", ".rknn", ".rkllm", ".onnx", ".pt",
+                               ".pkl", ".pcbdoc", ".schdoc", ".kicad_pcb", ".kicad_sch",
+                               ".pdf", ".log"}
+                    for p in sorted(parent.iterdir(), key=lambda x: x.name.lower()):
+                        if len(items) >= 40:
+                            truncated = True
+                            break
+                        if p.is_file() and p.suffix.lower() in allowed:
+                            add("project", p, "project-sibling")
+                except OSError:
+                    pass
+        return {"scope": scope, "items": items, "count": len(items),
+                "total_bytes": total, "budget_bytes": budget_bytes,
+                "truncated": truncated,
+                "note": "仅列出已打开目标和当前目标目录的有限同级文件，不会递归读取整个磁盘"}
+
+    def quick_overview(self, scope="current_target"):
         with self.lock:
             if self.running:
                 raise RuntimeError("助手正在执行，请稍后再试")
+        context = self.context_preview(scope)
         meta = self.static.meta
         if not meta:
             if self.hw is not None and getattr(self.hw, "path", ""):
-                return self._hw_overview()
+                result = self._hw_overview()
+                result["context"] = context
+                return result
+            if self._model_data:
+                result = self._model_overview()
+                result["context"] = context
+                return result
             raise RuntimeError("尚未打开文件：请先在“静态分析”页打开目标（硬件文件用“硬件分析”页）")
         data = self.tool_recon({})
         previews = []
@@ -3004,9 +3254,45 @@ class AgentManager:
             except Exception:
                 pass
         text = self._overview_markdown(meta, data, previews)
+        text += "\n\n## 助手上下文范围\n\n"
+        text += f"- 范围：`{context['scope']}`，纳入 {context['count']} 个已确认文件，约 {context['total_bytes']:,} 字节。\n"
+        for item in context["items"][:12]:
+            text += f"- {item['kind']}：`{item['path']}`（{item['size']:,} 字节）\n"
+        if context.get("truncated"):
+            text += "- 文件清单达到上限，未继续扩展。\n"
         path = self._write_report(Path(str(meta.get("path") or "program")).stem + "_overview", text)
         self._event("assistant", source="quick",
                     text=text + f"\n\n---\n报告已保存：`{path}`")
+        return {"path": str(path), "size": path.stat().st_size, "text": text,
+                "context": context}
+
+    def _model_overview(self):
+        data = self._model_data or {}
+        brief = self._model_brief(data)
+        counts = brief.get("counts") or {}
+        lines = [
+            "# TakeApart 快速剖析（模型）", "",
+            f"- 文件：`{brief.get('path') or ''}`",
+            f"- 格式：{brief.get('format_name') or brief.get('format') or '?'}",
+            f"- 大小：{int(brief.get('size') or 0):,} 字节",
+            f"- 规模：张量 {counts.get('tensors', 0)} / 成员 {counts.get('members', 0)}",
+            f"- 安全审计发现：{brief.get('findings', 0)} 项",
+        ]
+        summary = brief.get("summary") or []
+        if summary:
+            lines += ["", "## 结构摘要"]
+            for item in summary[:12]:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    lines.append(f"- {item[0]}：{item[1]}")
+        notes = brief.get("notes") or []
+        if notes:
+            lines += ["", "## 备注"] + [f"- {n}" for n in notes[:8]]
+        lines += ["", "## 下一步", "1. 使用模型安全审计查看危险全局引用与结构异常。",
+                  "2. 使用模型张量筛选定位异常尺寸、类型或命名。",
+                  "3. RKLLM 文件当前只按扩展名识别，不猜测内部格式。"]
+        text = "\n".join(lines)
+        path = self._write_report(Path(str(brief.get("path") or "model")).stem + "_model_overview", text)
+        self._event("assistant", source="quick", text=text + f"\n\n---\n报告已保存：`{path}`")
         return {"path": str(path), "size": path.stat().st_size, "text": text}
 
     def _hw_overview(self):

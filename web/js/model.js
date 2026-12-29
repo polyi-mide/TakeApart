@@ -61,6 +61,12 @@ async function mdlOpen(path) {
 }
 
 function mdlClose() {
+  // Invalidate queued requestAnimationFrame batches before clearing panes.
+  // Otherwise a closed model can have rows appended back into the UI.
+  for (const id of ["#mdlTensorList", "#mdlMetaList"]) {
+    const box = $(id);
+    if (box) box._mdlRenderToken = (box._mdlRenderToken || 0) + 1;
+  }
   const had = !!MDL.path;
   MDL.path = "";
   MDL.data = null;
@@ -111,16 +117,47 @@ function mdlRenderAll(d) {
   mdlRenderSecurity(d);
 }
 
+function mdlRenderRows(container, rows, render, emptyHtml) {
+  const box = $(container);
+  if (!box) return;
+  const token = (box._mdlRenderToken || 0) + 1;
+  box._mdlRenderToken = token;
+  box.innerHTML = "";
+  if (!rows.length) {
+    box.innerHTML = emptyHtml;
+    return;
+  }
+  let pos = 0;
+  // Bind the WebIDL method explicitly. Some embedded WebViews throw
+  // "Illegal invocation" when requestAnimationFrame is detached.
+  const schedule = typeof window.requestAnimationFrame === "function"
+    ? (fn) => window.requestAnimationFrame(fn)
+    : (fn) => window.setTimeout(fn, 0);
+  const append = () => {
+    if (box._mdlRenderToken !== token) return;
+    const frag = document.createDocumentFragment();
+    const end = Math.min(rows.length, pos + 200);
+    for (; pos < end; pos++) {
+      const holder = document.createElement("div");
+      holder.innerHTML = render(rows[pos]);
+      while (holder.firstChild) frag.appendChild(holder.firstChild);
+    }
+    box.appendChild(frag);
+    if (pos < rows.length) schedule(append);
+  };
+  append();
+}
+
 function mdlRenderTensors() {
   const list = (MDL.data && MDL.data.tensors) || [];
   const q = ($("#mdlTensorFilter").value || "").trim().toLowerCase();
   const match = q ? list.filter((t) => (`${t.name} ${t.dtype}`).toLowerCase().includes(q)) : list;
   const shown = match.slice(0, 3000);
-  $("#mdlTensorList").innerHTML = shown.length
-    ? shown.map((t) => `<div class="mdlrow" data-tensor="${esc(t.name)}" title="${esc(t.name)} · ${esc(t.dtype)} · ${esc(t.shape)}">
+  mdlRenderRows("#mdlTensorList", shown,
+    (t) => `<div class="mdlrow" data-tensor="${esc(t.name)}" title="${esc(t.name)} · ${esc(t.dtype)} · ${esc(t.shape)}">
         <span class="mn">${esc(t.name)}</span><span class="mt">${esc(t.dtype)}</span><span class="mo">${hx(t.offset)}</span>
-      </div>`).join("")
-    : `<div class="panehint">${list.length ? "没有匹配的张量" : "该格式没有解析出张量列表"}</div>`;
+      </div>`,
+    `<div class="panehint">${list.length ? "没有匹配的张量" : "该格式没有解析出张量列表"}</div>`);
   $("#mdlTensorCount").textContent =
     `共 ${list.length} · 匹配 ${match.length}` + (match.length > shown.length ? ` · 仅显示前 ${shown.length}` : "");
 }
@@ -130,9 +167,8 @@ function mdlRenderMeta() {
   const q = ($("#mdlMetaFilter").value || "").trim().toLowerCase();
   const match = q ? list.filter((m) => (`${m.key} ${m.value}`).toLowerCase().includes(q)) : list;
   const shown = match.slice(0, 3000);
-  $("#mdlMetaList").innerHTML = shown.length
-    ? shown.map((m) => mdlKv(m.key, m.value)).join("")
-    : `<div class="panehint">${list.length ? "没有匹配项" : "该格式没有元数据"}</div>`;
+  mdlRenderRows("#mdlMetaList", shown, (m) => mdlKv(m.key, m.value),
+    `<div class="panehint">${list.length ? "没有匹配项" : "该格式没有元数据"}</div>`);
 }
 
 const MDL_LEVEL_CLASS = { high: "high", warn: "warn", info: "info", ok: "ok", danger: "danger", external: "external" };
