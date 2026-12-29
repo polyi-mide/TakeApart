@@ -100,8 +100,6 @@ def _validate_model_endpoint(parts):
         port = parts.port or (443 if parts.scheme == "https" else 80)
     except ValueError as exc:
         raise RuntimeError("模型接口端口无效") from exc
-    if host in ("localhost", "localhost.") or host.endswith(".localhost"):
-        return
     try:
         addresses = [ipaddress.ip_address(host)]
     except ValueError:
@@ -119,12 +117,54 @@ def _validate_model_endpoint(parts):
                 continue
         if not addresses:
             raise RuntimeError(f"无法解析模型接口主机: {host}")
+    local_name = host in ("localhost", "localhost.") or host.endswith(".localhost")
     for address in addresses:
         # Loopback is the only private destination allowed for the local model.
-        if address.is_loopback:
+        if local_name or address.is_loopback:
+            if not address.is_loopback:
+                raise RuntimeError(f"网络策略拒绝非回环 localhost 解析地址: {address}")
             continue
         if not address.is_global:
             raise RuntimeError(f"网络策略拒绝非公网模型接口地址: {address}")
+    return {"host": host, "port": port, "ip": str(addresses[0]),
+            "local": bool(local_name or addresses[0].is_loopback)}
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTP connection that never re-resolves a hostname after policy checks."""
+    def __init__(self, host, port, pinned_ip, timeout):
+        super().__init__(host, port=port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout,
+                                             self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection pinned to a validated IP while retaining SNI."""
+    def __init__(self, host, port, pinned_ip, timeout):
+        super().__init__(host, port=port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+        self._sni_host = host
+
+    def connect(self):
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout,
+                                        self.source_address)
+        try:
+            if self._tunnel_host:
+                self.sock = sock
+                self._tunnel()
+                sock = self.sock
+            self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
 
 
 def _post_json_interruptible(url, body, headers, timeout, abort=None):
@@ -139,19 +179,27 @@ def _post_json_interruptible(url, body, headers, timeout, abort=None):
     parts = urlparse.urlsplit(str(url))
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise RuntimeError("模型接口地址必须是 http:// 或 https:// URL")
-    _validate_model_endpoint(parts)
+    endpoint = _validate_model_endpoint(parts)
     limit = max(1.0, min(float(timeout or 120), 600.0))
     deadline = time.monotonic() + limit
-    conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    conn = conn_cls(parts.hostname, parts.port, timeout=1.0)
+    conn_cls = _PinnedHTTPSConnection if parts.scheme == "https" else _PinnedHTTPConnection
+    conn = conn_cls(endpoint["host"], endpoint["port"], endpoint["ip"], timeout=1.0)
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
     raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    host_header = endpoint["host"]
+    if ":" in host_header and not host_header.startswith("["):
+        host_header = f"[{host_header}]"
+    default_port = 443 if parts.scheme == "https" else 80
+    if endpoint["port"] != default_port:
+        host_header = f"{host_header}:{endpoint['port']}"
+    wire_headers = dict(headers or {})
+    wire_headers["Host"] = host_header
     try:
         if abort is not None and abort.is_set():
             raise RuntimeError("已停止模型请求")
-        conn.request("POST", path, body=raw, headers=headers)
+        conn.request("POST", path, body=raw, headers=wire_headers)
         response = conn.getresponse()
         chunks = bytearray()
         while True:
@@ -2690,6 +2738,8 @@ class AgentManager:
             "name": data.get("name"),
             "format": data.get("format"),
             "format_name": data.get("format_name"),
+            "format_confidence": data.get("format_confidence") or "unknown",
+            "extension_only": bool(data.get("extension_only")),
             "size": data.get("size"),
             "counts": data.get("counts"),
             "summary": (data.get("summary") or [])[:12],
@@ -3274,6 +3324,8 @@ class AgentManager:
             "# TakeApart 快速剖析（模型）", "",
             f"- 文件：`{brief.get('path') or ''}`",
             f"- 格式：{brief.get('format_name') or brief.get('format') or '?'}",
+            f"- 格式置信度：{brief.get('format_confidence') or 'unknown'}" +
+            ("（仅依据扩展名，未验证私有头部）" if brief.get("extension_only") else ""),
             f"- 大小：{int(brief.get('size') or 0):,} 字节",
             f"- 规模：张量 {counts.get('tensors', 0)} / 成员 {counts.get('members', 0)}",
             f"- 安全审计发现：{brief.get('findings', 0)} 项",

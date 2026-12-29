@@ -277,6 +277,8 @@ def main():
 
         pkl_rce = rootfs / "oem" / "models" / "postproc_hook.pkl"
         pkl_rce.write_bytes(_make_malicious_pickle())
+        rkllm_hint = rootfs / "oem" / "models" / "edge_hint.rkllm"
+        rkllm_hint.write_bytes(b"private RKLLM sample without a public header")
 
         print("[1] Deep RKNN v2 container parser & custom_op audit")
         rknn_res = modelfmt.analyze(str(rknn_ok))
@@ -316,6 +318,11 @@ def main():
         assert sm["max_layers_spanned"] == 4, sm
         assert sm["soc"] == "RK3588", sm
         assert sm["cross_layer_findings"] >= 4, sm
+        assert isinstance(rep.get("rootfs_scan"), dict), rep.get("rootfs_scan")
+        assert "truncated" in rep["rootfs_scan"], rep["rootfs_scan"]
+        hint = next(item for item in rep["stages"]["models"]["items"] if item["name"] == rkllm_hint.name)
+        assert hint["format"] == "rkllm" and hint["format_confidence"] == "extension", hint
+        assert hint["extension_only"] is True, hint
 
         rule_ids = {f["rule_id"] for f in rep["findings"]}
         for expected_rule in (

@@ -86,6 +86,7 @@ jobs:
       - name: Resource telemetry and cache release checks
         run: |
           python tests/smoke_resources.py
+          python tests/smoke_upload_limits.py
           python tests/smoke_agent_transport.py
           python tests/smoke_model_runner.py
           python tests/smoke_agent_transcript.py

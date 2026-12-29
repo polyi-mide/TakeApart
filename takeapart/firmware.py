@@ -38,6 +38,8 @@ MAX_DEEP = 32 * 1024 * 1024
 DEFAULT_DEEP = 8 * 1024 * 1024
 MAX_UNPACK = 512 * 1024 * 1024
 MAX_FILES = 10000
+MAX_ARCHIVE_SECONDS = 60
+MAX_ARCHIVE_RATIO = 1000
 
 _DEEP_CACHE = {}
 _DEEP_CACHE_MAX = 4
@@ -577,16 +579,47 @@ def _dst_for(base, name):
     return base.joinpath(*parts)
 
 
-def _copy_limited(src, dst, remain):
+def _safe_archive_dst(base, name):
+    """Resolve an archive member and reject symlink/reparse escapes."""
+    dst = _dst_for(base, name)
+    if dst is None:
+        return None
+    try:
+        base_real = base.resolve()
+        dst_real = dst.resolve(strict=False)
+        if dst_real != base_real and base_real not in dst_real.parents:
+            return None
+        cur = dst.parent
+        while cur != base_real and base_real in cur.parents:
+            if cur.is_symlink():
+                return None
+            cur = cur.parent
+    except OSError:
+        return None
+    return dst
+
+
+def _copy_limited(src, dst, remain, deadline=None):
     dst.parent.mkdir(parents=True, exist_ok=True)
     total = 0
-    with open(dst, "wb") as f:
-        while total < remain:
-            chunk = src.read(min(1 << 20, remain - total))
-            if not chunk:
-                break
-            f.write(chunk)
-            total += len(chunk)
+    temp = dst.with_name(dst.name + ".part")
+    try:
+        with open(temp, "wb") as f:
+            while total < remain:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError("归档解包超过时间上限")
+                chunk = src.read(min(1 << 20, remain - total))
+                if not chunk:
+                    break
+                f.write(chunk)
+                total += len(chunk)
+        os.replace(temp, dst)
+    except Exception:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
     return total
 
 
@@ -662,26 +695,55 @@ def _archive_view(source, offset=0, size=0):
     return _WindowFile(Path(source).open("rb"), offset, size)
 
 
+def _zip_entry_count(view):
+    """Read the EOCD count before ZipFile builds a central-directory list."""
+    try:
+        end = view.seek(0, 2)
+        view.seek(max(0, end - 65557), 0)
+        tail = view.read()
+        pos = tail.rfind(b"PK\x05\x06")
+        if pos < 0 or pos + 22 > len(tail):
+            return None
+        count = struct.unpack_from("<H", tail, pos + 10)[0]
+        if count != 0xFFFF:
+            return count
+        # ZIP64 EOCD record. The total-entry field is 32 bytes after its sig.
+        z64 = tail.rfind(b"PK\x06\x06", 0, pos)
+        if z64 >= 0 and z64 + 40 <= len(tail):
+            return int(struct.unpack_from("<Q", tail, z64 + 32)[0])
+    except (OSError, struct.error, ValueError):
+        pass
+    finally:
+        try:
+            view.seek(0)
+        except Exception:
+            pass
+    return None
+
+
 def _unpack_tar(blob, base, offset=0, size=0):
     files = total = 0
     skipped = 0
     note = ""
+    deadline = time.monotonic() + MAX_ARCHIVE_SECONDS
     view = _archive_view(blob, offset, size)
     try:
         with tarfile.open(fileobj=view, mode="r:*") as tf:
             try:
                 for m in tf:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("归档解包超过时间上限")
                     if files >= MAX_FILES or total >= MAX_UNPACK:
                         note = "达到解包上限"
                         break
                     if m.isdir():
-                        dst = _dst_for(base, m.name)
+                        dst = _safe_archive_dst(base, m.name)
                         if dst:
                             dst.mkdir(parents=True, exist_ok=True)
                         continue
                     if not m.isfile():
                         continue
-                    dst = _dst_for(base, m.name)
+                    dst = _safe_archive_dst(base, m.name)
                     if not dst:
                         continue
                     remain = MAX_UNPACK - total
@@ -698,13 +760,17 @@ def _unpack_tar(blob, base, offset=0, size=0):
                         continue
                     try:
                         with src:
-                            total += _copy_limited(src, dst, remain)
+                            total += _copy_limited(src, dst, remain, deadline)
+                    except TimeoutError:
+                        raise
                     except (tarfile.TarError, OSError):
                         skipped += 1
                         continue
                     files += 1
             except (tarfile.TarError, OSError) as e:
                 note = _note_add(note, f"解包中断: {e}")
+            except TimeoutError as e:
+                note = _note_add(note, str(e))
     finally:
         view.close()
     if skipped:
@@ -716,36 +782,50 @@ def _unpack_zip(blob, base, offset=0, size=0):
     files = total = 0
     skipped = 0
     note = ""
+    deadline = time.monotonic() + MAX_ARCHIVE_SECONDS
     view = _archive_view(blob, offset, size)
     try:
+        count = _zip_entry_count(view)
+        if count is not None and count > MAX_FILES:
+            raise RuntimeError(f"ZIP 条目超过 {MAX_FILES} 个，已拒绝")
         with zipfile.ZipFile(view) as zf:
             infos = zf.infolist()
             if len(infos) > MAX_FILES:
                 note = f"条目超过 {MAX_FILES} 个，已截断"
                 infos = infos[:MAX_FILES]
             for info in infos:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("归档解包超过时间上限")
                 if files >= MAX_FILES or total >= MAX_UNPACK:
                     note = "达到解包上限"
                     break
                 if info.is_dir():
-                    dst = _dst_for(base, info.filename)
+                    dst = _safe_archive_dst(base, info.filename)
                     if dst:
                         dst.mkdir(parents=True, exist_ok=True)
                     continue
-                dst = _dst_for(base, info.filename)
+                dst = _safe_archive_dst(base, info.filename)
                 if not dst:
                     continue
                 remain = MAX_UNPACK - total
                 if info.file_size > remain:
                     note = "达到解包上限"
                     break
+                if info.file_size > max(1, info.compress_size) * MAX_ARCHIVE_RATIO:
+                    skipped += 1
+                    note = _note_add(note, "跳过异常压缩比条目")
+                    continue
                 try:
                     with zf.open(info) as src:
-                        total += _copy_limited(src, dst, remain)
+                        total += _copy_limited(src, dst, remain, deadline)
+                except TimeoutError:
+                    raise
                 except (RuntimeError, NotImplementedError, zipfile.BadZipFile, OSError):
                     skipped += 1
                     continue
                 files += 1
+    except TimeoutError as e:
+        note = _note_add(note, str(e))
     finally:
         view.close()
     if skipped:

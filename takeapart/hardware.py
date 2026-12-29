@@ -24,6 +24,10 @@ SCH_UNIT_MM = 0.254
 MAX_OLE_STREAM_BYTES = 512 * 1024 * 1024
 MAX_OLE_TOTAL_BYTES = 768 * 1024 * 1024
 MAX_OLE_STREAMS = 128
+MAX_PROJECT_TEXT_BYTES = 16 * 1024 * 1024
+MAX_PROJECT_DOCUMENTS = 64
+MAX_PROJECT_DOCUMENT_BYTES = 512 * 1024 * 1024
+MAX_PROJECT_TOTAL_DOCUMENT_BYTES = 768 * 1024 * 1024
 
 
 class _OleReadBudget:
@@ -3455,16 +3459,21 @@ def _render_sch(w, h, components, wires, labels, texts, sheet_props, bbox=None,
 
 
 def _resolve_proj_doc(base: Path, rel: str):
-    p = (base / rel.replace("\\", "/")).resolve() if not os.path.isabs(rel) else Path(rel)
+    base = base.resolve()
+    raw = Path(rel.replace("\\", "/"))
+    p = (base / raw).resolve() if not raw.is_absolute() else raw.resolve()
+    try:
+        p.relative_to(base)
+    except ValueError:
+        return None
     if p.is_file():
         return p
     want = os.path.basename(rel.replace("\\", "/")).lower()
     search_dirs = [base]
-    if base.parent and base.parent != base:
-        for sub in ("SCH", "PCB", "sch", "pcb", "Schematic", "Layout"):
-            d = base.parent / sub
-            if d.is_dir() and d not in search_dirs:
-                search_dirs.append(d)
+    for sub in ("SCH", "PCB", "sch", "pcb", "Schematic", "Layout"):
+        d = base / sub
+        if d.is_dir() and d not in search_dirs:
+            search_dirs.append(d)
     for d in search_dirs:
         try:
             for q in d.iterdir():
@@ -3477,10 +3486,18 @@ def _resolve_proj_doc(base: Path, rel: str):
 
 # ------------------------------------------------------------------ project
 def _load_project_impl(path):
-    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    project_path = Path(path).resolve()
+    try:
+        project_size = project_path.stat().st_size
+    except OSError as exc:
+        raise RuntimeError("无法读取工程文件：%s" % exc) from exc
+    if project_size > MAX_PROJECT_TEXT_BYTES:
+        raise RuntimeError("工程文件超过 %d MiB 安全上限" % (MAX_PROJECT_TEXT_BYTES // (1024 * 1024)))
+    text = project_path.read_text(encoding="utf-8", errors="replace")
     docs = []
     seen_docs = set()
-    base = Path(path).parent
+    docs_truncated = False
+    base = project_path.parent
     section = ""
     for line in text.splitlines():
         line = line.strip()
@@ -3496,17 +3513,25 @@ def _load_project_impl(path):
                 continue
             if k_low == "documentpath" and v.lower().endswith((".schdoc", ".pcbdoc", ".pcblib", ".schlib")):
                 if v not in seen_docs:
+                    if len(docs) >= MAX_PROJECT_DOCUMENTS:
+                        docs_truncated = True
+                        continue
                     seen_docs.add(v)
                     docs.append(v)
     if not docs:
         try:
-            docs = [p.name for p in sorted(base.iterdir())
-                    if p.suffix.lower() in (".schdoc", ".pcbdoc", ".pcblib", ".schlib")]
+            candidates = [p.name for p in sorted(base.iterdir())
+                          if p.suffix.lower() in (".schdoc", ".pcbdoc", ".pcblib", ".schlib")]
+            docs_truncated = len(candidates) > MAX_PROJECT_DOCUMENTS
+            docs = candidates[:MAX_PROJECT_DOCUMENTS]
         except OSError:
             docs = []
     warnings = []
+    if docs_truncated:
+        warnings.append("工程文档超过 %d 份，仅处理前 %d 份" % (MAX_PROJECT_DOCUMENTS, MAX_PROJECT_DOCUMENTS))
     parsed = []
     pcb_files = []
+    total_document_bytes = 0
     for rel in docs:
         low = rel.lower()
         if low.endswith(".pcbdoc"):
@@ -3525,6 +3550,16 @@ def _load_project_impl(path):
             warnings.append("工程引用的原理图不存在：%s" % rel)
             continue
         try:
+            doc_size = int(p.stat().st_size)
+            if doc_size > MAX_PROJECT_DOCUMENT_BYTES:
+                warnings.append("跳过 %s：文档超过 %d MiB 安全上限" % (
+                    rel, MAX_PROJECT_DOCUMENT_BYTES // (1024 * 1024)))
+                continue
+            if total_document_bytes + doc_size > MAX_PROJECT_TOTAL_DOCUMENT_BYTES:
+                warnings.append("跳过 %s：工程文档累计读取量超过 %d MiB 安全上限" % (
+                    rel, MAX_PROJECT_TOTAL_DOCUMENT_BYTES // (1024 * 1024)))
+                continue
+            total_document_bytes += doc_size
             ole = OleFileIO(str(p))
             try:
                 parsed.append(_sch_sheet_data(p, ole))

@@ -28,7 +28,9 @@ TakeApart 假设操作系统、当前用户、安装目录和选用的调试工�
 
 使用远程模型时，提问、路径、字符串、反编译结果和工具输出可能发送到服务提供方。只允许本机处理的数据应使用离线功能，并核查模型端点、命令行工具和 MCP 服务的实际去向。工具的只读标记无法保证第三方服务的行为。
 
-助手 HTTP 客户端会拒绝回环以外的私网、链路本地、保留地址、云元数据地址和常见内部域名，也会拒绝 URL 中内嵌用户名或密码。公网服务仍需用户自行确认域名、证书、服务商的留存和合规要求。模型响应有 32 MiB 上限，请求有总时限。模型试跑只允许已探测的 llama.cpp / Ollama runner，输入文件必须与模型同目录或位于项目 `data/`，运行器使用临时工作目录、受限环境和有界输出。
+助手 HTTP 客户端会拒绝回环以外的私网、链路本地、保留地址、云元数据地址和常见内部域名，也会拒绝 URL 中内嵌用户名或密码。域名校验通过后，连接会固定到同一份已验证的公网 IP，同时保留原主机名用于 Host/SNI，降低 DNS 重绑定窗口。公网服务仍需用户自行确认域名、证书、服务商的留存和合规要求。模型响应有 32 MiB 上限，请求有总时限。模型试跑只允许已探测的 llama.cpp / Ollama runner，输入文件必须与模型同目录或位于项目 `data/`，拒绝网络、插件和外部模型参数，运行器使用临时工作目录、受限环境和 200 KiB 有界输出。
+
+上传接口限制单文件 16 GiB、共享暂存区 16.5 GiB，并在全局锁内预检当前占用。内容先写入 `.part` 文件，完整校验后才原子替换为最终文件，失败时清理临时文件。固件 tar/ZIP 提取会预检中央目录条目数，限制压缩比、60 秒总时间和输出量，解析前复核真实路径，避免符号链接或并发写入越界。多页 Altium 工程限制 64 份文档、16 MiB 工程清单和 768 MiB 累计原理图文件，并拒绝工程目录之外的绝对路径。
 
 ## 固件解密与明文留存
 
@@ -42,7 +44,7 @@ TakeApart 假设操作系统、当前用户、安装目录和选用的调试工�
 
 ## 数据留存与分发
 
-- Windows 上的 API 密钥使用 DPAPI 保护。更换用户或电脑后可能需要重新填写。对话、报告和工程路径仍需单独保护。
+- Windows 上的 API 密钥使用 DPAPI 保护。更换用户或电脑后可能需要重新填写。对话、报告和工程路径仍需单独保护。上传、归档和工程解析的预算是进程级限制，多任务并行时仍应观察系统整体磁盘和内存。
 - `data/agent_sessions/` 默认保留最近 20 份自动保存的对话，可能包含工具输出。自动保存和“导出对话”都会先脱敏常见密钥、令牌、PEM 和长十六进制材料，但仍应按敏感资料管理。可用“清除历史记录”删除。导出的 `data/reports/`、解包结果和另存的副本需要单独管理。
 - 发布前检查包内配置、日志和样本。[Ghidra 下载脚本](../scripts/fetch-ghidra.ps1)包含版本和校验值。遇到校验失败先查明来源。固件体检返回 `truncated=true` 时，报告只覆盖部分文件。
 
@@ -68,7 +70,9 @@ Responses use `no-store` and a content security policy restricts script sources.
 - Assignments, increments, decrements and function calls in `dbg_eval` can change state. Approval checks cannot sandbox the target.
 - The project, `data/` and current target directory are in the default read scope. Approving another file covers that file. Approving a directory extends access to its contents. Protect sensitive files such as `config.json` and `session.token`.
 - Firmware checks mask credentials by default. Approving `fw_health` with `reveal=true` may put plaintext in the model context. Remote providers may receive prompts, paths, strings, decompiled code and tool results. For local-only work, verify the actual model endpoints, CLI tools and MCP services before use.
-- The assistant HTTP client rejects non-loopback private, link-local, reserved and cloud-metadata destinations, along with common internal names and credentials embedded in URLs. Public endpoints still require your review of the domain, certificate, provider retention and compliance. Responses are capped at 32 MiB and each request has a total deadline. Model test runs accept only detected llama.cpp / Ollama runners, keep the input beside the model or under project `data/`, and use a temporary working directory, restricted environment and bounded output.
+- The assistant HTTP client rejects non-loopback private, link-local, reserved and cloud-metadata destinations, along with common internal names and credentials embedded in URLs. After DNS validation it connects to the same validated public IP while preserving the original hostname for Host/SNI, reducing the rebinding window. Public endpoints still require your review of the domain, certificate, provider retention and compliance. Responses are capped at 32 MiB and each request has a total deadline. Model test runs accept only detected llama.cpp / Ollama runners, reject network, plugin and external-model flags, keep the input beside the model or under project `data/`, and use a temporary working directory with 200 KiB bounded output.
+
+Uploads enforce a 16 GiB per-file limit and a 16.5 GiB shared staging budget. A global preflight lock, `.part` file and atomic replacement prevent concurrent uploads from exceeding the budget or leaving partial final files. Firmware tar/ZIP extraction prechecks central-directory entries, limits compression ratio, total time and output, rechecks resolved destinations and avoids symlink escapes. Multi-page Altium projects accept at most 64 documents, a 16 MiB manifest and 768 MiB of schematic files, and reject absolute references outside the project directory.
 
 ### Firmware decryption and plaintext
 

@@ -24,6 +24,7 @@ from . import svd_dtb
 
 MAX_AUTO_MODELS = 12
 MAX_ROOTFS_SCAN_FILES = 1500
+MAX_ROOTFS_SCAN_SECONDS = 30
 MAX_BINARY_PROBE_BYTES = 2 * 1024 * 1024
 MAX_SCRIPT_PROBE_BYTES = 256 * 1024
 MAX_CHAINS = 40
@@ -75,6 +76,18 @@ def _file_uri(path_str: str) -> str:
     return Path(s).name
 
 
+def _bounded_files(root: Path, limit: int):
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False,
+                                                onerror=lambda _e: None):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for fn in sorted(filenames):
+            yield Path(dirpath) / fn
+            seen += 1
+            if seen >= limit:
+                return
+
+
 def _scan_rootfs_deep_links(root_dir: Path, model_basenames: list[str]) -> dict:
     """扫描解包目录中的启动脚本、ELF 守护进程与 Python/Shell 推理脚本，精确建立：
     - 启动链 -> 守护进程
@@ -82,10 +95,21 @@ def _scan_rootfs_deep_links(root_dir: Path, model_basenames: list[str]) -> dict:
     - 守护进程/脚本 -> 具体端侧模型文件名与推理运行时（rknn_init / OrtSession / torch.load / pickle.load / tflite）
     """
     init_map: dict[str, list[str]] = {}  # binary_name -> [init_script_rel]
+    deadline = time.monotonic() + MAX_ROOTFS_SCAN_SECONDS
+    truncated = False
+    stop_reason = ""
+    visited_files = 0
     for rel_dir in ("etc/inittab", "etc/rc.local", "etc/init.d", "etc/systemd/system", "lib/systemd/system", "oem", "userdata"):
+        if time.monotonic() > deadline:
+            truncated, stop_reason = True, "deadline"
+            break
         p = root_dir / rel_dir
-        cands = [p] if p.is_file() else (sorted(p.rglob("*")) if p.is_dir() else [])
-        for fp in cands[:80]:
+        cands = [p] if p.is_file() else (_bounded_files(p, 80) if p.is_dir() else [])
+        for fp in cands:
+            visited_files += 1
+            if time.monotonic() > deadline:
+                truncated, stop_reason = True, "deadline"
+                break
             try:
                 if fp.is_symlink() or not fp.is_file() or fp.stat().st_size > 128 * 1024:
                     continue
@@ -130,9 +154,16 @@ def _scan_rootfs_deep_links(root_dir: Path, model_basenames: list[str]) -> dict:
 
     walked = 0
     for dirpath, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False, onerror=lambda e: None):
+        if time.monotonic() > deadline:
+            truncated, stop_reason = True, "deadline"
+            break
         dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in ("proc", "sys", "dev", "usr/share"))
         for fn in sorted(filenames):
+            if time.monotonic() > deadline:
+                truncated, stop_reason = True, "deadline"
+                break
             if walked >= MAX_ROOTFS_SCAN_FILES:
+                truncated, stop_reason = True, "file_budget"
                 break
             fp = Path(dirpath) / fn
             try:
@@ -143,6 +174,7 @@ def _scan_rootfs_deep_links(root_dir: Path, model_basenames: list[str]) -> dict:
             except OSError:
                 continue
             walked += 1
+            visited_files += 1
             ext = fp.suffix.lower()
             if ext == ".dtb" and len(dtb_files) < 4:
                 dtb_files.append(fp)
@@ -214,6 +246,8 @@ def _scan_rootfs_deep_links(root_dir: Path, model_basenames: list[str]) -> dict:
         "consumers_by_model": consumers_by_model,
         "dtb_files": dtb_files,
         "discovered_models": discovered_models,
+        "scan": {"visited_files": visited_files, "truncated": truncated,
+                 "stop_reason": stop_reason},
     }
 
 
@@ -385,7 +419,8 @@ def run_full_pipeline(
                 md = modelfmt.analyze(str(mp))
             except Exception as e:
                 md = {"path": str(mp), "name": mp.name, "size": 0, "format": "unknown",
-                      "format_name": "解析失败", "findings": [{"level": "warn", "title": "模型解析异常", "detail": str(e)}],
+                      "format_name": "解析失败", "format_confidence": "unknown", "extension_only": False,
+                      "findings": [{"level": "warn", "title": "模型解析异常", "detail": str(e)}],
                       "tensors": [], "metadata": []}
             rel_m = mp.name
             if root_p:
@@ -423,6 +458,8 @@ def run_full_pipeline(
                 "path": str(mp),
                 "format": md.get("format") or "unknown",
                 "format_name": md.get("format_name") or "",
+                "format_confidence": md.get("format_confidence") or "unknown",
+                "extension_only": bool(md.get("extension_only")),
                 "size": md.get("size") or 0,
                 "size_label": _fmt_bytes(md.get("size") or 0),
                 "target_platform": t_plat,
@@ -858,6 +895,7 @@ def run_full_pipeline(
             "chains": chains[:MAX_CHAINS],
             "findings": findings[:MAX_FINDINGS],
             "binaries": rootfs_links["binaries"][:20],
+            "rootfs_scan": rootfs_links.get("scan") or {},
         }
     finally:
         if temp_hw is not None:

@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import weakref
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
@@ -21,7 +22,10 @@ _STILL_ACTIVE = 259
 
 _job_handle = None
 _job_lock = threading.Lock()
-_tracked = set()
+# Weak references avoid retaining a completed Popen forever when a caller
+# exits through an unexpected path. Active owners still keep their process
+# object alive, and kill_tracked() snapshots the live entries before cleanup.
+_tracked = weakref.WeakSet()
 _tracked_lock = threading.Lock()
 _k32 = None
 _k32_lock = threading.Lock()

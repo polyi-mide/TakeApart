@@ -37,6 +37,16 @@ def main():
             else:
                 raise AssertionError("arbitrary interpreter was accepted as model runner")
 
+            for bad in ("--server", "--host=0.0.0.0", "--plugin", "--model-url=https://x"):
+                try:
+                    server._validate_runner_argv(["llama-cli.exe", bad])
+                except HTTPException as exc:
+                    assert exc.status_code == 403
+                else:
+                    raise AssertionError(f"dangerous runner option was accepted: {bad}")
+            public = server._runner_public_argv([str(model), "--model", str(model), "prompt secret"])
+            assert public[0] == "model.gguf" and public[1:] == ["--model", "<arg>", "<arg>"]
+
             fake = root / "llama-cli.exe"
             fake.write_bytes(b"not executed")
             with patch.object(server, "_detect_runners", return_value={"llama_cli": str(fake)}):

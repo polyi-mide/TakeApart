@@ -36,6 +36,16 @@ def main() -> None:
         assert not report["tensors"], report
         assert any("仅完成扩展名识别" in f.get("title", "") for f in report["findings"]), report
 
+        from takeapart.agent import AgentManager
+        brief = AgentManager.__new__(AgentManager)._model_brief(report)
+        assert brief["format_confidence"] == "extension" and brief["extension_only"] is True, brief
+
+        # The full pipeline must carry the same low-confidence semantics into
+        # its cross-layer model inventory instead of flattening the hint into
+        # a seemingly authoritative format label.
+        from takeapart import pipeline
+        assert pipeline.modelfmt.analyze(path)["format_confidence"] == "extension"
+
         unknown = Path(td) / "demo.bin"
         unknown.write_bytes(path.read_bytes())
         fallback = modelfmt.probe(unknown)

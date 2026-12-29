@@ -13,6 +13,7 @@
 import os
 import re
 import struct
+import time
 from pathlib import Path
 
 from . import chipdb
@@ -37,6 +38,7 @@ MAX_ROOTFS_EVIDENCE_BYTES = 8 * 1024 * 1024
 MAX_EVIDENCE_FILE_BYTES = 256 * 1024
 MAX_DTB_FILES = 4
 MAX_ROOTFS_SCAN_FILES = 2400
+MAX_ROOTFS_SCAN_SECONDS = 30
 
 _SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 _SRC_LABEL = {"joint": "软硬联合", "hw": "硬件审查", "fw": "固件体检"}
@@ -512,13 +514,25 @@ def _bounded_files(root, limit):
 def _pinpoint_rootfs_targets(root_p: Path):
     """在解包根文件系统里定位启动链拉起的守护进程、硬件交互目标 ELF 与端侧 AI 模型文件。"""
     if not root_p or not root_p.is_dir():
-        return {"init_cmds": [], "elf_targets": [], "ai_models": []}
+        return {"init_cmds": [], "elf_targets": [], "ai_models": [],
+                "scan": {"visited_files": 0, "truncated": False, "stop_reason": ""}}
     init_cmds = []
     init_bins = set()
+    deadline = time.monotonic() + MAX_ROOTFS_SCAN_SECONDS
+    truncated = False
+    stop_reason = ""
+    visited = 0
     for rel_dir in ("etc/inittab", "etc/rc.local", "etc/init.d", "etc/systemd/system", "lib/systemd/system"):
+        if time.monotonic() > deadline:
+            truncated, stop_reason = True, "deadline"
+            break
         p = root_p / rel_dir
         files = [p] if p.is_file() else (_bounded_files(p, 80) if p.is_dir() else [])
         for fp in files:
+            visited += 1
+            if time.monotonic() > deadline:
+                truncated, stop_reason = True, "deadline"
+                break
             try:
                 if fp.is_symlink() or not fp.is_file() or fp.stat().st_size > 128 * 1024:
                     continue
@@ -556,12 +570,20 @@ def _pinpoint_rootfs_targets(root_p: Path):
     scanned_elfs = 0
     visited = 0
     for dirpath, dirnames, filenames in os.walk(root_p, topdown=True, followlinks=False, onerror=lambda e: None):
+        if time.monotonic() > deadline:
+            truncated, stop_reason = True, "deadline"
+            break
         if visited >= MAX_ROOTFS_SCAN_FILES:
+            truncated, stop_reason = True, "file_budget"
             break
         dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in ("proc", "sys", "dev", "usr/share", "lib/modules"))
         for fn in sorted(filenames):
             visited += 1
             if visited > MAX_ROOTFS_SCAN_FILES:
+                truncated, stop_reason = True, "file_budget"
+                break
+            if time.monotonic() > deadline:
+                truncated, stop_reason = True, "deadline"
                 break
             fp = Path(dirpath) / fn
             try:
@@ -613,6 +635,8 @@ def _pinpoint_rootfs_targets(root_p: Path):
         "init_cmds": init_cmds[:16],
         "elf_targets": elf_targets[:16],
         "ai_models": ai_models[:12],
+        "scan": {"visited_files": visited, "truncated": truncated,
+                 "stop_reason": stop_reason},
     }
 
 
@@ -737,10 +761,17 @@ def _rootfs_evidence(root, rootfs_info, dtb_out=None):
         return ev
     scanned = 0
     total = 0
+    visited_dirs = 0
+    deadline = time.monotonic() + MAX_ROOTFS_SCAN_SECONDS
+    truncated = False
+    stop_reason = ""
     dtb_done = 0
     seen = set()
     try:
         for p in sorted(root_p.iterdir()):
+            if time.monotonic() > deadline:
+                truncated, stop_reason = True, "deadline"
+                break
             if not p.is_file():
                 continue
             low = p.name.lower()
@@ -761,10 +792,18 @@ def _rootfs_evidence(root, rootfs_info, dtb_out=None):
             continue
         for dirpath, dirnames, filenames in os.walk(
                 base, topdown=True, followlinks=False, onerror=lambda e: None):
+            visited_dirs += 1
+            if time.monotonic() > deadline:
+                truncated, stop_reason = True, "deadline"
+                break
             dirnames[:] = sorted(d for d in dirnames
                                  if not d.startswith(".") and d not in ("proc", "sys", "dev"))
             for fn in sorted(filenames):
+                if time.monotonic() > deadline:
+                    truncated, stop_reason = True, "deadline"
+                    break
                 if scanned >= MAX_ROOTFS_EVIDENCE_FILES or total >= MAX_ROOTFS_EVIDENCE_BYTES:
+                    truncated, stop_reason = True, "evidence_budget"
                     break
                 p = Path(dirpath) / fn
                 try:
@@ -796,7 +835,11 @@ def _rootfs_evidence(root, rootfs_info, dtb_out=None):
                 total += len(raw)
                 _rootfs_text_evidence(raw.decode("utf-8", "replace"), rel, ev)
             if scanned >= MAX_ROOTFS_EVIDENCE_FILES or total >= MAX_ROOTFS_EVIDENCE_BYTES:
+                truncated, stop_reason = True, "evidence_budget"
                 break
+    ev["_scan"] = {"scanned_files": scanned, "scanned_bytes": total,
+                   "visited_dirs": visited_dirs, "truncated": truncated,
+                   "stop_reason": stop_reason}
     return ev
 
 
@@ -2086,6 +2129,7 @@ def analyze_cross(model, firmware="", rootfs="", debug=None):
         "next_steps": next_steps,
         "firmware": fw_info,
         "rootfs": rootfs_info,
+        "rootfs_scan": (root_ev or {}).get("_scan") or {},
         "audit": audit_info,
         "suggested": suggested,
         "fit": fit,

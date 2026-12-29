@@ -48,6 +48,9 @@ WEB = BASE / "web"
 DATA = BASE / "data"
 DATA.mkdir(parents=True, exist_ok=True)
 DROP_DIR = DATA / "drops"
+MAX_UPLOAD_BYTES = 16 * 1024 ** 3
+MAX_UPLOAD_TOTAL_BYTES = MAX_UPLOAD_BYTES + 512 * 1024 ** 2
+_UPLOAD_LOCK = threading.Lock()
 SETTINGS_PATH = DATA / "config.json"
 
 static = StaticEngine(DATA)
@@ -1069,8 +1072,23 @@ def _safe_drop_name(name):
 def _prune_drops(keep=20, max_older_bytes=512 * 1024 * 1024):
     """限制拖拽上传目录 data/drops 的文件数与历史累计体积（始终保留最新上传的第 1 个文件）。"""
     try:
-        files = sorted((p for p in DROP_DIR.iterdir() if p.is_file()),
-                       key=lambda p: p.stat().st_mtime, reverse=True)
+        now = time.time()
+        files = []
+        for p in DROP_DIR.iterdir():
+            if not p.is_file():
+                continue
+            if p.name.endswith(".part"):
+                # A process crash can leave a partial upload behind. Never
+                # count it toward the budget, and reclaim only old parts so a
+                # currently active upload is not disturbed.
+                try:
+                    if now - p.stat().st_mtime > 3600:
+                        p.unlink()
+                except OSError:
+                    pass
+                continue
+            files.append(p)
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         older_bytes = 0
         for idx, p in enumerate(files):
             if idx == 0:
@@ -1089,47 +1107,74 @@ def _prune_drops(keep=20, max_older_bytes=512 * 1024 * 1024):
         pass
 
 
+def _drop_bytes():
+    total = 0
+    try:
+        for p in DROP_DIR.iterdir():
+            if p.is_file() and not p.name.endswith(".part"):
+                try:
+                    total += int(p.stat().st_size)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
 @app.post("/api/upload")
 async def upload_drop(request: Request, name: str = ""):
     if not name:
         name = request.headers.get("x-file-name", "")
     fname = _safe_drop_name(name)
-    DROP_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    dest = DROP_DIR / f"{stamp}_{fname}"
-    n = 1
-    while dest.exists():
-        dest = DROP_DIR / f"{stamp}-{n}_{fname}"
-        n += 1
-    size = 0
+    content_length = request.headers.get("content-length")
     try:
-        with open(dest, "wb") as out:
-            async for chunk in request.stream():
-                if not chunk:
-                    continue
-                size += len(chunk)
-                if size > 16 * 1024 ** 3:
-                    raise HTTPException(status_code=413, detail="文件超过 16GB 上限")
-                out.write(chunk)
-    except HTTPException:
+        declared = int(content_length) if content_length else 0
+    except ValueError:
+        declared = 0
+    if declared > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="文件超过 16GB 上限")
+    DROP_DIR.mkdir(parents=True, exist_ok=True)
+    # Serialize uploads so two simultaneous requests cannot exceed the shared
+    # drops budget or choose the same destination. The final name appears only
+    # after the .part file is complete and atomically replaced.
+    with _UPLOAD_LOCK:
+        _prune_drops()
+        existing = _drop_bytes()
+        if declared and existing + declared > MAX_UPLOAD_TOTAL_BYTES:
+            raise HTTPException(status_code=413, detail="上传目录总容量超过限制，请先释放旧文件")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dest = DROP_DIR / f"{stamp}_{fname}"
+        n = 1
+        while dest.exists() or dest.with_name(dest.name + ".part").exists():
+            dest = DROP_DIR / f"{stamp}-{n}_{fname}"
+            n += 1
+        part = dest.with_name(dest.name + ".part")
+        size = 0
         try:
-            dest.unlink()
-        except OSError:
-            pass
-        raise
-    except Exception as e:
-        try:
-            dest.unlink()
-        except OSError:
-            pass
-        raise HTTPException(status_code=500, detail=f"写入失败: {e}")
-    if size == 0:
-        try:
-            dest.unlink()
-        except OSError:
-            pass
-        raise HTTPException(status_code=400, detail="收到空文件")
-    _prune_drops()
+            with open(part, "wb") as out:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_BYTES or existing + size > MAX_UPLOAD_TOTAL_BYTES:
+                        raise HTTPException(status_code=413, detail="上传文件或目录总容量超过限制")
+                    out.write(chunk)
+            if size == 0:
+                raise HTTPException(status_code=400, detail="收到空文件")
+            os.replace(part, dest)
+        except HTTPException:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            raise
+        except Exception as e:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            raise HTTPException(status_code=500, detail=f"写入失败: {e}")
+        _prune_drops()
     hint = ""
     try:
         probe = modelfmt.probe(str(dest))
@@ -1403,6 +1448,15 @@ def _expand_runner(cfg, model, prompt, inp):
 
 _SAFE_MODEL_RUNNERS = {"llama-cli.exe", "llama-server.exe", "main.exe", "ollama.exe",
                        "llama-cli", "llama-server", "main", "ollama"}
+_RUNNER_MAX_ARGS = 64
+_RUNNER_MAX_ARG_CHARS = 4096
+_RUNNER_MAX_OUTPUT = 200 * 1024
+_RUNNER_DENY_OPTIONS = (
+    "--server", "--host", "--port", "--listen", "--endpoint", "--proxy",
+    "--plugin", "--grammar-file", "--lora", "--lora-init-with-cpu",
+    "--adapter", "--model-url", "--prompt-file", "--download", "--http",
+    "--socket", "--rpc", "--api-key", "--auth", "--cert", "--key",
+)
 
 
 def _runner_executable(argv):
@@ -1421,6 +1475,33 @@ def _runner_executable(argv):
     if path not in detected and not (path == vendor_root / path.name):
         raise HTTPException(status_code=403, detail="运行器不在已探测的可信路径中")
     return str(path)
+
+
+def _validate_runner_argv(argv):
+    if len(argv) > _RUNNER_MAX_ARGS:
+        raise HTTPException(status_code=400, detail="运行器参数过多")
+    for arg in argv:
+        value = str(arg or "")
+        if len(value) > _RUNNER_MAX_ARG_CHARS:
+            raise HTTPException(status_code=400, detail="运行器单个参数过长")
+        low = value.strip().lower()
+        if low.startswith(_RUNNER_DENY_OPTIONS):
+            raise HTTPException(status_code=403,
+                                detail="运行器参数包含网络、插件或外部加载选项，已拒绝")
+
+
+def _runner_public_argv(argv):
+    """Return option names without exposing model paths or prompt contents."""
+    out = []
+    for i, value in enumerate(argv):
+        value = str(value or "")
+        if i == 0:
+            out.append(os.path.basename(value))
+        elif value.startswith("-"):
+            out.append(value.split("=", 1)[0][:160])
+        else:
+            out.append("<arg>")
+    return out
 
 
 def _runner_input_path(src, inp):
@@ -1476,8 +1557,9 @@ def model_run(req: ModelRunReq):
     argv = _expand_runner(cfg, os.path.abspath(src), prompt, inp)
     exe = _runner_executable(argv)
     argv[0] = exe
+    _validate_runner_argv(argv)
     t0 = time.time()
-    creation = 0x08000000 if os.name == "nt" else 0
+    creation = (0x08000000 | 0x00000200) if os.name == "nt" else 0
     safe_env = {}
     for key in ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "LOCALAPPDATA"):
         if os.environ.get(key):
@@ -1486,33 +1568,60 @@ def model_run(req: ModelRunReq):
     safe_env["PATH"] = exe_dir + os.pathsep + safe_env.get("PATH", "")
     try:
         with tempfile.TemporaryDirectory(prefix="takeapart_runner_", dir=str(DATA)) as run_dir:
-            with tempfile.TemporaryFile() as output_file:
-                proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
-                                        stdout=output_file, stderr=subprocess.STDOUT,
-                                        cwd=run_dir, env=safe_env,
-                                        creationflags=creation)
-                lifecycle.track(proc)
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    cwd=run_dir, env=safe_env,
+                                    creationflags=creation,
+                                    start_new_session=(os.name != "nt"))
+            lifecycle.track(proc)
+            output = bytearray()
+            output_truncated = [False]
+
+            def drain_output():
                 try:
-                    try:
-                        proc.communicate(timeout=cfg.get("timeout", 120))
-                    except subprocess.TimeoutExpired:
-                        lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
-                        proc.communicate()
-                        raise HTTPException(status_code=504,
-                                            detail=f"运行超时（{cfg.get('timeout', 120)}s），已终止运行器")
-                    output_file.seek(0)
-                    out = output_file.read(200001)
+                    while proc.stdout is not None:
+                        chunk = proc.stdout.read(64 * 1024)
+                        if not chunk:
+                            break
+                        room = _RUNNER_MAX_OUTPUT - len(output)
+                        if room > 0:
+                            output.extend(chunk[:room])
+                        if len(chunk) > max(0, room):
+                            output_truncated[0] = True
+                except (OSError, ValueError):
+                    pass
+
+            reader = threading.Thread(target=drain_output, name="model-runner-output", daemon=True)
+            reader.start()
+            try:
+                try:
+                    proc.wait(timeout=cfg.get("timeout", 120))
+                except subprocess.TimeoutExpired:
+                    lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+                    raise HTTPException(status_code=504,
+                                        detail=f"运行超时（{cfg.get('timeout', 120)}s），已终止运行器")
+            finally:
+                try:
+                    reader.join(timeout=2.0)
                 finally:
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
                     lifecycle.untrack(proc)
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"运行器启动失败: {e}")
-    text = (out or b"").decode("utf-8", "replace")
+    text = bytes(output).decode("utf-8", "replace")
+    if output_truncated[0]:
+        text += "\n…[运行器输出已截断]"
     return {"ok": proc.returncode == 0, "code": proc.returncode,
             "elapsed": round(time.time() - t0, 2),
-            "argv": [os.path.basename(argv[0])] + argv[1:],
-            "output": text[:200000]}
+            "runner": os.path.basename(argv[0]),
+            "argv": _runner_public_argv(argv),
+            "output": text}
 
 
 @app.post("/api/static/close")
