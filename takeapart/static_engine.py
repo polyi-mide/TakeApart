@@ -206,6 +206,7 @@ class StaticEngine:
             env["APPDATA"] = env["LOCALAPPDATA"] = str(profile)
             env["TEMP"] = env["TMP"] = str(profile)
         env["TAKEAPART_ROOT"] = str(root)
+        env["TAKEAPART_DATA_DIR"] = str(self.data_dir)
         return env
 
     def _cleanup_stale_projects(self):

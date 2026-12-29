@@ -2,7 +2,7 @@
 
 不依赖任何第三方 MCP SDK：按 JSON-RPC 2.0 在子进程 stdin/stdout 上
 逐行收发，支持 initialize / tools/list / tools/call，用于接入 REA 之类
-的外部分析工具。配置保存在 data/mcp.json，可随时增删服务。
+的外部分析工具。配置保存在 TakeApart 应用数据目录的 mcp.json，可随时增删服务。
 """
 
 import json

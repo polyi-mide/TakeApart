@@ -1,7 +1,7 @@
 """本地小模型（llama.cpp + Qwen2.5-0.5B-Instruct）的下载、启动与推理。
 
 整个模型与运行时都留在本机：样例、反编译结果不会离开这台机器。
-首次使用由界面或 scripts/fetch-llm.ps1 下载到 vendor/llm（模型约 0.5GB），
+首次使用由界面或 scripts/fetch-llm.ps1 下载到可写的本地模型目录（模型约 0.5GB），
 之后完全离线可用。0.5B 只适合简单问答与短片段解释，复杂分析仍建议用云端 API。
 
 对外只暴露 LocalLLM：status / prepare / ensure / chat / stop / shutdown。
@@ -230,7 +230,17 @@ class LocalLLM:
     def __init__(self, base_dir, data_dir=None):
         self.base_dir = Path(base_dir)
         self.data_dir = Path(data_dir or (self.base_dir / "data"))
-        self.llm_dir = self.base_dir / "vendor" / "llm"
+        bundled = self.base_dir / "vendor" / "llm"
+        override = str(os.environ.get("TAKEAPART_LLM_DIR") or "").strip()
+        if override:
+            candidate = Path(os.path.expandvars(override)).expanduser()
+            if not candidate.is_absolute():
+                raise RuntimeError("TAKEAPART_LLM_DIR 必须是绝对路径")
+            self.llm_dir = candidate.resolve()
+        else:
+            bundled_ready = ((bundled / "llama-server.exe").is_file()
+                             and (bundled / "models" / MODEL_NAME).is_file())
+            self.llm_dir = bundled if bundled_ready else self.data_dir / "models" / "llm"
         self.server_exe = self.llm_dir / "llama-server.exe"
         self.model_path = self.llm_dir / "models" / MODEL_NAME
         self.log_path = self.data_dir / "logs" / "llm.log"

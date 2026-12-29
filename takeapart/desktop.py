@@ -18,16 +18,18 @@ sys.path.insert(0, str(ROOT))
 import uvicorn
 
 from takeapart import lifecycle, session_auth
+from takeapart.runtime_paths import app_data_dir
 
 APP_TITLE = "TakeApart · 逆向工作台"
 _SINGLE_MUTEX = "Local\\TakeApart.Desktop.SingleInstance"
-_WINDOW_CFG = ROOT / "data" / "window.json"
+_APP_DATA = app_data_dir(ROOT)
+_WINDOW_CFG = _APP_DATA / "window.json"
 _mutex_handle = None
 _log_file = None
 
 
 def _log_path():
-    d = ROOT / "data"
+    d = _APP_DATA
     d.mkdir(parents=True, exist_ok=True)
     return d / "desktop.log"
 
@@ -250,7 +252,7 @@ def open_fallback_window(url):
         return None
     return subprocess.Popen([
         str(exe), f"--app={url}", "--window-size=1500,950",
-        f"--user-data-dir={ROOT / 'data' / 'edge-profile'}",
+        f"--user-data-dir={_APP_DATA / 'edge-profile'}",
     ])
 
 
@@ -495,7 +497,7 @@ def main():
     server, th = start_server(port)
     try:
         if not wait_ready(base, token):
-            _msgbox("本地服务启动失败，详情见 data\\desktop.log", error=True)
+            _msgbox(f"本地服务启动失败，详情见 {_log_path()}", error=True)
             return 1
         if not run_window(url, base, token, browser_pids):
             fallback_proc = open_fallback_window(url)

@@ -12,9 +12,10 @@
 import os
 import secrets
 from pathlib import Path
+from .runtime_paths import app_data_dir
 
 BASE = Path(__file__).resolve().parent.parent
-TOKEN_FILE = BASE / "data" / "session.token"
+TOKEN_FILE = app_data_dir(BASE) / "session.token"
 _TOKEN = None
 
 

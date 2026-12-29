@@ -1,8 +1,56 @@
 """Private, writable paths for native tools with restricted Windows path support."""
 import hashlib
+import json
 import os
 import tempfile
 from pathlib import Path
+
+
+def _truthy(value):
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _portable_build(base_dir):
+    """Return whether ``base_dir`` is an explicitly built portable package."""
+    if _truthy(os.environ.get("TAKEAPART_PORTABLE")):
+        return True
+    try:
+        marker = Path(base_dir) / "data" / "build.json"
+        if not marker.is_file() or marker.stat().st_size > 256 * 1024:
+            return False
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        return isinstance(payload, dict) and bool(payload.get("portable"))
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return False
+
+
+def app_data_dir(base_dir=None):
+    """Return the writable runtime data root without polluting the source tree.
+
+    ``TAKEAPART_DATA_DIR`` is an explicit override for CI and managed installs.
+    Portable release bundles keep their relative ``data`` directory so the whole
+    bundle remains movable.  A source checkout uses the per-user application
+    data directory.  Test mode keeps the historical project directory because
+    the smoke harness intentionally reads ``data/session.token``.
+    """
+    base = Path(base_dir or Path(__file__).resolve().parent.parent).absolute()
+    override = str(os.environ.get("TAKEAPART_DATA_DIR") or "").strip()
+    if override:
+        root = Path(os.path.expandvars(override)).expanduser()
+        if not root.is_absolute():
+            raise RuntimeError("TAKEAPART_DATA_DIR 必须是绝对路径")
+    elif _truthy(os.environ.get("TAKEAPART_TEST")):
+        root = base / "data"
+    elif _portable_build(base):
+        root = base / "data"
+    elif os.name == "nt":
+        parent = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        root = Path(parent) / "TakeApart" / "data"
+    else:
+        parent = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+        root = Path(parent) / "TakeApart" / "data"
+    root.mkdir(parents=True, exist_ok=True)
+    return root.resolve()
 
 
 def compatible(path):

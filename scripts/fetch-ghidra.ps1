@@ -27,7 +27,23 @@ $Scripts = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root = Split-Path -Parent $Scripts
 $Vendor = Join-Path $Root "vendor"
 $SitePackages = Join-Path $Vendor "python\Lib\site-packages"
-$StateFile = Join-Path $Root "data\ghidra.json"
+$portable = $false
+try {
+    if ($env:TAKEAPART_PORTABLE -match '^(1|true|yes|on)$') { $portable = $true }
+    $marker = Join-Path $Root "data\build.json"
+    if ((Test-Path -LiteralPath $marker) -and ((Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json).portable)) { $portable = $true }
+} catch {}
+$dataRoot = $env:TAKEAPART_DATA_DIR
+if (-not $dataRoot) {
+    if ($portable) { $dataRoot = Join-Path $Root "data" }
+    else {
+        $localAppData = $env:LOCALAPPDATA
+        if (-not $localAppData) { $localAppData = Join-Path $HOME "AppData\Local" }
+        $dataRoot = Join-Path $localAppData "TakeApart\data"
+    }
+}
+New-Item -ItemType Directory -Force -Path $dataRoot | Out-Null
+$StateFile = Join-Path $dataRoot "ghidra.json"
 if (-not $CacheDir) { $CacheDir = Join-Path $env:TEMP "takeapart-downloads" }
 New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
 

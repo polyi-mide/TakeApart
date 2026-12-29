@@ -40,7 +40,7 @@ In the hardware workspace, select **全链路分析** (Full-chain analysis) to t
 | Filesystems and flash | ext4, SquashFS (including Zstd), CramFS, JFFS2 log replay, UBI volume reconstruction, UBIFS extraction |
 | Hardware description | Device trees (DTB / DTS / DTSI), CMSIS-SVD peripheral maps |
 
-Offline extraction of raw UBIFS images encrypted with the default fscrypt v2 policy (AES-256-XTS / CBC-CTS) requires a matching 64-byte binary master key. Specify the key file through the local CLI only. TakeApart neither sends the key over HTTP nor saves it in settings. Plaintext remains in `data/fw/` after exit. See [CLI usage and plaintext retention](docs/security.md#firmware-decryption-and-plaintext).
+Offline extraction of raw UBIFS images encrypted with the default fscrypt v2 policy (AES-256-XTS / CBC-CTS) requires a matching 64-byte binary master key. Specify the key file through the local CLI only. TakeApart neither sends the key over HTTP nor saves it in settings. Plaintext remains in the `fw/` subdirectory of TakeApart's application-data root after exit. See [CLI usage and plaintext retention](docs/security.md#firmware-decryption-and-plaintext).
 
 | Firmware scan | Model inspector |
 | --- | --- |
@@ -50,17 +50,9 @@ Offline extraction of raw UBIFS images encrypted with the default fscrypt v2 pol
 
 ### 3. Does execution reach this branch?
 
-Follow strings and cross-references in Ghidra to find a function. Read the decompiled code alongside the control-flow graph, then set a breakpoint in GDB. Step through the code to see which registers change and where pointers lead. You can also analyze standalone Windows PE and Linux ELF files.
+Follow strings and cross-references in Ghidra to find a function. Read the decompiled code alongside the control-flow graph, then set a breakpoint in GDB to inspect register and pointer changes. Standalone Windows PE and Linux ELF files are supported as well.
 
-Static results can also produce a bounded function evidence graph. Each function receives a stable `evidence_id`, call edges retain their reference sites, and unresolved indirect targets remain explicit external/unknown nodes with truncation and fan-in/fan-out metadata. The assistant and full-chain report can therefore reuse the same reviewable reverse evidence instead of presenting a heuristic as a fact.
-
-The `/api/static/cfg` route and the assistant `cfg` tool add a TakeApart-owned bounded instruction decoder. It emits instruction IR, basic blocks, control-flow edges, direct calls, register read/write summaries and reaching-definition data flow from the already-open byte window. The four-layer pipeline continues confirmed MMIO functions into CFG blocks and register-flow evidence. Unsupported architectures, out-of-window targets, indirect branches and unresolved register uses stay explicit as unknown or low-confidence evidence, and the decoder does not call IDA or Ghidra internals. See the [reverse core design](docs/reverse_core.en.md).
-
-You can also run `native_scan` before starting Ghidra. It performs bounded local triage of ELF, PE or a caller-specified raw image, indexes segments, symbols, strings, direct call targets and `/dev` or `/sys` hardware-path leads, then sends function windows to the self-owned CFG decoder. Hardware paths are explicitly `string_literal/inferred` leads. Results distinguish complete, partial and unknown coverage.
-
-For Rockchip update packages, the pipeline reads only RKFW/RKAF/FIT headers and records partition names, offsets and sizes as stable firmware evidence nodes. It does not copy the whole image to build this index.
-
-For Cortex-M, open the **硬件探针 · SWD** (Hardware Probe) panel from the hardware workspace. When TakeApart recognizes a supported STM32 chip, it automatically suggests a target configuration, such as OpenOCD’s `target/stm32f4x.cfg` for STM32F4. Review the settings and connect via OpenOCD, pyOCD or J-Link GDB Server. You’ll need a compatible probe, drivers and the corresponding debug tools.
+TakeApart’s bounded reverse core turns static results into function evidence graphs with `evidence_id`, CFGs, register summaries and reaching-definition data flow. `native_scan` provides local triage for ELF, PE and raw images without starting Ghidra. Rockchip partitions are indexed read-only, and confirmed MMIO functions can continue into the software-hardware evidence chain. Indirect branches, unsupported architectures and inferred hardware paths remain explicit as unknown or low-confidence evidence. See the [reverse core design](docs/reverse_core.en.md). The **硬件探针 · SWD** (Hardware Probe) panel suggests OpenOCD, pyOCD or J-Link settings for recognized Cortex-M chips.
 
 | Ghidra decompiler | Call graph |
 | --- | --- |
@@ -84,7 +76,7 @@ For Cortex-M, open the **硬件探针 · SWD** (Hardware Probe) panel from the h
 
 ## Quick start
 
-**Requirements** · Windows 10/11 x64 and Microsoft Edge WebView2 Runtime. First launch downloads about 1–2 GB of dependencies. Once installed, board analysis, firmware extraction, decompilation and local debugging work offline.
+**Requirements** · Windows 10/11 x64 and Microsoft Edge WebView2 Runtime. First launch downloads about 1–2 GB of dependencies. Once installed, board analysis, firmware extraction, decompilation and local debugging work offline. A source checkout stores runtime data in `%LOCALAPPDATA%\TakeApart\data` by default, while portable bundles keep using their bundled `data\` directory. Set `TAKEAPART_DATA_DIR` to an absolute path when a managed location is required.
 
 1. Download `TakeApart-<version>-source-windows-x64.zip` from [Releases](https://github.com/polyi-mide/TakeApart/releases). Extract the entire source and launcher package, then double-click `TakeApart.exe`. From a Git checkout, double-click [start.bat](start.bat).
 2. Open a single file in its workspace, or select **工程** (Project) in the toolbar to associate board files and firmware with the same device.

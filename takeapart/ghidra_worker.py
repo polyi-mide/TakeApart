@@ -27,6 +27,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 BASE_DIR = Path(os.environ.get("TAKEAPART_ROOT") or Path(__file__).absolute().parent.parent)
+DATA_DIR = Path(os.environ.get("TAKEAPART_DATA_DIR") or (BASE_DIR / "data"))
 MAX_IPC_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_PATCH_BYTES = 1024 * 1024
 MAX_TEXT_FIELD = 4096
@@ -472,7 +473,7 @@ class Worker:
         self.requested_proc = proc
         self.lang_id = lang_id
 
-        proj_dir = BASE_DIR / "data" / "db" / "projects" / f"p{os.getpid()}_{self.seq:04d}"
+        proj_dir = DATA_DIR / "db" / "projects" / f"p{os.getpid()}_{self.seq:04d}"
         shutil.rmtree(proj_dir, ignore_errors=True)
         proj_dir.mkdir(parents=True, exist_ok=True)
         self.project_dir = proj_dir

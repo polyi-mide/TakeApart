@@ -48,11 +48,30 @@ from . import reverse_core
 from . import cfg_core
 from . import reverse_skills
 from . import native_core
+from .runtime_paths import app_data_dir
 
 BASE = Path(__file__).resolve().parent.parent
 WEB = BASE / "web"
-DATA = BASE / "data"
+LEGACY_DATA = BASE / "data"
+DATA = app_data_dir(BASE)
 DATA.mkdir(parents=True, exist_ok=True)
+
+
+def _seed_runtime_templates():
+    """Copy only small package templates into a new per-user data root."""
+    if DATA == LEGACY_DATA.resolve():
+        return
+    for name in ("config.json", "mcp.json", "model_test.json", "ghidra.json"):
+        source = LEGACY_DATA / name
+        target = DATA / name
+        try:
+            if source.is_file() and not target.exists() and source.stat().st_size <= 2 * 1024 * 1024:
+                shutil.copyfile(source, target)
+        except OSError:
+            continue
+
+
+_seed_runtime_templates()
 DROP_DIR = DATA / "drops"
 MAX_UPLOAD_BYTES = 16 * 1024 ** 3
 MAX_UPLOAD_TOTAL_BYTES = MAX_UPLOAD_BYTES + 512 * 1024 ** 2
@@ -1378,7 +1397,7 @@ def _safe_drop_name(name):
 
 
 def _prune_drops(keep=20, max_older_bytes=512 * 1024 * 1024):
-    """限制拖拽上传目录 data/drops 的文件数与历史累计体积（始终保留最新上传的第 1 个文件）。"""
+    """限制应用数据目录 drops 的文件数与历史累计体积（始终保留最新上传的第 1 个文件）。"""
     try:
         now = time.time()
         files = []
@@ -1662,7 +1681,7 @@ def _model_out_path(src, out_path):
         except ValueError:
             return False
     if not any(_under(root) for root in allowed):
-        raise HTTPException(status_code=400, detail="模型输出路径必须位于原文件目录、data/models 或项目目录内")
+        raise HTTPException(status_code=400, detail="模型输出路径必须位于原文件目录、应用数据目录 models 或项目目录内")
     if os.path.lexists(out):
         raise HTTPException(status_code=409, detail="输出文件已存在，请换一个新文件名，避免覆盖原文件")
     parent = os.path.dirname(out_real)
@@ -1693,7 +1712,7 @@ def _static_save_path(value):
     try:
         resolved.relative_to(root)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail="静态分析数据库只能保存到 data/db 目录") from exc
+        raise HTTPException(status_code=400, detail="静态分析数据库只能保存到应用数据目录 db") from exc
     if resolved.suffix.lower() != ".gzf":
         raise HTTPException(status_code=400, detail="静态分析数据库必须使用 .gzf 扩展名")
     return str(resolved)
@@ -1997,7 +2016,7 @@ def _runner_input_path(src, inp):
             return str(p)
         except ValueError:
             raise HTTPException(status_code=403,
-                                detail="试跑输入必须与模型同目录或位于 data/ 下")
+                                detail="试跑输入必须与模型同目录或位于应用数据目录下")
 
 
 @app.get("/api/model/runtimes")

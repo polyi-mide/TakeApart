@@ -167,7 +167,9 @@ def main():
 
 def run_checks(tmp):
     # A per-process token avoids reading or overwriting another test's session.token.
-    env = dict(os.environ, TAKEAPART_TEST="0", TAKEAPART_TOKEN=TOKEN)
+    data_root = tmp / "state"
+    env = dict(os.environ, TAKEAPART_TEST="0", TAKEAPART_TOKEN=TOKEN,
+               TAKEAPART_DATA_DIR=str(data_root))
     port_file = tmp / "server.port"
     srv = subprocess.Popen([str(PY), str(Path(__file__).resolve()), "--serve", str(port_file)],
                            cwd=str(ROOT), env=env)
@@ -180,7 +182,7 @@ def run_checks(tmp):
 
         static_checks(tmp)
 
-        # Extraction targets are derived from the input stem under shared data/fw.
+        # Extraction targets are derived from the input stem under the isolated state root.
         pkg = tmp / f"{tmp.name}_pkg.bin"
         payload = SAMPLE.read_bytes()
         pkg.write_bytes(b"\x00" * 0x100 + gzip.compress(payload) + b"\x00" * 0x80 + b"hsqs" + b"\x00" * 0x100)
@@ -194,7 +196,7 @@ def run_checks(tmp):
         assert gz["offset"] == 0x100
         ex = req("POST", "/api/fw/extract", {"path": str(pkg), "offset": gz["offset"], "kind": "gzip"})
         extracted = Path(ex["path"]).resolve()
-        assert extracted.parent == ROOT / "data" / "fw" and extracted.name.startswith(pkg.stem + "_")
+        assert extracted.parent == data_root / "fw" and extracted.name.startswith(pkg.stem + "_")
         assert extracted.read_bytes() == payload
         extracted.unlink()
         print("extract:", ex["path"], ex["size"])
@@ -243,7 +245,7 @@ def run_checks(tmp):
                      {"path": str(mixed), "offset": h["offset"], "kind": kind, "size": h["size"]})
             assert ux["dir"] and ux["files"] == 3, ux
             root = Path(ux["path"]).resolve()
-            assert root.parent == ROOT / "data" / "fw" and root.name.startswith(mixed.stem + "_")
+            assert root.parent == data_root / "fw" and root.name.startswith(mixed.stem + "_")
             names = set()
             for q in root.rglob("*"):
                 if q.is_file():
@@ -364,6 +366,11 @@ def run_checks(tmp):
 
         print("FIRMWARE SMOKE: PASS")
     finally:
+        try:
+            if BASE:
+                req("POST", "/api/static/close", timeout=15)
+        except Exception:
+            pass
         srv.terminate()
         try:
             srv.wait(timeout=10)

@@ -1,5 +1,6 @@
 """Small reproducible images, including nested firmware and broken indexes."""
 import struct
+import os
 import sys
 import tempfile
 import unittest
@@ -212,10 +213,19 @@ class Images(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
+        self._old_data_dir = os.environ.get("TAKEAPART_DATA_DIR")
+        os.environ["TAKEAPART_DATA_DIR"] = str(self.folder / "data")
+        self.addCleanup(self._restore_data_dir)
         fake = patch.object(firmware, "__file__", str(self.folder / "takeapart/firmware.py"))
         fake.start()
         self.addCleanup(fake.stop)
         firmware.clear_caches()
+
+    def _restore_data_dir(self):
+        if self._old_data_dir is None:
+            os.environ.pop("TAKEAPART_DATA_DIR", None)
+        else:
+            os.environ["TAKEAPART_DATA_DIR"] = self._old_data_dir
 
     def extract(self, data, kind):
         src = self.folder / (kind + ".bin")

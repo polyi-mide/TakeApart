@@ -96,7 +96,7 @@ def main():
     import argparse
     from .firmware import extract_firmware
 
-    cli = argparse.ArgumentParser(description="本地只读提取 fscrypt v2 UBIFS；明文会写入 data/fw")
+    cli = argparse.ArgumentParser(description="本地只读提取 fscrypt v2 UBIFS；明文会写入 TakeApart 应用数据目录的 fw 子目录")
     cli.add_argument("image", type=Path, help="裸 UBIFS 镜像")
     cli.add_argument("--key-file", type=Path, required=True, help="已有的 64 字节二进制主密钥文件")
     args = cli.parse_args()

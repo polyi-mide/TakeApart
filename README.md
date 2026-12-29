@@ -40,7 +40,7 @@ TakeApart 是一款中文 Windows 桌面工具。用一个设备工程管理板�
 | 文件系统与闪存 | ext4、SquashFS（含 Zstd）、CramFS、JFFS2 日志回放、UBI 卷重建、UBIFS 提取 |
 | 硬件描述 | 设备树（DTB / DTS / DTSI）、CMSIS-SVD 外设映射 |
 
-支持 fscrypt v2 默认策略加密的裸 UBIFS 镜像离线提取（AES-256-XTS / CBC-CTS），需提供匹配的 64 字节二进制主密钥。密钥仅通过本地命令行指定文件，不经 HTTP 接口传输，不保存到配置中。退出后明文仍保留在 `data/fw/`，详见[命令行用法与明文留存说明](docs/security.md#固件解密与明文留存)。
+支持 fscrypt v2 默认策略加密的裸 UBIFS 镜像离线提取（AES-256-XTS / CBC-CTS），需提供匹配的 64 字节二进制主密钥。密钥仅通过本地命令行指定文件，不经 HTTP 接口传输，不保存到配置中。退出后明文仍保留在 TakeApart 应用数据目录的 `fw/` 子目录，详见[命令行用法与明文留存说明](docs/security.md#固件解密与明文留存)。
 
 | 固件扫描 | 模型检视 |
 | --- | --- |
@@ -50,17 +50,9 @@ TakeApart 是一款中文 Windows 桌面工具。用一个设备工程管理板�
 
 ### 3. 代码真的走到了这里吗？
 
-用 Ghidra 从字符串和交叉引用定位函数，结合反编译结果和控制流图读懂分支。切到 GDB，设断点、单步执行，直接查看哪些寄存器变了、指针指向哪里。也可以单独分析 Windows PE 和 Linux ELF。
+用 Ghidra 从字符串和交叉引用定位函数，结合反编译结果和控制流图读懂分支。切到 GDB，设断点、单步执行，直接查看寄存器和指针变化，也可以单独分析 Windows PE 与 Linux ELF。
 
-静态分析结果可以进一步生成有界的函数证据图。每个函数得到稳定 `evidence_id`，调用边保留来源地址，无法解析的间接目标保留为 external/unknown 节点，并返回截断状态和入出度。这样助手和全链路报告可以复用同一份可复核的逆向证据，而不会把启发式推断当成确定事实。
-
-在此基础上，`/api/static/cfg` 和助手的 `cfg` 工具使用本项目自研的有界指令解码器生成 IR、基本块、控制流边、直接调用、寄存器读写摘要和 reaching-definition 数据流。四层流水线会把已确认的 MMIO 函数继续连接到 CFG 基本块和寄存器数据流证据。解码器只接收已经打开的字节窗口，不调用 IDA 或 Ghidra 的内部实现，对不支持的架构、越界目标、间接跳转和未解析寄存器使用明确标注未知或低置信度。详见[逆向核心设计](docs/reverse_core.md)。
-
-无需启动 Ghidra 也可以用 `native_scan` 对当前目标做本地初筛。它在有界窗口内解析 ELF、PE 或指定架构的裸镜像，索引段、符号、字符串、直接调用目标和 `/dev`、`/sys` 硬件路径线索，再把函数窗口交给自研 CFG。硬件路径只作为 `string_literal/inferred` 线索，结果明确区分 complete、partial 和 unknown。
-
-对 Rockchip 升级包，流水线会只读索引 RKFW/RKAF/FIT 分区的名称、偏移和大小，把分区作为固件证据图中的稳定节点。它不会为了建立索引而复制整张镜像。
-
-调试 Cortex-M 时，可从硬件页打开 **硬件探针 · SWD** 面板。识别到支持的 STM32 型号后，面板会自动推荐探针目标配置，例如为 STM32F4 推荐 OpenOCD 的 `target/stm32f4x.cfg`。确认配置后，通过 OpenOCD、pyOCD 或 J-Link GDB Server 连接目标板。真机调试需要兼容的探针、驱动和对应的调试工具。
+TakeApart 自研的有界逆向核心会把静态结果整理成带 `evidence_id` 的函数证据图，并生成 CFG、寄存器读写摘要和 reaching-definition 数据流。`native_scan` 可以在不启动 Ghidra 时完成 ELF、PE 和裸镜像初筛，Rockchip 分区只读建立索引，MMIO 函数还能继续连接到软硬联动证据。间接跳转、未支持架构和硬件路径推断会明确标成 unknown 或低置信度，详见[逆向核心设计](docs/reverse_core.md)。调试 Cortex-M 时，**硬件探针 · SWD** 面板会根据识别到的芯片推荐 OpenOCD、pyOCD 或 J-Link 配置。
 
 | Ghidra 反编译 | 函数调用关系 |
 | --- | --- |
@@ -84,7 +76,7 @@ TakeApart 是一款中文 Windows 桌面工具。用一个设备工程管理板�
 
 ## 快速开始
 
-**运行环境**　Windows 10/11 x64，需安装 Microsoft Edge WebView2 Runtime。首次启动会联网下载约 1–2 GB 的运行环境。依赖就绪后，板图解析、固件解包、反编译和本地调试都可离线使用。
+**运行环境**　Windows 10/11 x64，需安装 Microsoft Edge WebView2 Runtime。首次启动会联网下载约 1–2 GB 的运行环境。依赖就绪后，板图解析、固件解包、反编译和本地调试都可离线使用。源码目录启动时，运行数据默认写入 `%LOCALAPPDATA%\TakeApart\data`，便携包仍使用包内 `data\`。也可以用 `TAKEAPART_DATA_DIR` 指定绝对路径。
 
 1. 从 [Releases](https://github.com/polyi-mide/TakeApart/releases) 下载源码与启动器压缩包 `TakeApart-<版本>-source-windows-x64.zip`，完整解压后双击 `TakeApart.exe`。从 Git 仓库启动可直接双击 [start.bat](start.bat)。
 2. 只有一个文件时，直接在对应工作区打开。有板图和固件时，点顶栏 **工程**，把它们关联到同一台设备。

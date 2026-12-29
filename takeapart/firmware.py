@@ -21,6 +21,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import fwcontainers, rootfs
+from .runtime_paths import app_data_dir
 
 MAX_SCAN = 512 * 1024 * 1024
 MAX_BUFFERED_ROOTFS = 512 * 1024 * 1024
@@ -1024,7 +1025,7 @@ def _unpack_cpio(blob, base):
 
 
 def _unpack_firmware(path, source, kind, offset, size=0):
-    out_dir = Path(__file__).resolve().parent.parent / "data" / "fw"
+    out_dir = app_data_dir(Path(__file__).resolve().parent.parent) / "fw"
     out_dir.mkdir(parents=True, exist_ok=True)
     _ensure_fw_output_budget(out_dir)
     stem = Path(path).stem.replace(" ", "_")[:40] or "firmware"
@@ -1206,7 +1207,7 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0, *, f
         except Exception as e:
             raise RuntimeError(f"{kind} 解包失败: {e}")
 
-    out_dir = Path(__file__).resolve().parent.parent / "data" / "fw"
+    out_dir = app_data_dir(Path(__file__).resolve().parent.parent) / "fw"
     out_dir.mkdir(parents=True, exist_ok=True)
     _ensure_fw_output_budget(out_dir)
     stem = p.stem.replace(" ", "_")[:40] or "firmware"

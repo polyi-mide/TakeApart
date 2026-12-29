@@ -12,6 +12,10 @@
 
 在 Windows 的“已安装的应用”中查找 Microsoft Edge WebView2 Runtime。若缺失，安装后重试 [start.bat](../start.bat)。若依赖已装好，可运行 `.\vendor\python\python.exe run.py` 尝试[浏览器模式](../run.py)。若浏览器能打开，优先排查 WebView2 和桌面窗口。关闭浏览器后，在终端按 `Ctrl+C` 停止服务。
 
+### 找不到解包结果或分析数据库
+
+源码检出默认把运行数据放在 `%LOCALAPPDATA%\TakeApart\data`。便携包使用包内 `data\`。设置 `TAKEAPART_DATA_DIR` 后，固件解包、Ghidra 工程、报告和助手会话都会使用该绝对路径。旧项目目录下的 `data\` 不会自动搬移，升级前请自行备份或显式设置该变量继续使用旧目录。
+
 ### 能启动，但静态分析不可用
 
 精简便携包可能省略 Ghidra 和 JDK。运行以下命令检查[初始化脚本](../init.ps1)使用的三个路径。
@@ -49,6 +53,10 @@ Retry [init.bat](../init.bat). It skips ready components. If the same download k
 ### The desktop window fails to open
 
 Look for Microsoft Edge WebView2 Runtime in Windows Installed Apps. Install it if missing and retry [start.bat](../start.bat). Once dependencies are ready, try [browser mode](../run.py) with `.\vendor\python\python.exe run.py`. If that works, check WebView2 and the desktop window first. Close the browser and press `Ctrl+C` in the terminal to stop the service.
+
+### Extracted files or analysis databases are missing
+
+A source checkout stores runtime data in `%LOCALAPPDATA%\TakeApart\data` by default. Portable bundles use their bundled `data\` directory. Set `TAKEAPART_DATA_DIR` to an absolute path to make firmware extraction, Ghidra projects, reports and assistant sessions use a managed location. The old project-local `data\` directory is not migrated automatically. Back it up or set the variable explicitly before upgrading.
 
 ### The app opens but static analysis is unavailable
 
