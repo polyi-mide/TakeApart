@@ -87,6 +87,19 @@ def main():
                                       base=0x3000, source="sample")
     assert indirect["unknown"], indirect
     assert any(row["kind"] == "indirect_branch" for row in indirect["unknown"])
+
+    # A straight-line register-immediate assignment yields a reviewable
+    # candidate edge for an indirect jump. It remains marked candidate with a
+    # lower confidence score, while an unresolved register stays unknown.
+    candidate = cfg_core.analyze_bytes(
+        bytes.fromhex("48c7c009300000ffe0c3"), arch="x86-64",
+        base=0x3000, source="candidate.bin")
+    assert any(row.get("target_status") == "candidate"
+               for row in candidate["instructions"]), candidate
+    assert any(edge["kind"] == "candidate" and edge["confidence"] < 0.8
+               for edge in candidate["edges"]), candidate
+    assert not any(row["kind"] == "indirect_branch"
+                   for row in candidate["unknown"]), candidate
     # The public result must remain JSON-safe and deterministic across runs.
     assert json.loads(json.dumps(graph, ensure_ascii=False))["stats"] == graph["stats"]
     repeated = cfg_core.analyze_bytes(x86, arch="x86-64", base=0x1000,

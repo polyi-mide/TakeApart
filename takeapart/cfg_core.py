@@ -256,6 +256,52 @@ def _register_access(insn):
         set(_safe_text(x, 40) for x in writes if x))[:MAX_REGISTERS]
 
 
+def _constant_write(insn):
+    """Return a deliberately narrow register-immediate assignment.
+
+    This is only used to seed a local, single-path candidate for an indirect
+    transfer. Arithmetic, memory loads and multi-instruction address
+    formation stay unresolved so a guessed jump target never becomes a hard
+    CFG edge.
+    """
+    if capstone is None:
+        return None
+    mnemonic = _safe_text(getattr(insn, "mnemonic", ""), 40).lower()
+    if not (mnemonic.startswith("mov") or mnemonic in {"li", "lui"}):
+        return None
+    try:
+        operands = list(insn.operands)
+        if len(operands) < 2:
+            return None
+        reg_type = getattr(capstone, "CS_OP_REG", 1)
+        imm_type = getattr(capstone, "CS_OP_IMM", 2)
+        if operands[0].type != reg_type or operands[1].type != imm_type:
+            return None
+        register = _safe_text(insn.reg_name(operands[0].reg), 40).lower()
+        value = _safe_addr(operands[1].imm)
+        if not register or value is None:
+            return None
+        return {"register": register, "value": value}
+    except Exception:
+        return None
+
+
+def _indirect_register(insn):
+    """Return the register operand of an indirect control transfer, if any."""
+    if capstone is None:
+        return None
+    try:
+        reg_type = getattr(capstone, "CS_OP_REG", 1)
+        for operand in insn.operands:
+            if operand.type == reg_type:
+                name = _safe_text(insn.reg_name(operand.reg), 40).lower()
+                if name:
+                    return name
+    except Exception:
+        pass
+    return None
+
+
 def _instruction_record(insn, source, family):
     address = _safe_addr(getattr(insn, "address", None))
     raw = bytes(getattr(insn, "bytes", b""))
@@ -264,6 +310,10 @@ def _instruction_record(insn, source, family):
     kind = _branch_kind(insn, family)
     target = _immediate_target(insn) if kind in {"call", "conditional", "unconditional"} else None
     reads, writes = _register_access(insn)
+    constant_write = _constant_write(insn)
+    indirect_register = (_indirect_register(insn)
+                         if target is None and kind in {"call", "conditional", "unconditional"}
+                         else None)
     return {
         "evidence_id": _evidence_id(source, "instruction", address, raw.hex()),
         "address": address,
@@ -274,6 +324,9 @@ def _instruction_record(insn, source, family):
         "text": (mnemonic + (" " + op_str if op_str else ""))[:MAX_TEXT],
         "kind": kind,
         "target": target,
+        "target_status": "resolved" if target is not None else ("unknown" if indirect_register else "none"),
+        "indirect_register": indirect_register,
+        "constant_write": constant_write,
         "reads": reads,
         "writes": writes,
         "confidence": 0.82 if kind != "normal" else 0.74,
@@ -334,6 +387,10 @@ def _recover_recursive_paths(decoder, raw, base, entry, family, source,
         if start in decoded or not in_window(start):
             continue
         pc = start
+        # Keep candidate resolution path-local. A value learned on one branch
+        # must never leak into a sibling path and turn a guess into a false
+        # hard edge.
+        local_constants = {}
         while len(decoded) < max_instructions and in_window(pc):
             if pc in decoded:
                 block_starts.add(pc)
@@ -361,14 +418,29 @@ def _recover_recursive_paths(decoder, raw, base, entry, family, source,
             next_addr = pc + size
             kind = record.get("kind")
             target = record.get("target")
+            target_status = record.get("target_status") or "none"
+            indirect_register = record.get("indirect_register")
+            if target is None and indirect_register:
+                candidate = local_constants.get(indirect_register)
+                if candidate is not None:
+                    target = candidate
+                    target_status = "candidate"
+                    record["candidate_target"] = candidate
+                    record["target_status"] = "candidate"
 
             if kind == "call":
                 if target is not None:
-                    calls.append({"source": pc, "target": target, "kind": "direct",
-                                  "evidence_id": record["evidence_id"], "confidence": 0.86})
+                    call_kind = "candidate" if target_status == "candidate" else "direct"
+                    calls.append({"source": pc, "target": target, "kind": call_kind,
+                                  "status": target_status,
+                                  "evidence_id": record["evidence_id"],
+                                  "confidence": 0.58 if call_kind == "candidate" else 0.86})
                 else:
                     unknown.append({"address": pc, "kind": "indirect_call",
+                                    "status": "unknown",
+                                    "register": indirect_register,
                                     "evidence_id": record["evidence_id"], "confidence": 0.34})
+                local_constants.clear()
                 if not in_window(next_addr):
                     break
                 pc = next_addr
@@ -385,14 +457,18 @@ def _recover_recursive_paths(decoder, raw, base, entry, family, source,
                                     "confidence": 0.32})
                 elif in_window(target):
                     block_starts.add(target)
-                    edge_specs.append((pc, target, "branch", 0.84,
+                    edge_kind = "candidate" if target_status == "candidate" else "branch"
+                    edge_confidence = 0.58 if edge_kind == "candidate" else 0.84
+                    edge_specs.append((pc, target, edge_kind, edge_confidence,
                                        record["evidence_id"]))
                     enqueue(target)
                 else:
                     unknown.append({"address": pc, "target": target,
-                                    "kind": "out_of_window",
+                                    "kind": "candidate_out_of_window" if target_status == "candidate" else "out_of_window",
+                                    "status": target_status,
+                                    "register": indirect_register,
                                     "evidence_id": record["evidence_id"],
-                                    "confidence": 0.4})
+                                    "confidence": 0.3 if target_status == "candidate" else 0.4})
                 if kind == "conditional" and in_window(next_addr):
                     block_starts.add(next_addr)
                     edge_specs.append((pc, next_addr, "fallthrough", 0.78,
@@ -400,6 +476,17 @@ def _recover_recursive_paths(decoder, raw, base, entry, family, source,
                     enqueue(next_addr)
                 break
 
+            # A later write invalidates a previous local constant. The
+            # narrow constant-write fact is retained only for straight-line
+            # candidate resolution.
+            for register in record.get("writes") or ():
+                local_constants.pop(_safe_text(register, 40).lower(), None)
+            constant_write = record.get("constant_write")
+            if isinstance(constant_write, dict):
+                register = _safe_text(constant_write.get("register"), 40).lower()
+                value = _safe_addr(constant_write.get("value"))
+                if register and value is not None:
+                    local_constants[register] = value
             if not in_window(next_addr):
                 break
             pc = next_addr
