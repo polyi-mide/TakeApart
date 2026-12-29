@@ -11,6 +11,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -28,6 +29,11 @@ _job_lock = threading.Lock()
 # object alive, and kill_tracked() snapshots the live entries before cleanup.
 _tracked = weakref.WeakSet()
 _tracked_lock = threading.Lock()
+_last_cleanup = {
+    "attempted": 0, "alive_before": 0, "killed": 0, "failed": 0,
+    "at": 0.0,
+}
+_cleanup_lock = threading.Lock()
 _k32 = None
 _k32_lock = threading.Lock()
 _stale_temp_cleaned = False
@@ -309,11 +315,69 @@ def kill_tracked():
     with _tracked_lock:
         procs = list(_tracked)
         _tracked.clear()
+    attempted = alive_before = killed = failed = 0
+    failed_procs = []
     for p in procs:
+        attempted += 1
         try:
-            kill_tree(p, timeout=3.0, wait=1.0)
+            was_alive = p.poll() is None
+            alive_before += int(was_alive)
+            if was_alive:
+                kill_tree(p, timeout=3.0, wait=1.0)
+                if p.poll() is None:
+                    failed += 1
+                    failed_procs.append(p)
+                else:
+                    killed += 1
         except Exception:
-            pass
+            failed += 1
+            try:
+                if p.poll() is None:
+                    failed_procs.append(p)
+            except Exception:
+                pass
+    # Preserve only processes that are still alive, so a failed cleanup stays
+    # visible to the next resource snapshot and can be retried by the caller.
+    if failed_procs:
+        with _tracked_lock:
+            for proc in failed_procs:
+                _tracked.add(proc)
+    with _cleanup_lock:
+        _last_cleanup.update({
+            "attempted": attempted, "alive_before": alive_before,
+            "killed": killed, "failed": failed, "at": time.time(),
+        })
+    return {"attempted": attempted, "alive_before": alive_before,
+            "killed": killed, "failed": failed}
+
+
+def tracked_process_snapshot():
+    """Return bounded lifecycle telemetry for explicitly tracked Popen objects.
+
+    A dead weak-reference entry is reported as stale instead of being retained.
+    The function never returns command lines or paths.
+    """
+    with _tracked_lock:
+        procs = list(_tracked)
+    rows = []
+    for proc in procs[:128]:
+        try:
+            pid = int(getattr(proc, "pid", 0) or 0)
+            alive = proc.poll() is None
+        except Exception:
+            pid, alive = 0, False
+        rows.append({"pid": pid, "alive": bool(alive),
+                     "rss": process_memory_bytes(pid) if alive and pid > 0 else 0})
+    with _cleanup_lock:
+        cleanup = dict(_last_cleanup)
+    return {
+        "count": len(rows),
+        "truncated": len(procs) > len(rows),
+        "alive": sum(1 for row in rows if row["alive"]),
+        "stale": sum(1 for row in rows if not row["alive"]),
+        "rows": rows,
+        "last_cleanup": cleanup,
+    }
 
 
 def run_bounded(fn, timeout, name="cleanup"):
@@ -336,7 +400,37 @@ def run_bounded(fn, timeout, name="cleanup"):
 def child_pids(parent_pid=None, names=None):
     """枚举指定父进程（默认当前进程）的直接子进程 PID；可选按进程名过滤（不区分大小写）。"""
     if os.name != "nt":
-        return []
+        try:
+            target_ppid = int(parent_pid if parent_pid is not None else os.getpid())
+        except (TypeError, ValueError):
+            return []
+        want = {str(n).lower() for n in names} if names else None
+        out = []
+        # Keep this discovery bounded.  The resource endpoint only needs a
+        # small process tree and must remain safe on hosts with a large /proc.
+        try:
+            with os.scandir("/proc") as entries:
+                for entry in entries:
+                    if len(out) >= 4096:
+                        break
+                    if not entry.name.isdigit():
+                        continue
+                    pid = int(entry.name)
+                    if pid == os.getpid() or pid <= 0:
+                        continue
+                    try:
+                        with open(f"/proc/{pid}/stat", "r", encoding="ascii", errors="ignore") as fh:
+                            fields = fh.read().rsplit(")", 1)[-1].split()
+                        if len(fields) < 2 or int(fields[1]) != target_ppid:
+                            continue
+                    except (OSError, ValueError, IndexError):
+                        continue
+                    if want is not None and process_name(pid).lower() not in want:
+                        continue
+                    out.append(pid)
+        except OSError:
+            return []
+        return out
     target_ppid = int(parent_pid if parent_pid is not None else os.getpid())
     want = {n.lower() for n in names} if names else None
     try:
@@ -413,10 +507,10 @@ def process_name(pid):
             try:
                 query = getattr(k32, "QueryFullProcessImageNameW", None)
                 if query is None:
-                    query = k32.QueryFullProcessImageNameW
-                    query.argtypes = [wintypes.HANDLE, wintypes.DWORD,
-                                      wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
-                    query.restype = wintypes.BOOL
+                    return ""
+                query.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                  wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+                query.restype = wintypes.BOOL
                 buf = ctypes.create_unicode_buffer(32768)
                 size = wintypes.DWORD(len(buf))
                 if not query(h, 0, buf, ctypes.byref(size)):
@@ -580,12 +674,160 @@ def process_memory_bytes(pid=None):
             return 0
         except Exception:
             return 0
+    # Linux exposes a per-process current working set in /proc.  Reading it
+    # first avoids returning the service's own RSS when a child PID is passed.
+    try:
+        with open(f"/proc/{target}/status", "r", encoding="ascii", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    return int(parts[1]) * 1024 if len(parts) > 1 else 0
+    except Exception:
+        pass
+    if target != os.getpid():
+        return 0
     try:
         import resource
         value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-        return value * (1024 if value < 1024 * 1024 else 1)
+        # ru_maxrss is bytes on macOS and KiB on Linux/BSD.
+        return value if sys.platform == "darwin" else value * 1024
     except Exception:
         return 0
+
+
+def process_peak_memory_bytes(pid=None):
+    """Return the best-effort peak working set for a process in bytes."""
+    try:
+        target = int(pid if pid is not None else os.getpid())
+    except (TypeError, ValueError):
+        return 0
+    if target <= 0:
+        return 0
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+            k32 = _kernel32()
+            if k32 is None:
+                return 0
+            h = k32.OpenProcess(0x0400 | 0x0010, False, target)
+            if not h:
+                h = k32.OpenProcess(0x1000, False, target)
+            if not h:
+                return 0
+            try:
+                psapi = getattr(k32, "_psapi_peak", None)
+                if psapi is None:
+                    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+                    k32._psapi_peak = psapi
+                psapi.GetProcessMemoryInfo.argtypes = [
+                    wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wintypes.DWORD]
+                psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+                counters = PROCESS_MEMORY_COUNTERS()
+                counters.cb = ctypes.sizeof(counters)
+                if psapi.GetProcessMemoryInfo(h, ctypes.byref(counters), counters.cb):
+                    return int(counters.PeakWorkingSetSize)
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return 0
+        return 0
+    try:
+        with open(f"/proc/{target}/status", "r", encoding="ascii", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("VmHWM:"):
+                    parts = line.split()
+                    return int(parts[1]) * 1024 if len(parts) > 1 else 0
+    except Exception:
+        pass
+    if target == os.getpid():
+        try:
+            import resource
+            value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            return value if sys.platform == "darwin" else value * 1024
+        except Exception:
+            pass
+    return 0
+
+
+def process_cpu_seconds(pid=None):
+    """Return user+kernel CPU seconds for a process, best effort and bounded."""
+    try:
+        target = int(pid if pid is not None else os.getpid())
+    except (TypeError, ValueError):
+        return 0.0
+    if target <= 0:
+        return 0.0
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = _kernel32()
+            if k32 is None:
+                return 0.0
+            h = k32.OpenProcess(0x0400, False, target)
+            if not h:
+                h = k32.OpenProcess(0x1000, False, target)
+            if not h:
+                return 0.0
+            try:
+                creation = wintypes.FILETIME()
+                exit_time = wintypes.FILETIME()
+                kernel = wintypes.FILETIME()
+                user = wintypes.FILETIME()
+                query = getattr(k32, "GetProcessTimes", None)
+                if query is None:
+                    return 0.0
+                query.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
+                                  ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+                                  ctypes.POINTER(wintypes.FILETIME)]
+                query.restype = wintypes.BOOL
+                if not query(h, ctypes.byref(creation), ctypes.byref(exit_time),
+                             ctypes.byref(kernel), ctypes.byref(user)):
+                    return 0.0
+                def ticks(ft):
+                    return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+                return round((ticks(kernel) + ticks(user)) / 10_000_000.0, 6)
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return 0.0
+    try:
+        if target == os.getpid():
+            import resource
+            usage = resource.getrusage(resource.RUSAGE_SELF)
+            return round(float(usage.ru_utime) + float(usage.ru_stime), 6)
+        with open(f"/proc/{target}/stat", "r", encoding="ascii", errors="ignore") as fh:
+            fields = fh.read().rsplit(")", 1)[-1].split()
+            ticks = int(os.sysconf("SC_CLK_TCK") or 100)
+            return round((int(fields[11]) + int(fields[12])) / max(1, ticks), 6)
+    except Exception:
+        return 0.0
+
+
+def process_snapshot(pid=None):
+    """Return current/peak RSS and CPU time without exposing process paths."""
+    try:
+        target = int(pid if pid is not None else os.getpid())
+    except (TypeError, ValueError):
+        target = 0
+    if target <= 0:
+        return {"pid": target, "rss": 0, "peak_rss": 0, "cpu_seconds": 0.0}
+    return {
+        "pid": target,
+        "rss": process_memory_bytes(target),
+        "peak_rss": process_peak_memory_bytes(target),
+        "cpu_seconds": process_cpu_seconds(target),
+    }
 
 
 def process_tree_memory(parent_pid=None, limit=128):
@@ -594,21 +836,31 @@ def process_tree_memory(parent_pid=None, limit=128):
     queue = [root]
     seen = {root}
     rows = []
-    while queue and len(rows) < max(1, int(limit or 128)):
+    max_rows = max(1, int(limit or 128))
+    truncated = False
+    while queue and len(rows) < max_rows:
         parent = queue.pop(0)
         children = child_pids(parent_pid=parent)
         for pid in children:
             if pid in seen:
                 continue
             seen.add(pid)
+            info = process_snapshot(pid)
             rows.append({"pid": pid, "ppid": parent, "name": process_name(pid),
-                         "rss": process_memory_bytes(pid)})
+                         "rss": info["rss"], "peak_rss": info["peak_rss"],
+                         "cpu_seconds": info["cpu_seconds"]})
             queue.append(pid)
-            if len(rows) >= max(1, int(limit or 128)):
+            if len(rows) >= max_rows:
+                truncated = True
                 break
-    main = process_memory_bytes(root)
-    return {"pid": root, "rss": main, "children": rows,
-            "total_rss": main + sum(int(r.get("rss") or 0) for r in rows)}
+    main_info = process_snapshot(root)
+    return {"pid": root, "rss": main_info["rss"], "peak_rss": main_info["peak_rss"],
+            "cpu_seconds": main_info["cpu_seconds"], "children": rows,
+            "children_truncated": truncated,
+            "total_rss": main_info["rss"] + sum(int(r.get("rss") or 0) for r in rows),
+            "total_peak_rss": main_info["peak_rss"] + sum(int(r.get("peak_rss") or 0) for r in rows),
+            "total_cpu_seconds": round(main_info["cpu_seconds"] +
+                                        sum(float(r.get("cpu_seconds") or 0) for r in rows), 6)}
 
 
 def start_exit_watchdog(timeout_sec=12.0, exit_code=0):

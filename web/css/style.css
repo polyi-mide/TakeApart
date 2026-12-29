@@ -911,9 +911,16 @@ textarea.mdlinput { resize: vertical; min-height: 64px; font-size: 12px; }
 .pipe-hop .ph-det { color: var(--dim); font-size: 11px; word-break: break-all; }
 .evidence-graph-block { overflow: hidden; }
 .evidence-graph-hint { margin: 2px 0 6px; }
+.evidence-graph-filters { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin: 5px 0; }
+.evidence-graph-filters input { min-width: 220px; flex: 1 1 220px; }
+.evidence-graph-filters select { min-width: 105px; }
+.evidence-graph-filters [data-evidence-filter-clear] { margin-left: auto; }
 .evidence-graph-canvas { position: relative; min-height: 210px; overflow-x: auto; overflow-y: hidden; background: rgba(4, 10, 18, .35); border: 1px solid var(--line); border-radius: 6px; }
+.evidence-graph-stage { position: relative; }
 .evidence-graph-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .evidence-edge { stroke: #64748b; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.evidence-edge-hit { stroke: transparent; stroke-width: 14; vector-effect: non-scaling-stroke; pointer-events: stroke; cursor: pointer; }
+.evidence-edge-hit:hover, .evidence-edge-hit.selected { stroke: rgba(92, 201, 138, .72); }
 .evidence-node { position: absolute; min-height: 48px; padding: 4px 6px; text-align: left; border: 1px solid rgba(148, 163, 184, .34); border-radius: 5px; background: rgba(23, 34, 51, .92); color: var(--fg); cursor: pointer; overflow: hidden; z-index: 2; font: inherit; }
 .evidence-node:hover, .evidence-node.selected { border-color: var(--green); box-shadow: 0 0 0 1px rgba(92, 201, 138, .35); }
 .evidence-node.ev-layer-hardware { border-left: 3px solid #5ca6e8; }
@@ -926,6 +933,10 @@ textarea.mdlinput { resize: vertical; min-height: 64px; font-size: 12px; }
 .evidence-node-id { display: block; margin-top: 2px; color: var(--dim); font: 9px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .evidence-node-detail { min-height: 38px; padding: 6px 8px; margin-top: 6px; border: 1px solid var(--line); border-radius: 5px; font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
 .evidence-node-detail code { font: 10px var(--mono); color: #c4d3e6; }
+.fw-validation-ok { color: var(--green); background: rgba(126, 231, 135, .12); }
+.fw-validation-err { color: var(--red); background: rgba(255, 123, 114, .12); }
+.fw-validation-gray { color: var(--dim); background: rgba(148, 163, 184, .12); }
+.fw-parent-source { grid-column: 2 / -1; margin-left: 0; overflow-wrap: anywhere; }
 .cfg-evidence-summary { margin: 8px 0 12px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; background: rgba(4, 10, 18, .25); }
 .cfg-evidence-group + .cfg-evidence-group { border-top: 1px solid var(--line); }
 .cfg-evidence-title { padding: 6px 8px; font-weight: 600; border-bottom: 1px solid var(--line); }

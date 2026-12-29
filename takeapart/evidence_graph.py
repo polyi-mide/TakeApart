@@ -57,8 +57,28 @@ def _norm_path(value: str) -> str:
     return text.casefold()
 
 
-def _node_id(layer: str, path: str, label: str) -> str:
-    key = "|".join((str(layer or "").strip().lower(), _norm_path(path),
+def _identity_token(value):
+    """Return a bounded content identity when a pipeline supplied one.
+
+    Direct callers may omit identities and retain historical path-based IDs.
+    Pipeline reports can provide a SHA-256 digest, allowing IDs to survive a
+    directory move while the displayed source path remains navigable.
+    """
+    if isinstance(value, dict):
+        digest = str(value.get("digest") or value.get("sha256") or "").strip().lower()
+        if re.fullmatch(r"[0-9a-f]{32,128}", digest):
+            algorithm = str(value.get("algorithm") or "sha256").strip().lower()[:16]
+            complete = "full" if value.get("complete", True) else "sampled"
+            return f"{algorithm}:{digest}:{complete}"
+        return ""
+    text = str(value or "").strip().lower()
+    return text[:180] if re.fullmatch(r"[a-z0-9_.:-]{8,180}", text) else ""
+
+
+def _node_id(layer: str, path: str, label: str, source_identity="") -> str:
+    identity = _identity_token(source_identity)
+    source_key = f"identity:{identity}" if identity else f"path:{_norm_path(path)}"
+    key = "|".join((str(layer or "").strip().lower(), source_key,
                     str(label or "").strip().lower()))
     digest = hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:16]
     safe_layer = re.sub(r"[^a-z0-9_]+", "_", str(layer or "evidence").lower()).strip("_") or "evidence"
@@ -138,17 +158,33 @@ def build(report: dict) -> dict:
                 "nodes": [], "edges": [], "truncated": False}
     nodes: dict[str, dict] = {}
     edges: dict[tuple[str, str, str], dict] = {}
+    source_identities = _mapping(report.get("source_identities"))
 
-    def add_node(layer, path, label, *, confidence=None, extra=None, provenance=None):
+    def identity_for(path, extra=None):
+        extra = extra if isinstance(extra, dict) else {}
+        explicit = extra.get("source_identity") or extra.get("identity")
+        if explicit:
+            return explicit
+        wanted = _norm_path(path)
+        if not wanted:
+            return ""
+        for key, value in source_identities.items():
+            if _norm_path(key) == wanted:
+                return value
+        return ""
+
+    def add_node(layer, path, label, *, confidence=None, extra=None, provenance=None,
+                 source_identity=None):
         label = str(label or "").strip()[:400]
         path = str(path or "").strip()[:1024]
         layer = str(layer or "unknown").strip()[:64] or "unknown"
         if not label and not path:
             return ""
-        eid = _node_id(layer, path, label)
+        extra_map = extra if isinstance(extra, dict) else {}
+        identity = source_identity if source_identity is not None else identity_for(path, extra_map)
+        eid = _node_id(layer, path, label, identity)
         if eid not in nodes and len(nodes) < MAX_NODES:
             addr = _ADDR_RE.search(label)
-            extra_map = extra if isinstance(extra, dict) else {}
             node_provenance = _provenance(
                 provenance if provenance is not None else (
                     extra_map.get("provenance") or extra_map.get("evidence_type")
@@ -168,6 +204,12 @@ def build(report: dict) -> dict:
                 "confidence_basis": "direct locator" if _safe_confidence(confidence) >= 0.8 else "derived link",
                 "provenance": node_provenance,
             }
+            identity_token = _identity_token(identity)
+            if identity_token:
+                nodes[eid]["source_identity"] = identity_token
+                legacy = _node_id(layer, path, label)
+                if legacy != eid:
+                    nodes[eid]["legacy_evidence_id"] = legacy
             if isinstance(extra, dict):
                 # Keep locator metadata alongside the opaque id.  These fields
                 # are intentionally selected and scalar/bounded by the caller
@@ -543,7 +585,8 @@ def build(report: dict) -> dict:
 
     graph = {
         "version": 1,
-        "id_scheme": "sha256(layer|normalized_full_source|label)[:16]",
+        "id_scheme": "sha256(layer|source_identity_or_normalized_full_source|label)[:16]",
+        "legacy_id_scheme": "sha256(layer|normalized_full_source|label)[:16]",
         "provenance_schema": ["observed", "provider", "inferred", "unknown"],
         "nodes": list(nodes.values()),
         "edges": list(edges.values()),

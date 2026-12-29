@@ -64,6 +64,7 @@ const S = {
     state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null, cross: null, pipeline: null,
     crossRunSeq: 0,
     showHiddenText: false,
+    evidenceFilter: { query: "", layer: "", provenance: "", minConfidence: "", expanded: false }, evidenceZoom: 1,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
     tool: "", pending: null, markers: [], measures: [], activeMark: null, annPath: null,
   },
@@ -2462,6 +2463,8 @@ async function openHardware(path) {
     S.hw.audit = null;
     S.hw.cross = null;
     S.hw.pipeline = null;
+    S.hw.evidenceFilter = { query: "", layer: "", provenance: "", minConfidence: "", expanded: false };
+    S.hw.evidenceZoom = 1;
     S.hw.crossRunSeq = (S.hw.crossRunSeq || 0) + 1;
     S.hw.showHiddenText = false;
     S.hw.mode = st.has_preview ? "preview" : "vector";
@@ -2955,21 +2958,51 @@ function hwEvidenceNodeLabel(node) {
   return label.length > 72 ? label.slice(0, 69) + "…" : label;
 }
 
+function hwEvidenceFilterValue(node, key) {
+  if (!node || !key) return "";
+  if (key === "layer") {
+    const layer = String(node.layer || "").toLowerCase();
+    return layer === "model" ? "models" : layer;
+  }
+  if (key === "provenance") return String(node.provenance || "").toLowerCase();
+  return [node.evidence_id, node.label, node.source_path, node.source_name, node.address,
+    node.offset, node.partition, node.designator, node.net, node.node, node.register]
+    .filter((value) => value !== undefined && value !== null && value !== "")
+    .join(" ").toLowerCase();
+}
+
+function hwEvidenceMatches(node, filter) {
+  const f = filter || {};
+  const query = String(f.query || "").trim().toLowerCase();
+  if (query && !hwEvidenceFilterValue(node, "query").includes(query)) return false;
+  if (f.layer && hwEvidenceFilterValue(node, "layer") !== String(f.layer).toLowerCase()) return false;
+  if (f.provenance && hwEvidenceFilterValue(node, "provenance") !== String(f.provenance).toLowerCase()) return false;
+  if (f.minConfidence !== "" && f.minConfidence !== undefined) {
+    const threshold = Number(f.minConfidence);
+    const confidence = Number(node && node.confidence);
+    if (Number.isFinite(threshold) && (!Number.isFinite(confidence) || confidence < threshold)) return false;
+  }
+  return true;
+}
+
 function hwEvidenceGraphHtml(pipe) {
   const graph = pipe && pipe.evidence_graph;
   if (!graph || !Array.isArray(graph.nodes) || !graph.nodes.length) return "";
   const allNodes = graph.nodes.filter((n) => n && n.evidence_id);
   const layerOrder = ["hardware", "hwmap", "firmware", "models"];
+  const filter = S.hw.evidenceFilter || {};
+  const zoom = Math.max(.5, Math.min(2, Number(S.hw.evidenceZoom) || 1));
+  const filteredNodes = allNodes.filter((node) => hwEvidenceMatches(node, filter));
   const groups = new Map(layerOrder.map((layer) => [layer, []]));
   const extra = [];
-  for (const node of allNodes) {
+  for (const node of filteredNodes) {
     const rawLayer = String(node.layer || "").toLowerCase();
     const layer = rawLayer === "model" ? "models" : rawLayer;
     if (groups.has(layer)) groups.get(layer).push(node);
     else extra.push(node);
   }
   if (extra.length) groups.get("firmware").push(...extra);
-  const maxPerLayer = 16;
+  const maxPerLayer = filter.expanded ? 64 : 16;
   const visible = [];
   for (const layer of layerOrder) visible.push(...groups.get(layer).slice(0, maxPerLayer));
   const byId = new Map(visible.map((node) => [String(node.evidence_id), node]));
@@ -2992,7 +3025,7 @@ function hwEvidenceGraphHtml(pipe) {
     const confidence = Number(edge.confidence);
     const opacity = Number.isFinite(confidence) ? Math.max(.2, Math.min(1, confidence)) : .55;
     const provenance = evidenceProvenanceLabel(edge.provenance);
-    return `<line class="evidence-edge" x1="${a.x + 220}" y1="${a.y + 24}" x2="${b.x}" y2="${b.y + 24}" opacity="${opacity.toFixed(2)}"><title>${esc(edge.relation || "related")} · 置信度 ${Number.isFinite(confidence) ? confidence.toFixed(2) : "?"}${provenance ? ` · ${esc(provenance)}` : ""}</title></line>`;
+    return `<line class="evidence-edge" x1="${a.x + 220}" y1="${a.y + 24}" x2="${b.x}" y2="${b.y + 24}" opacity="${opacity.toFixed(2)}"><title>${esc(edge.relation || "related")} · 置信度 ${Number.isFinite(confidence) ? confidence.toFixed(2) : "?"}${provenance ? ` · ${esc(provenance)}` : ""}</title></line><line class="evidence-edge-hit" data-evidence-edge-source="${esc(String(edge.source))}" data-evidence-edge-target="${esc(String(edge.target))}" data-evidence-edge-relation="${esc(String(edge.relation || "related"))}" x1="${a.x + 220}" y1="${a.y + 24}" x2="${b.x}" y2="${b.y + 24}" aria-label="查看证据边详情"></line>`;
   }).join("");
   const nodeHtml = visible.map((node) => {
     const pos = positions.get(String(node.evidence_id));
@@ -3007,14 +3040,34 @@ function hwEvidenceGraphHtml(pipe) {
       <span class="evidence-node-id">${esc(node.evidence_id)} · ${Number.isFinite(confidence) ? confidence.toFixed(2) : "?"}${provenance ? ` · ${esc(provenance)}` : ""}</span>
     </button>`;
   }).join("");
-  const hidden = Math.max(0, allNodes.length - visible.length);
+  const hidden = Math.max(0, filteredNodes.length - visible.length);
   const counts = layerOrder.map((layer) => `${EVIDENCE_LAYER_LABEL[layer]} ${groups.get(layer).length}`).join(" · ");
+  const selectedLayer = String(filter.layer || "");
+  const selectedProvenance = String(filter.provenance || "");
+  const selectedMinConfidence = String(filter.minConfidence || "");
+  const filterHtml = `<div class="evidence-graph-filters" role="group" aria-label="证据图筛选">
+    <input class="text" data-evidence-filter="query" value="${esc(filter.query || "")}" placeholder="搜索 evidence_id、标签、路径、地址" aria-label="搜索证据">
+    <select data-evidence-filter="layer" aria-label="按层筛选"><option value="">全部层</option>${layerOrder.map((layer) => `<option value="${layer}"${selectedLayer === layer ? " selected" : ""}>${esc(EVIDENCE_LAYER_LABEL[layer])}</option>`).join("")}</select>
+    <select data-evidence-filter="provenance" aria-label="按来源筛选"><option value="">全部来源</option>${Object.entries(EVIDENCE_PROVENANCE_LABEL).map(([key, label]) => `<option value="${key}"${selectedProvenance === key ? " selected" : ""}>${esc(label)}</option>`).join("")}</select>
+    <select data-evidence-filter="minConfidence" aria-label="最低置信度"><option value="">任意置信度</option><option value="0.5"${selectedMinConfidence === "0.5" ? " selected" : ""}>≥ 0.50</option><option value="0.8"${selectedMinConfidence === "0.8" ? " selected" : ""}>≥ 0.80</option></select>
+    <button type="button" class="ghost small" data-evidence-filter-clear>清除筛选</button>
+    <span class="dim small" data-evidence-zoom-label>图缩放 ${Math.round(zoom * 100)}%</span>
+    <button type="button" class="ghost small" data-evidence-zoom="out" aria-label="缩小证据图">−</button>
+    <button type="button" class="ghost small" data-evidence-zoom="reset" aria-label="重置证据图缩放">100%</button>
+    <button type="button" class="ghost small" data-evidence-zoom="in" aria-label="放大证据图">＋</button>
+  </div>`;
+  const expandHtml = hidden ? `<button type="button" class="ghost small" data-evidence-expand>${filter.expanded ? "收起节点" : `展开当前结果（还有 ${hidden} 个）`}</button>` : "";
+  const serverCut = graph.truncated ? " · 服务端结果已截断" : "";
   return `<div class="hwcrossblock evidence-graph-block">
     <div class="hwname">证据图 <span class="chip ok">${visible.length} 节点</span> <span class="chip gray">${edges.length} 边</span>${graph.truncated ? '<span class="chip busy">已截断</span>' : ""}</div>
-    <div class="dim small evidence-graph-hint">${esc(counts)} · 点击节点查看 evidence_id、置信度、来源与跨层跳转${hidden ? ` · 另有 ${hidden} 个节点收起` : ""}</div>
+    ${filterHtml}
+    <div class="dim small evidence-graph-hint">${esc(counts)} · 当前筛选 ${filteredNodes.length}/${allNodes.length} · 点击节点或边查看证据详情与跨层跳转${serverCut}</div>
+    ${expandHtml}
     <div class="evidence-graph-canvas" style="height:${height}px">
-      <svg class="evidence-graph-svg" viewBox="0 0 1000 ${height}" preserveAspectRatio="none" aria-label="四层证据图">${edgeHtml}</svg>
-      ${nodeHtml}
+      <div class="evidence-graph-stage" style="width:${Math.round(zoom * 100)}%;height:${height}px">
+        <svg class="evidence-graph-svg" viewBox="0 0 1000 ${height}" preserveAspectRatio="none" aria-label="四层证据图">${edgeHtml}</svg>
+        ${nodeHtml}
+      </div>
     </div>
     <div class="evidence-node-detail" data-evidence-detail>选择一个节点查看详情</div>
   </div>`;
@@ -3053,6 +3106,41 @@ function hwEvidenceNodeDetail(node) {
   }
   if (actions.length) rows.push(`<div class="evidence-node-actions">${actions.join(" ")}</div>`);
   return rows.map((row) => `<div>${row}</div>`).join("");
+}
+
+function hwEvidenceEdgeDetail(edge) {
+  if (!edge) return "<span class=\"dim\">选择一条证据边查看详情</span>";
+  const graph = S.hw.pipeline && S.hw.pipeline.evidence_graph;
+  const nodes = graph && Array.isArray(graph.nodes) ? graph.nodes : [];
+  const source = nodes.find((item) => String(item.evidence_id) === String(edge.source));
+  const target = nodes.find((item) => String(item.evidence_id) === String(edge.target));
+  const confidence = Number(edge.confidence);
+  const provenance = evidenceProvenanceLabel(edge.provenance);
+  const nodeSummary = (node, id) => {
+    if (!node) return `<code>${esc(id || "?")}</code>`;
+    const rawLayer = String(node.layer || "").toLowerCase();
+    const layer = rawLayer === "model" ? "models" : rawLayer;
+    const path = node.source_path ? ` · <code>${esc(node.source_path)}</code>` : "";
+    return `<span class=\"chip gray\">${esc(EVIDENCE_LAYER_LABEL[layer] || node.layer || "证据")}</span> ${esc(hwEvidenceNodeLabel(node))} <code>${esc(node.evidence_id || id || "?")}</code>${path}`;
+  };
+  const rows = [
+    `<b>证据边</b> ${esc(edge.relation || "related")}`,
+    `起点 ${nodeSummary(source, edge.source)}`,
+    `终点 ${nodeSummary(target, edge.target)}`,
+    `置信度 <span class="chip ${Number.isFinite(confidence) && confidence >= .8 ? "ok" : confidence < .5 ? "err" : "gray"}">${Number.isFinite(confidence) ? confidence.toFixed(3) : "?"}</span>${provenance ? ` · 来源 ${esc(provenance)}` : ""}`,
+  ];
+  if (edge.chain_id) rows.push(`链路 <code>${esc(edge.chain_id)}</code>`);
+  return rows.map((row) => `<div>${row}</div>`).join("");
+}
+
+function hwEvidenceSelectEdge(edge, hit) {
+  if (!edge) return;
+  const box = $("#hwCross");
+  if (!box) return;
+  $$('[data-evidence-edge-source]', box).forEach((el) => el.classList.remove("selected"));
+  if (hit) hit.classList.add("selected");
+  const detail = $("[data-evidence-detail]", box);
+  if (detail) detail.innerHTML = hwEvidenceEdgeDetail(edge);
 }
 
 async function hwEvidenceSelect(node) {
@@ -4119,6 +4207,8 @@ async function hwSyncState() {
     S.hw.audit = null;
     S.hw.cross = null;
     S.hw.pipeline = null;
+    S.hw.evidenceFilter = { query: "", layer: "", provenance: "", minConfidence: "", expanded: false };
+    S.hw.evidenceZoom = 1;
     S.hw.zoom = 1;
     S.hw.hiddenLayers = new Set();
     S.hw.showHiddenText = false;
@@ -4135,6 +4225,8 @@ async function hwClose() {
   S.hw.state = null;
   S.hw.cross = null;
   S.hw.pipeline = null;
+  S.hw.evidenceFilter = { query: "", layer: "", provenance: "", minConfidence: "", expanded: false };
+  S.hw.evidenceZoom = 1;
   $("#hwPath").value = "";
   try { await api("/api/hw/close", { method: "POST" }); } catch (e) { /* ignore */ }
   S.hw.state = null;
@@ -4220,11 +4312,43 @@ function wireHardware() {
     if (el) el.addEventListener("keydown", (e) => { if (e.key === "Enter") hwCrossRun(); });
   });
   $("#hwCross").addEventListener("click", async (e) => {
+    const clearFilter = e.target.closest("[data-evidence-filter-clear]");
+    if (clearFilter) {
+      S.hw.evidenceFilter = { query: "", layer: "", provenance: "", minConfidence: "", expanded: false };
+      S.hw.evidenceZoom = 1;
+      hwRenderCross();
+      return;
+    }
+    const expand = e.target.closest("[data-evidence-expand]");
+    if (expand) {
+      S.hw.evidenceFilter = { ...(S.hw.evidenceFilter || {}), expanded: !S.hw.evidenceFilter?.expanded };
+      hwRenderCross();
+      return;
+    }
+    const zoom = e.target.closest("[data-evidence-zoom]");
+    if (zoom) {
+      const current = Number(S.hw.evidenceZoom) || 1;
+      const action = zoom.dataset.evidenceZoom;
+      const next = action === "in" ? current + .25 : action === "out" ? current - .25 : 1;
+      S.hw.evidenceZoom = Math.max(.5, Math.min(2, Math.round(next * 100) / 100));
+      hwRenderCross();
+      return;
+    }
     const evidence = e.target.closest("[data-evidence-node]");
     if (evidence) {
       const graph = S.hw.pipeline && S.hw.pipeline.evidence_graph;
       const node = graph && (graph.nodes || []).find((item) => String(item.evidence_id) === evidence.dataset.evidenceNode);
       if (node) await hwEvidenceSelect(node);
+      return;
+    }
+    const edgeHit = e.target.closest("[data-evidence-edge-source]");
+    if (edgeHit) {
+      const graph = S.hw.pipeline && S.hw.pipeline.evidence_graph;
+      const edge = graph && (graph.edges || []).find((item) =>
+        String(item.source) === edgeHit.dataset.evidenceEdgeSource &&
+        String(item.target) === edgeHit.dataset.evidenceEdgeTarget &&
+        String(item.relation || "related") === edgeHit.dataset.evidenceEdgeRelation);
+      if (edge) hwEvidenceSelectEdge(edge, edgeHit);
       return;
     }
     const pact = e.target.closest("[data-pipe-act]");
@@ -4249,6 +4373,18 @@ function wireHardware() {
     }
     const net = e.target.closest("[data-audit-net]");
     if (net) hwSelectNet(net.dataset.auditNet);
+  });
+  $("#hwCross").addEventListener("change", (e) => {
+    const control = e.target.closest("[data-evidence-filter]");
+    if (!control) return;
+    S.hw.evidenceFilter = { ...(S.hw.evidenceFilter || {}), [control.dataset.evidenceFilter]: control.value, expanded: false };
+    hwRenderCross();
+  });
+  $("#hwCross").addEventListener("keydown", (e) => {
+    const control = e.target.closest("[data-evidence-filter]");
+    if (!control || e.key !== "Enter") return;
+    S.hw.evidenceFilter = { ...(S.hw.evidenceFilter || {}), [control.dataset.evidenceFilter]: control.value, expanded: false };
+    hwRenderCross();
   });
   $("#hwTabs").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-hwtab]");
@@ -4385,8 +4521,10 @@ function fwHitActions(h, i, displaySize = Number(h.size) || 0) {
   }
   if (["elf", "pe"].includes(h.kind)) extra.push(`<button class="ghost small" data-fw="${i}" data-act="open">载入</button>`);
   const tag = h.src === "binwalk" ? `<span class="fwtag" title="binwalk 魔数库命中">BW</span>` : "";
-  return `<span class="mono">${hx(h.offset)}</span>
-      <span title="${esc(h.title || "")}">${tag}${esc(h.label)}</span>
+  const validation = fwHitValidation(h);
+  const validationTag = `<span class="fwtag fw-validation-${validation.kind}" title="${esc(validation.title)}">${esc(validation.label)}</span>`;
+  return `<span class="mono" title="原始偏移">${hx(h.offset)}</span>
+      <span title="${esc(h.title || "")}">${tag}${validationTag}${esc(h.label)}</span>
       <span class="dim">${displaySize ? fmtSize(displaySize) : "-"}</span>
       <span class="fwbtns">
         <button class="ghost small" data-fw="${i}" data-act="extract">提取</button>
@@ -4394,8 +4532,25 @@ function fwHitActions(h, i, displaySize = Number(h.size) || 0) {
       </span>`;
 }
 
-function fwHitRow(h, i, child = false, displaySize = Number(h.size) || 0) {
-  return `<div class="fwrow${child ? " fw-tree-row" : ""}">${fwHitActions(h, i, displaySize)}</div>`;
+function fwHitValidation(h) {
+  const item = h || {};
+  if (typeof item.hcrc_ok === "boolean" || typeof item.dcrc_ok === "boolean") {
+    const checks = [item.hcrc_ok, item.dcrc_ok].filter((value) => typeof value === "boolean");
+    const ok = checks.length > 0 && checks.every(Boolean);
+    return ok ? { kind: "ok", label: "校验通过", title: "已提供的头部/数据校验均通过" }
+      : { kind: "err", label: "校验失败", title: "已提供的头部或数据校验未通过" };
+  }
+  const status = String(item.validation_status || item.check_status || "").toLowerCase();
+  if (["ok", "valid", "passed", "通过"].includes(status)) return { kind: "ok", label: "校验通过", title: "解析器报告该节点校验通过" };
+  if (["bad", "invalid", "failed", "失败"].includes(status)) return { kind: "err", label: "校验失败", title: "解析器报告该节点校验失败" };
+  return { kind: "gray", label: "未校验", title: "当前扫描结果没有可用的校验字段，不能据此判断内容完整性" };
+}
+
+function fwHitRow(h, i, child = false, displaySize = Number(h.size) || 0, parent = null) {
+  const parentHint = parent && parent.hit
+    ? `<span class="dim fw-parent-source" title="父级容器来源">父级 ${esc(parent.hit.label || parent.hit.kind || "容器")} @ ${esc(hx(parent.offset))}</span>`
+    : "";
+  return `<div class="fwrow${child ? " fw-tree-row" : ""}">${fwHitActions(h, i, displaySize)}${parentHint}</div>`;
 }
 
 function fwBuildHitTree(hits, fileSize) {
@@ -4432,10 +4587,10 @@ function fwBuildHitTree(hits, fileSize) {
     const inner = row.children
       .filter((child) => depth < 4)
       .map((child) => render(child, depth + 1)).join("");
-    const body = fwHitRow(row.hit, row.index, depth > 0, row.displaySize);
+    const body = fwHitRow(row.hit, row.index, depth > 0, row.displaySize, row.parent);
     const kind = String(row.hit.kind || "容器").toLowerCase();
     if (depth >= 4 || (!row.children.length && !FW_TREE_CONTAINERS.has(kind))) return body;
-    return `<details class="fw-tree-node" open><summary><span class="fw-tree-kind">${esc(kind.toUpperCase())}</span> ${esc(row.hit.label || "结构容器")} <span class="dim">${hx(row.hit.offset)} · ${row.displaySize ? fmtSize(row.displaySize) : "-"}</span></summary><div class="fw-tree-body">${body}${inner}</div></details>`;
+    return `<details class="fw-tree-node" open><summary><span class="fw-tree-kind">${esc(kind.toUpperCase())}</span> ${esc(row.hit.label || "结构容器")} <span class="dim">偏移 ${hx(row.hit.offset)} · ${row.displaySize ? fmtSize(row.displaySize) : "-"}</span></summary><div class="fw-tree-body">${body}${inner}</div></details>`;
   };
   return roots.map((row) => render(row)).join("");
 }

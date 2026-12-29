@@ -48,6 +48,8 @@ from . import reverse_core
 from . import cfg_core
 from . import reverse_skills
 from . import native_core
+from . import version_diff
+from .session_manifest import SessionManifestStore
 from .runtime_paths import app_data_dir
 
 BASE = Path(__file__).resolve().parent.parent
@@ -119,12 +121,13 @@ hw = HardwareEngine(DATA)
 mcp = McpManager(DATA, BASE)
 emu = EmulatorManager()
 projects = ProjectStore(DATA / "projects")
+analysis_sessions = SessionManifestStore(DATA / "analysis_sessions")
 
 DELTA = {"value": None, "key": None}
 _hwmap_lock = threading.RLock()
 _hwmap_state = {"data": None, "applied_static_path": "", "last_apply": None, "corr_cache": None}
 _pipeline_lock = threading.Lock()
-_pipeline_state = {"report": None}
+_pipeline_state = {"report": None, "session_id": ""}
 _MODEL_RUN_LOCK = threading.Lock()
 _NATIVE_HEAVY_GATE = threading.BoundedSemaphore(1)
 # A second request analysing a multi-gigabyte model or firmware image can
@@ -157,6 +160,7 @@ def _heavy_gate(gate, detail):
 def _clear_pipeline_cache():
     with _pipeline_lock:
         _pipeline_state["report"] = None
+        _pipeline_state["session_id"] = ""
 
 
 def _invalidate_hwmap_corr_cache():
@@ -781,6 +785,12 @@ class PipelineReq(BaseModel):
     models: List[str] = []
 
 
+class PipelineDiffReq(BaseModel):
+    left: dict = {}
+    right: dict = {}
+    max_items: int = 256
+
+
 class ProjectAttachReq(BaseModel):
     kind: str
     path: str
@@ -1153,6 +1163,7 @@ def health():
 def _resource_snapshot():
     snap = lifecycle.process_tree_memory()
     rows = list(snap.get("children") or [])
+    tracked = lifecycle.tracked_process_snapshot()
     groups = {"ghidra": 0, "gdb": 0, "model": 0, "mcp": 0, "unknown": 0}
     for row in rows:
         name = str(row.get("name") or "").lower()
@@ -1172,8 +1183,18 @@ def _resource_snapshot():
     return {
         "pid": snap.get("pid"),
         "rss": snap.get("rss", 0),
+        "peak_rss": snap.get("peak_rss", 0),
         "total_rss": snap.get("total_rss", 0),
+        "total_peak_rss": snap.get("total_peak_rss", 0),
+        "cpu_seconds": snap.get("cpu_seconds", 0),
+        "total_cpu_seconds": snap.get("total_cpu_seconds", 0),
         "children": len(rows),
+        "children_truncated": bool(snap.get("children_truncated")),
+        "tracked": tracked,
+        # A stale tracked Popen is the only orphan signal we can establish
+        # without guessing ownership from a process name. Unclassified child
+        # processes remain visible in the regular rows/groups fields.
+        "orphan_candidates": int(tracked.get("stale") or 0),
         "groups": groups,
         "static_open": bool(static.meta),
         "static_busy": bool(static.busy()),
@@ -3208,8 +3229,22 @@ def _execute_pipeline(req: PipelineReq) -> dict:
         rootfs_path=req.rootfs,
         model_paths=list(req.models or []),
     )
+    session_id = ""
+    try:
+        request_doc = req.model_dump() if hasattr(req, "model_dump") else req.dict()
+        manifest = analysis_sessions.save(report, request=request_doc)
+        session_id = str(manifest.get("session_id") or "")[:32]
+    except Exception:
+        # A manifest is a recovery aid. It must never turn a successful
+        # analysis into an API failure when its application-data directory is
+        # temporarily read-only or full.
+        session_id = ""
+    if session_id:
+        report = dict(report)
+        report["analysis_session"] = {"session_id": session_id, "format": 1}
     with _pipeline_lock:
         _pipeline_state["report"] = report
+        _pipeline_state["session_id"] = session_id
     return report
 
 
@@ -3217,6 +3252,12 @@ def _execute_pipeline(req: PipelineReq) -> dict:
 @_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件或全链路分析任务正在运行，请稍候")
 def pipeline_run(req: PipelineReq):
     return _guard(_execute_pipeline, req)
+
+
+@app.post("/api/pipeline/diff")
+def pipeline_diff(req: PipelineDiffReq):
+    """Compare two already-generated reports without opening their source files."""
+    return _guard(version_diff.diff_reports, req.left, req.right, max_items=req.max_items)
 
 
 @app.get("/api/pipeline/state")
@@ -3228,6 +3269,19 @@ def pipeline_get_state():
     out = dict(rep)
     out["available"] = True
     return out
+
+
+@app.get("/api/pipeline/sessions")
+def pipeline_sessions():
+    return {"sessions": analysis_sessions.list()}
+
+
+@app.get("/api/pipeline/sessions/{session_id}")
+def pipeline_session_get(session_id: str):
+    try:
+        return analysis_sessions.load(session_id)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 def _get_or_run_pipeline(req: Optional[PipelineReq] = None) -> dict:

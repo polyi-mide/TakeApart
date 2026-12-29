@@ -22,6 +22,13 @@ This roadmap follows the real reverse-engineering workflow. The priorities are a
 - Evidence graph nodes and edges now use the fixed provenance vocabulary `observed`, `provider`, `inferred` and `unknown`. A bounded graph-diff helper reports additions, removals, field changes, summary counts and truncation without reading source files.
 - The native CFG only emits a low-confidence `candidate` for a clearly observed register-immediate write followed by an indirect call or jump. Unresolved targets remain `unknown`, so a guess cannot become a hard edge.
 - Read-only firmware, hardware, model, decompilation and CFG assistant tools now carry bounded `evidence_refs` with `evidence_id`, source, address/offset, confidence, provenance and an explicit unknown reason.
+- The resource endpoint now reports current/peak working set, cumulative CPU time, a bounded child-process count with truncation status, tracked-process state, the last cleanup result and only verifiable stale tracked entries, avoiding guesses about orphan processes.
+- Pipeline inputs now carry bounded content identities. Small files use full SHA-256, large files use an explicitly marked first/last sample, and directories use a bounded manifest. Evidence graphs retain legacy IDs for compatibility.
+- `/api/pipeline/diff` and `version_diff.py` compare board pins, device-tree peripherals, firmware partitions/MMIO/CFG, models and the rootfs binary index, while also including the evidence-graph diff.
+- The evidence graph UI filters by keyword, layer, provenance and minimum confidence. It shows 16 nodes per layer by default, expands to at most 64, clearly reports server-side truncation, lets users inspect full evidence chains from nodes and edges, and limits graph zoom to 50%–200%.
+- Firmware scan results use a bounded collapsible tree for top-level containers, partitions and nested files. Original offsets and sizes, parent provenance and explicit verified/unverified status are retained without inventing checksum results.
+- The offline red-team mutation harness records elapsed time, RSS, rejection reasons, archive output boundaries and truncation for each synthetic mutation.
+- Full-chain runs atomically save bounded `session_*.json` manifests in application data with input identities, replay parameters, stage summaries, evidence-graph counts and errors. They are listed and loaded through `/api/pipeline/sessions`.
 
 ## Next priorities
 

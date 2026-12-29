@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import time
@@ -40,6 +41,10 @@ MAX_CFG_BLOCKS = 128
 MAX_CFG_EDGES = 256
 MAX_CFG_DATAFLOW_LINKS = 256
 MAX_FIRMWARE_PARTITIONS = 32
+MAX_IDENTITY_FULL_BYTES = 64 * 1024 * 1024
+MAX_IDENTITY_SAMPLE_BYTES = 1024 * 1024
+MAX_IDENTITY_DIR_ENTRIES = 12000
+MAX_IDENTITY_DIR_BYTES = 64 * 1024 * 1024
 
 _MODEL_EXTS = frozenset({
     ".rknn", ".rkllm", ".onnx", ".tflite", ".gguf", ".ggml", ".safetensors",
@@ -85,6 +90,124 @@ def _file_uri(path_str: str) -> str:
     if not s:
         return "takeapart://workspace"
     return Path(s).name
+
+
+def _source_identity(path):
+    """Build a bounded content identity without retaining source bytes.
+
+    Small files receive a complete SHA-256. Larger files and directories use
+    a deterministic first/last-window or manifest sample and explicitly mark
+    the result as sampled. The digest is used only for evidence IDs, while the
+    original path remains in the report for navigation.
+    """
+    try:
+        p = Path(str(path or "")).expanduser()
+        if p.is_file():
+            size = int(p.stat().st_size)
+            h = hashlib.sha256()
+            if size <= MAX_IDENTITY_FULL_BYTES:
+                with p.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                        h.update(chunk)
+                complete = True
+            else:
+                with p.open("rb") as fh:
+                    h.update(fh.read(MAX_IDENTITY_SAMPLE_BYTES))
+                    fh.seek(max(0, size - MAX_IDENTITY_SAMPLE_BYTES))
+                    h.update(fh.read(MAX_IDENTITY_SAMPLE_BYTES))
+                h.update(f"|size={size}|sampled-v1".encode("ascii"))
+                complete = False
+            return {"algorithm": "sha256", "digest": h.hexdigest(),
+                    "complete": complete, "size": size}
+        if not p.is_dir():
+            return {}
+        # Avoid ``sorted(p.rglob('*'))`` and ``os.walk`` here. Both can
+        # materialise an unbounded directory entry list before applying the
+        # entry bound. The explicit scanner keeps only a bounded immediate
+        # child list and a bounded directory stack. Symlinks are not followed.
+        rows = []
+        total_bytes = 0
+        sampled_bytes = 0
+        truncated = False
+        pending = [p]
+        while pending and not truncated:
+            current = pending.pop()
+            entries = []
+            try:
+                with os.scandir(current) as iterator:
+                    for entry in iterator:
+                        # Keep one extra marker so a directory with more than
+                        # the remaining budget is explicitly marked sampled.
+                        if len(entries) >= MAX_IDENTITY_DIR_ENTRIES - len(rows) + 1:
+                            truncated = True
+                            break
+                        entries.append(entry)
+            except OSError:
+                # Keep a usable partial identity, but never claim complete
+                # coverage when a directory disappeared or was unreadable.
+                truncated = True
+                continue
+            entries.sort(key=lambda entry: entry.name.casefold())
+            for entry in reversed(entries):
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    truncated = True
+                    continue
+                if is_dir:
+                    if len(pending) >= MAX_IDENTITY_DIR_ENTRIES:
+                        truncated = True
+                        break
+                    pending.append(Path(entry.path))
+                    continue
+                if len(rows) >= MAX_IDENTITY_DIR_ENTRIES or total_bytes >= MAX_IDENTITY_DIR_BYTES:
+                    truncated = True
+                    break
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    item = Path(entry.path)
+                    rel = item.relative_to(p).as_posix()
+                    size = int(entry.stat(follow_symlinks=False).st_size)
+                except (OSError, ValueError):
+                    truncated = True
+                    continue
+                rows.append((rel, size, item))
+                total_bytes += size
+        h = hashlib.sha256()
+        for rel, size, item in rows:
+            h.update(rel.encode("utf-8", "replace"))
+            h.update(b"\0")
+            h.update(str(size).encode("ascii"))
+            h.update(b"\0")
+            # A directory manifest must change when file contents change, but
+            # reading an entire tree can be unbounded.  Hash a small prefix and
+            # suffix from each file up to a fixed total budget.  The complete
+            # flag communicates whether the identity covered the full tree.
+            remaining = max(0, MAX_IDENTITY_DIR_BYTES - sampled_bytes)
+            sample = min(MAX_IDENTITY_SAMPLE_BYTES, remaining)
+            try:
+                if sample:
+                    with item.open("rb") as fh:
+                        head = fh.read(sample)
+                        h.update(head)
+                        sampled_bytes += len(head)
+                        if size > sample and sampled_bytes < MAX_IDENTITY_DIR_BYTES:
+                            tail = min(sample, MAX_IDENTITY_DIR_BYTES - sampled_bytes)
+                            fh.seek(max(0, size - tail))
+                            tail_data = fh.read(tail)
+                            h.update(tail_data)
+                            sampled_bytes += len(tail_data)
+            except OSError:
+                h.update(b"|unreadable")
+            h.update(b"\n")
+        h.update(f"|entries={len(rows)}|bytes={total_bytes}|sampled={sampled_bytes}|truncated={int(truncated)}".encode("ascii"))
+        return {"algorithm": "sha256", "digest": h.hexdigest(),
+                "complete": not truncated and sampled_bytes >= total_bytes,
+                "kind": "directory_manifest", "entries": len(rows), "size": total_bytes,
+                "sampled_bytes": sampled_bytes}
+    except (OSError, ValueError, TypeError):
+        return {}
 
 
 def _cfg_address(value):
@@ -1208,6 +1331,19 @@ def run_full_pipeline(
             "low": sum(1 for f in findings if f["severity"] == "low"),
             "elapsed_ms": round((time.time() - t0) * 1000, 1),
         }
+        identity_paths = []
+        for candidate in (
+                hw_src_path, (hwmap_data or {}).get("path") if isinstance(hwmap_data, dict) else "",
+                str(fw_p) if fw_p else "", str(root_p) if root_p else "",
+                (static_meta or {}).get("path") if isinstance(static_meta, dict) else ""):
+            if candidate:
+                identity_paths.append(str(candidate))
+        identity_paths.extend(str(item) for item in all_model_files[:MAX_AUTO_MODELS])
+        source_identities = {}
+        for source_path in dict.fromkeys(identity_paths):
+            identity = _source_identity(source_path)
+            if identity:
+                source_identities[source_path] = identity
         report = {
             "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "summary": summary,
@@ -1216,6 +1352,7 @@ def run_full_pipeline(
             "findings": findings[:MAX_FINDINGS],
             "binaries": rootfs_links["binaries"][:20],
             "rootfs_scan": rootfs_links.get("scan") or {},
+            "source_identities": source_identities,
         }
         return evidence_graph.attach(report)
     finally:

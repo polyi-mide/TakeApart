@@ -16,12 +16,46 @@ def main():
     assert snap["pid"] == os.getpid()
     assert isinstance(snap["rss"], int) and snap["rss"] >= 0
     assert isinstance(snap["total_rss"], int) and snap["total_rss"] >= snap["rss"]
+    assert isinstance(snap.get("peak_rss"), int) and snap["peak_rss"] >= 0
+    assert isinstance(snap.get("total_peak_rss"), int) and snap["total_peak_rss"] >= 0
+    assert isinstance(snap.get("cpu_seconds"), (int, float)) and snap["cpu_seconds"] >= 0
+    assert isinstance(snap.get("total_cpu_seconds"), (int, float)) and snap["total_cpu_seconds"] >= 0
     assert len(snap["children"]) <= 8
+    assert isinstance(snap.get("children_truncated"), bool)
     current = lifecycle.process_memory_bytes(os.getpid())
     assert isinstance(current, int) and current >= 0
     if snap["rss"] and current:
         assert abs(current - snap["rss"]) < max(snap["rss"] // 2, 8 * 1024 * 1024)
     assert lifecycle.process_memory_bytes(-1) == 0
+    current_snapshot = lifecycle.process_snapshot()
+    assert current_snapshot["pid"] == os.getpid()
+    assert current_snapshot["rss"] >= 0 and current_snapshot["peak_rss"] >= current_snapshot["rss"]
+    assert current_snapshot["cpu_seconds"] >= 0
+    tracked = lifecycle.tracked_process_snapshot()
+    assert tracked["count"] >= tracked["alive"] >= 0
+    assert isinstance(tracked.get("truncated"), bool)
+    # Keep an exited Popen briefly registered to verify that the observable
+    # orphan signal is tied to lifecycle ownership, rather than process names.
+    stale_child = subprocess.Popen([sys.executable, "-c", "pass"])
+    lifecycle.track(stale_child)
+    stale_child.wait(timeout=5)
+    stale = lifecycle.tracked_process_snapshot()
+    try:
+        assert stale["stale"] >= 1
+    finally:
+        lifecycle.untrack(stale_child)
+    kill_child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    lifecycle.track(kill_child)
+    try:
+        cleanup = lifecycle.kill_tracked()
+        assert cleanup["attempted"] >= 1
+        assert cleanup["alive_before"] >= 1
+        assert cleanup["killed"] + cleanup["failed"] >= 1
+        kill_child.wait(timeout=5)
+    finally:
+        if kill_child.poll() is None:
+            lifecycle.kill_tree(kill_child)
+        lifecycle.untrack(kill_child)
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2)"])
     try:
         for _ in range(10):
@@ -30,6 +64,8 @@ def main():
             if hit is not None:
                 assert hit.get("ppid") == os.getpid()
                 assert isinstance(hit.get("name"), str)
+                assert isinstance(hit.get("peak_rss"), int) and hit.get("peak_rss") >= 0
+                assert isinstance(hit.get("cpu_seconds"), (int, float)) and hit.get("cpu_seconds") >= 0
                 if os.name == "nt":
                     assert hit.get("name"), "Windows process name query returned empty"
                 break
