@@ -2,6 +2,7 @@
 
 import asyncio
 import atexit
+import builtins
 import copy
 import json
 import os
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
+from functools import wraps
 from pathlib import Path
 from typing import List, Optional
 
@@ -23,14 +25,14 @@ from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .static_engine import StaticEngine
-from .gdb_engine import GdbSession
+from .gdb_engine import GdbSession, MAX_MEM_WRITE_BYTES, validate_remote_target
 from .debug_decomp import DebugDecompiler
 from .firmware import (
     scan_firmware, deep_scan_firmware, extract_firmware,
     uimage_info, dtb_text, firmware_strings, diff_rootfs, DEFAULT_DEEP,
     clear_caches as clear_firmware_caches,
 )
-from .agent import AgentManager
+from .agent import AgentManager, expr_may_have_side_effects
 from .hardware import HardwareEngine
 from .mcp_client import McpManager
 from .emulator import EmulatorManager, elf_info
@@ -42,6 +44,10 @@ from . import modelfmt
 from . import pipeline
 from . import session_auth
 from . import svd_dtb
+from . import reverse_core
+from . import cfg_core
+from . import reverse_skills
+from . import native_core
 
 BASE = Path(__file__).resolve().parent.parent
 WEB = BASE / "web"
@@ -51,8 +57,39 @@ DROP_DIR = DATA / "drops"
 MAX_UPLOAD_BYTES = 16 * 1024 ** 3
 MAX_UPLOAD_TOTAL_BYTES = MAX_UPLOAD_BYTES + 512 * 1024 ** 2
 MAX_UPLOAD_SECONDS = 15 * 60
+MAX_STATIC_FUNCTIONS = 200_000
+MAX_STATIC_STRINGS = 100_000
+MAX_STATIC_IMPORTS = 20_000
+MAX_STATIC_ENTRIES = 20_000
+MAX_STATIC_SEGMENTS = 4_096
+MAX_STATIC_CFG_BYTES = 64 * 1024  # ghidra_worker.cmd_hex hard limit
+MAX_NATIVE_ANALYZE_BYTES = native_core.MAX_IMAGE_BYTES
+MAX_AGENT_TEXT = 20_000
+MAX_AGENT_BODY_BYTES = 512 * 1024
+# Every JSON API request is bounded before FastAPI/Pydantic materialises it.
+# The upload endpoint is intentionally excluded because it streams firmware to
+# disk and has its own 16 GiB per-file plus shared-budget checks below.
+MAX_API_BODY_BYTES = 64 * 1024 ** 2
+# The middleware keeps a bounded copy of each non-upload body until FastAPI
+# finishes parsing it.  Count both the bytearray and the immutable bytes copy
+# so concurrent chunked requests cannot multiply the process RSS without a
+# hard upper bound.  A request that cannot reserve its next chunk fails fast
+# with 429 instead of waiting in the event loop while memory pressure grows.
+MAX_API_INFLIGHT_BODY_BYTES = 128 * 1024 ** 2
+MAX_EXPORT_TEXT_BYTES = 16 * 1024 * 1024
+MAX_UI_PAYLOAD_BYTES = 256 * 1024
+MAX_STATIC_PATCH_BYTES = 1024 * 1024
+MAX_STATIC_OPEN_BYTES = 2 * 1024 ** 3
+MAX_MODEL_OPEN_BYTES = 2 * 1024 ** 3
+MAX_MODEL_BODY_BYTES = 32 * 1024 * 1024
+MAX_MODEL_PATCHES = 4_096
+MAX_MODEL_PATCH_BYTES = 16 * 1024 * 1024
+MAX_MODEL_EDIT_ITEMS = 4_096
+MAX_MODEL_EDIT_TEXT_BYTES = 2 * 1024 * 1024
 _UPLOAD_LOCK = asyncio.Lock()
 _UPLOAD_ACTIVE = {}
+_BODY_BUDGET_LOCK = asyncio.Lock()
+_BODY_BUDGET_USED = 0
 SETTINGS_PATH = DATA / "config.json"
 
 static = StaticEngine(DATA)
@@ -69,6 +106,33 @@ _hwmap_lock = threading.RLock()
 _hwmap_state = {"data": None, "applied_static_path": "", "last_apply": None, "corr_cache": None}
 _pipeline_lock = threading.Lock()
 _pipeline_state = {"report": None}
+_MODEL_RUN_LOCK = threading.Lock()
+_NATIVE_HEAVY_GATE = threading.BoundedSemaphore(1)
+# A second request analysing a multi-gigabyte model or firmware image can
+# duplicate several large allocations.  Fail fast instead of queuing work in
+# the Starlette thread pool, which keeps the local UI responsive and bounds
+# process memory under hostile or accidental concurrent requests.
+_MODEL_HEAVY_GATE = threading.BoundedSemaphore(1)
+_FIRMWARE_HEAVY_GATE = threading.BoundedSemaphore(1)
+
+
+def _try_heavy_gate(gate, detail, fn, *args, **kwargs):
+    if not gate.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail=detail)
+    try:
+        return _guard(fn, *args, **kwargs)
+    finally:
+        gate.release()
+
+
+def _heavy_gate(gate, detail):
+    """Decorate a sync route with a fail-fast heavy-task semaphore."""
+    def decorate(fn):
+        @wraps(fn)
+        def wrapped(*args, **kwargs):
+            return _try_heavy_gate(gate, detail, fn, *args, **kwargs)
+        return wrapped
+    return decorate
 
 
 def _clear_pipeline_cache():
@@ -347,6 +411,10 @@ def _load_settings():
     except Exception:
         pass
     defaults["gdb_cmd"] = _resolve_rel(defaults["gdb_cmd"])
+    try:
+        defaults["remote"] = validate_remote_target(defaults.get("remote", ""))
+    except ValueError:
+        defaults["remote"] = ""
     cmd = defaults["gdb_cmd"] or ""
     if not _gdb_cmd_allowed(cmd):
         cmd = ""
@@ -490,10 +558,81 @@ def _arch_from_meta(meta):
 
 
 def _parse_addr(value):
-    m = re.match(r"^\s*(0x[0-9a-fA-F]+|\d+)", str(value or ""))
+    m = re.fullmatch(r"\s*(0x[0-9a-fA-F]+|\d+)\s*", str(value or ""))
     if not m:
         raise ValueError(f"无法解析地址: {value}")
     return int(m.group(1), 16) if m.group(1).lower().startswith("0x") else int(m.group(1))
+
+
+def _debug_allowed_roots():
+    roots = [BASE.resolve(), DATA.resolve()]
+    target = str(getattr(gdb, "file_path", "") or "").strip()
+    if target:
+        try:
+            roots.append(Path(target).expanduser().resolve().parent)
+        except OSError:
+            pass
+    meta = getattr(static, "meta", None) or {}
+    static_path = str(meta.get("path") or "").strip() if isinstance(meta, dict) else ""
+    if static_path:
+        try:
+            roots.append(Path(static_path).expanduser().resolve().parent)
+        except OSError:
+            pass
+    out = []
+    seen = set()
+    for root in roots:
+        key = os.path.normcase(str(root))
+        if key not in seen:
+            seen.add(key)
+            out.append(root)
+    return out
+
+
+def _validate_debug_io_path(value, label):
+    text = str(value or "").strip().strip('"')
+    if not text:
+        return ""
+    if len(text) > 4096:
+        raise HTTPException(status_code=400, detail=f"{label}路径过长")
+    try:
+        path = Path(text).expanduser().resolve()
+    except (OSError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=f"{label}路径无法解析") from exc
+    if label == "工作目录":
+        valid_type = path.is_dir()
+    else:
+        valid_type = path.is_file()
+    if not valid_type:
+        raise HTTPException(status_code=404, detail=f"{label}不存在: {text}")
+    if not any(_dir_within(str(path), str(root)) for root in _debug_allowed_roots()):
+        raise HTTPException(status_code=403,
+                            detail=f"{label}必须位于项目目录或当前调试目标所在目录")
+    return str(path)
+
+
+def _reject_unsafe_attach_pid(pid):
+    try:
+        value = int(pid)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="进程 PID 非法") from exc
+    if value <= 0 or not lifecycle.is_pid_alive(value):
+        raise HTTPException(status_code=404, detail="目标进程不存在")
+    blocked = {os.getpid(), os.getppid()}
+    for owner in (gdb, bridge, emu, getattr(agent, "local", None), static):
+        proc = getattr(owner, "proc", None) or getattr(owner, "_proc", None)
+        if proc is not None and getattr(proc, "pid", None):
+            blocked.add(int(proc.pid))
+    for srv in getattr(mcp, "servers", {}).values():
+        proc = getattr(srv, "proc", None)
+        if proc is not None and getattr(proc, "pid", None):
+            blocked.add(int(proc.pid))
+    try:
+        blocked.update(int(x) for x in lifecycle.child_pids())
+    except Exception:
+        pass
+    if value in blocked:
+        raise HTTPException(status_code=403, detail="禁止附加 TakeApart 自身或其托管进程")
 
 
 class OpenReq(BaseModel):
@@ -824,13 +963,21 @@ def _module_base(pid, name):
     return first
 
 
-def _guard(fn, *args):
+def _guard(fn, *args, **kwargs):
     try:
-        return fn(*args)
+        return fn(*args, **kwargs)
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _static_ea(value):
+    """Validate an address before passing it across the Ghidra boundary."""
+    ea = reverse_core.parse_address(value)
+    if ea is None:
+        raise HTTPException(status_code=400, detail="地址无效")
+    return ea
 
 
 @asynccontextmanager
@@ -865,7 +1012,32 @@ app.mount("/static", StaticFiles(directory=str(WEB)), name="static")
 
 @app.middleware("http")
 async def _no_store(request: Request, call_next):
+    global _BODY_BUDGET_USED
     path = request.url.path
+    # FastAPI normally parses a JSON body before the route handler runs.  A
+    # Content-Length check alone is bypassed by chunked requests and therefore
+    # lets an unbounded body reach Pydantic.  The upload endpoint is excluded
+    # because it streams to disk and has its own 16 GiB/shared-budget checks.
+    body_limit = None
+    body_limit_detail = ""
+    if (path.startswith("/api/") and path != "/api/upload"
+            and request.method.upper() not in {"GET", "HEAD"}):
+        body_limit = MAX_API_BODY_BYTES
+        body_limit_detail = f"API 请求体超过 {MAX_API_BODY_BYTES // (1024 * 1024)} MiB 上限"
+        if path == "/api/agent/chat":
+            body_limit = MAX_AGENT_BODY_BYTES
+            body_limit_detail = "助手请求体超过 512 KiB 上限"
+        elif path in ("/api/model/edit", "/api/model/patch"):
+            body_limit = MAX_MODEL_BODY_BYTES
+            body_limit_detail = "模型编辑请求体超过 32 MiB 上限"
+        try:
+            declared_length = int(request.headers.get("content-length") or 0)
+        except (TypeError, ValueError):
+            declared_length = 0
+        if declared_length < 0:
+            return JSONResponse({"detail": "请求体长度无效"}, status_code=400)
+        if declared_length > body_limit:
+            return JSONResponse({"detail": body_limit_detail}, status_code=413)
     if path.startswith("/api/"):
         # 只认请求头：?token= 会留在地址栏/历史/日志里，接口一律不接受查询参数
         supplied = request.headers.get("x-takeapart-token") or ""
@@ -882,20 +1054,59 @@ async def _no_store(request: Request, call_next):
                 {"detail": "会话令牌无效（可能是旧的页面地址），请重新启动 TakeApart 或使用 run.py 打印的新地址"},
                 status_code=403,
             )
-    # 桌面版使用持久 WebView2 配置目录，禁止缓存界面资源以免升级后仍加载旧脚本
-    resp = await call_next(request)
-    if path == "/" or path.startswith("/static/") or path.startswith("/api/"):
-        resp.headers["Cache-Control"] = "no-store"
-    if path == "/" or path.startswith("/static/"):
+    body_reserved = 0
+    try:
+      if body_limit is not None:
+        # Read at most the bounded amount before FastAPI sees the request.  A
+        # receive-wrapper exception is converted to a generic 400 by FastAPI's
+        # body parser, so pre-reading lets us return a deterministic 413 for
+        # chunked requests as well.  _CachedRequest.wrapped_receive() will
+        # replay this bounded body to the route without another socket read.
+        body_buffer = bytearray()
+        original_receive = request._receive
+        while True:
+            message = await original_receive()
+            message_type = message.get("type")
+            if message_type == "http.disconnect":
+                break
+            if message_type != "http.request":
+                continue
+            chunk = message.get("body") or b""
+            if len(body_buffer) + len(chunk) > body_limit:
+                return JSONResponse({"detail": body_limit_detail}, status_code=413)
+            # The mutable buffer and the immutable request._body copy coexist
+            # until the handler returns.  Reserve both sizes up front to bound
+            # concurrent chunked requests by process memory.
+            reserve = len(chunk) * 2
+            if reserve:
+                async with _BODY_BUDGET_LOCK:
+                    if _BODY_BUDGET_USED + reserve > MAX_API_INFLIGHT_BODY_BYTES:
+                        return JSONResponse({"detail": "并发请求体内存预算已满，请稍后重试"}, status_code=429)
+                    _BODY_BUDGET_USED += reserve
+                body_reserved += reserve
+            body_buffer.extend(chunk)
+            if not message.get("more_body", False):
+                break
+        request._body = bytes(body_buffer)
+        request._stream_consumed = True
+      # 桌面版使用持久 WebView2 配置目录，禁止缓存界面资源以免升级后仍加载旧脚本
+      resp = await call_next(request)
+      if path == "/" or path.startswith("/static/") or path.startswith("/api/"):
+          resp.headers["Cache-Control"] = "no-store"
+      if path == "/" or path.startswith("/static/"):
         # 界面里会渲染样本字符串/符号名等不可信内容，CSP 作为 esc() 之外的第二道防线：
         # 禁止内联脚本与外部脚本源，只允许同源资源与 data:/blob: 图片。
-        resp.headers["Content-Security-Policy"] = (
+          resp.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
             "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-        resp.headers["X-Content-Type-Options"] = "nosniff"
-        resp.headers["Referrer-Policy"] = "no-referrer"
-    return resp
+          resp.headers["X-Content-Type-Options"] = "nosniff"
+          resp.headers["Referrer-Policy"] = "no-referrer"
+      return resp
+    finally:
+      if body_reserved:
+          async with _BODY_BUDGET_LOCK:
+              _BODY_BUDGET_USED = max(0, _BODY_BUDGET_USED - body_reserved)
 
 
 @app.get("/")
@@ -994,7 +1205,10 @@ def post_settings(req: SettingsReq):
     if req.gdb_cmd.strip():
         cfg["gdb_cmd"] = _check_gdb_cmd(req.gdb_cmd)
     if req.remote is not None:
-        cfg["remote"] = req.remote.strip()
+        try:
+            cfg["remote"] = validate_remote_target(req.remote)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if req.last_path:
         cfg["last_path"] = req.last_path
     _save_settings(cfg)
@@ -1005,51 +1219,143 @@ def post_settings(req: SettingsReq):
 
 @app.post("/api/static/open")
 def static_open(req: OpenReq):
-    base = _parse_addr(req.base) if req.base.strip() else 0
-    entry = _parse_addr(req.entry) if req.entry.strip() else 0
+    try:
+        target = Path(str(req.path or "").strip().strip('"')).expanduser()
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="静态分析文件不存在")
+        if target.stat().st_size > MAX_STATIC_OPEN_BYTES:
+            raise HTTPException(status_code=413, detail="静态分析文件超过 2 GiB 上限，为避免 Ghidra 挤压系统内存已拒绝")
+        with target.open("rb") as fh:
+            head = fh.read(4)
+        # Container formats carry their own architecture.  A raw .bin/.img
+        # does not, so accepting the UI's default processor would silently load
+        # it as x86 and produce plausible-looking false evidence.  An explicit
+        # processor is enough to proceed.  A missing base remains 0 for legacy
+        # raw images whose addresses are relative to the beginning of the file.
+        known_container = (head[:4] == b"\x7fELF" or head[:2] == b"MZ"
+                           or head in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"))
+        if not known_container and not req.proc.strip():
+            raise HTTPException(status_code=400,
+                                detail="裸固件无法自动识别架构，请选择处理器（基址可留空，默认 0）")
+    except (OSError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=f"无法读取静态分析文件: {exc}") from exc
+    try:
+        base = _parse_addr(req.base) if req.base.strip() else 0
+        entry = _parse_addr(req.entry) if req.entry.strip() else 0
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     _reset_delta()
-    return _guard(static.start_open, req.path, req.proc.strip(), base, entry)
+    # Use the same canonical path that passed the file and size checks.  Passing
+    # the raw request again made quoted or ``~`` paths pass validation and then
+    # fail inside StaticEngine, leaving the UI with a misleading start error.
+    return _guard(static.start_open, str(target), req.proc.strip(), base, entry)
+
+
+@app.post("/api/static/native-header")
+def static_native_header(req: OpenReq):
+    """Read a bounded native header without starting Ghidra.
+
+    This is the self-owned reverse-engineering root path. It gives the UI an
+    architecture and entry-point fact before a heavyweight provider is ready.
+    Only the fixed ELF header is inspected, so malformed input cannot trigger
+    segment mapping, process execution, or an attacker-sized allocation.
+    """
+    target = _require_file(req.path)
+    try:
+        with open(target, "rb") as fh:
+            raw = fh.read(64 * 1024 + 1)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"无法读取静态分析文件: {exc}") from exc
+    try:
+        base = _parse_addr(req.base) if req.base.strip() else 0
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    result = cfg_core.discover_entry_points(raw, base=base, max_bytes=64 * 1024)
+    result["path"] = target
+    result["size"] = min(os.path.getsize(target), 64 * 1024 * 1024 * 1024)
+    return result
+
+
+@app.post("/api/static/native-analyze")
+def static_native_analyze(req: OpenReq):
+    """Run the bounded TakeApart-native triage path on one selected file.
+
+    This route is deliberately independent of the Ghidra worker.  It reads a
+    bounded prefix, discovers ELF/PE/raw segments and follows direct call
+    targets through ``cfg_core``.  No target code is executed and no outside
+    path is accepted beyond the normal local-file authorization boundary.
+    """
+    path = _canonical_path(req.path)
+    if not path or not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="原生分析文件不存在")
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"无法读取原生分析文件: {exc}") from exc
+    if size > MAX_STATIC_OPEN_BYTES:
+        raise HTTPException(status_code=413, detail="原生分析目标超过 2 GiB 上限")
+    try:
+        base = _parse_addr(req.base) if str(req.base or "").strip() else 0
+        entry = _parse_addr(req.entry) if str(req.entry or "").strip() else None
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="基址或入口地址无效") from exc
+    try:
+        return _try_heavy_gate(
+            _NATIVE_HEAVY_GATE, "原生分析正在进行，请稍候",
+            native_core.analyze_path, path, arch=req.proc, base=base, entry=entry,
+            max_bytes=MAX_NATIVE_ANALYZE_BYTES, max_functions=512,
+        )
+    except HTTPException:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)[:400]) from exc
 
 
 @app.post("/api/fw/scan")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件分析任务正在运行，请稍候")
 def fw_scan(req: FwScanReq):
-    return _guard(scan_firmware, req.path)
+    return _guard(scan_firmware, _canonical_path(req.path))
 
 
 @app.post("/api/fw/deep")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件分析任务正在运行，请稍候")
 def fw_deep(req: FwDeepReq):
     size = req.size if req.size > 0 else DEFAULT_DEEP
-    return _guard(deep_scan_firmware, req.path, req.offset, size, req.max_hits)
+    return _guard(deep_scan_firmware, _canonical_path(req.path), req.offset, size, req.max_hits)
 
 
 @app.post("/api/fw/extract")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件分析任务正在运行，请稍候")
 def fw_extract(req: FwExtractReq):
-    return _guard(extract_firmware, req.path, req.offset, req.kind, req.size)
+    return _guard(extract_firmware, _canonical_path(req.path), req.offset, req.kind, req.size)
 
 
 @app.post("/api/fw/uimage")
 def fw_uimage(req: FwOffsetReq):
-    return _guard(uimage_info, req.path, req.offset)
+    return _guard(uimage_info, _canonical_path(req.path), req.offset)
 
 
 @app.post("/api/fw/dtb")
 def fw_dtb(req: FwOffsetReq):
-    return _guard(dtb_text, req.path, req.offset)
+    return _guard(dtb_text, _canonical_path(req.path), req.offset)
 
 
 @app.post("/api/fw/strings")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件分析任务正在运行，请稍候")
 def fw_strings(req: FwStringsReq):
-    return _guard(firmware_strings, req.path, req.offset, req.size, req.min_len, req.max)
+    return _guard(firmware_strings, _canonical_path(req.path), req.offset, req.size, req.min_len, req.max)
 
 
 @app.post("/api/fw/health")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件分析任务正在运行，请稍候")
 def fw_health(req: FwScanReq):
-    return _guard(analyze_rootfs, req.path, req.reveal)
+    return _guard(analyze_rootfs, _canonical_path(req.path), req.reveal)
 
 
 @app.post("/api/fw/diff")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件分析任务正在运行，请稍候")
 def fw_diff(req: FwDiffReq):
-    return _guard(diff_rootfs, req.path_a, req.path_b, req.max_items)
+    return _guard(diff_rootfs, _canonical_path(req.path_a), _canonical_path(req.path_b), req.max_items)
 
 
 @app.get("/api/static/status")
@@ -1248,17 +1554,36 @@ async def upload_drop(request: Request, name: str = ""):
 _model_cache = {}
 
 
+def _canonical_path(value):
+    """Normalize a user-supplied local path once at the API boundary."""
+    raw = str(value or "").strip().strip('"')
+    if not raw:
+        return ""
+    if len(raw) > 4096 or any(ord(ch) < 32 for ch in raw):
+        return ""
+    try:
+        return str(Path(raw).expanduser().resolve())
+    except (OSError, ValueError, TypeError):
+        try:
+            return os.path.abspath(str(Path(raw).expanduser()))
+        except (OSError, ValueError, TypeError):
+            return ""
+
+
 def _require_file(path):
-    p = (path or "").strip()
+    p = _canonical_path(path)
     if not p or not os.path.isfile(p):
         raise HTTPException(status_code=404, detail=f"文件不存在: {p}")
     return p
 
 
 @app.post("/api/model/open")
+@_heavy_gate(_MODEL_HEAVY_GATE, "已有模型分析任务正在运行，请稍候")
 def model_open(req: ModelOpenReq):
     p = _require_file(req.path)
     st = os.stat(p)
+    if st.st_size > MAX_MODEL_OPEN_BYTES:
+        raise HTTPException(status_code=413, detail="模型文件超过 2 GiB 分析上限")
     key = (os.path.abspath(p), st.st_mtime_ns, st.st_size)
     hit = _model_cache.get(p)
     if hit and hit[0] == key:
@@ -1288,6 +1613,7 @@ def _current_model_path() -> str:
 
 
 @app.post("/api/model/close")
+@_heavy_gate(_MODEL_HEAVY_GATE, "已有模型任务正在运行，请稍候")
 def model_close():
     had = bool(_model_cache or getattr(agent, "_model_data", None))
     _model_cache.clear()
@@ -1299,6 +1625,7 @@ def model_close():
 
 
 @app.get("/api/model/probe")
+@_heavy_gate(_MODEL_HEAVY_GATE, "已有模型分析任务正在运行，请稍候")
 def model_probe(path: str = ""):
     p = _require_file(path)
     return modelfmt.probe(p)
@@ -1311,6 +1638,7 @@ def model_hex(path: str = "", offset: int = 0, size: int = 512):
 
 
 @app.get("/api/model/strings")
+@_heavy_gate(_MODEL_HEAVY_GATE, "已有模型分析任务正在运行，请稍候")
 def model_strings(path: str = "", max_bytes: int = 8 * 1024 * 1024, limit: int = 3000):
     p = _require_file(path)
     return modelfmt.extract_strings(p, max_bytes, limit)
@@ -1320,9 +1648,24 @@ def _model_out_path(src, out_path):
     out = (out_path or "").strip().strip('"')
     if not out:
         raise HTTPException(status_code=400, detail="缺少输出路径")
+    if len(out) > 4096 or any(ord(ch) < 32 for ch in out):
+        raise HTTPException(status_code=400, detail="输出路径无效")
     if os.path.normcase(os.path.abspath(out)) == os.path.normcase(os.path.abspath(src)):
         raise HTTPException(status_code=400, detail="输出路径不能与原文件相同（原文件必须保留）")
-    parent = os.path.dirname(os.path.abspath(out))
+    src_real = os.path.realpath(src)
+    out_real = os.path.realpath(out)
+    src_parent = os.path.dirname(src_real)
+    allowed = [src_parent, str((DATA / "models").resolve()), str(BASE.resolve())]
+    def _under(root):
+        try:
+            return os.path.commonpath([out_real, root]) == root
+        except ValueError:
+            return False
+    if not any(_under(root) for root in allowed):
+        raise HTTPException(status_code=400, detail="模型输出路径必须位于原文件目录、data/models 或项目目录内")
+    if os.path.lexists(out):
+        raise HTTPException(status_code=409, detail="输出文件已存在，请换一个新文件名，避免覆盖原文件")
+    parent = os.path.dirname(out_real)
     if parent and not os.path.isdir(parent):
         try:
             os.makedirs(parent, exist_ok=True)
@@ -1331,7 +1674,44 @@ def _model_out_path(src, out_path):
     return out
 
 
+def _static_save_path(value):
+    text = str(value or "").strip().strip('"')
+    root = (DATA / "db").resolve()
+    if not text:
+        src = str((static.meta or {}).get("path") or static.file_path or "program")
+        text = f"{Path(src).stem}.gzf"
+    try:
+        out = Path(text).expanduser()
+    except (OSError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="静态分析数据库输出路径无效") from exc
+    if not out.is_absolute():
+        out = root / out
+    try:
+        resolved = out.resolve()
+    except (OSError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="静态分析数据库输出路径无法解析") from exc
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="静态分析数据库只能保存到 data/db 目录") from exc
+    if resolved.suffix.lower() != ".gzf":
+        raise HTTPException(status_code=400, detail="静态分析数据库必须使用 .gzf 扩展名")
+    return str(resolved)
+
+
 def _model_edit_maps(req):
+    fields = ("meta", "meta_delete", "tensor_rename", "tensor_delete")
+    if any(len(getattr(req, name) or []) > MAX_MODEL_EDIT_ITEMS for name in fields):
+        raise HTTPException(status_code=413, detail=f"模型编辑条目超过 {MAX_MODEL_EDIT_ITEMS} 项上限")
+    total = 0
+    for name in fields:
+        for item in getattr(req, name) or []:
+            try:
+                total += len(json.dumps(item, ensure_ascii=False))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="模型编辑项包含不可序列化数据")
+            if total > MAX_MODEL_EDIT_TEXT_BYTES:
+                raise HTTPException(status_code=413, detail="模型编辑文本总量超过 2 MiB 上限")
     meta = {}
     for item in req.meta or []:
         if not isinstance(item, dict) or "key" not in item:
@@ -1348,8 +1728,11 @@ def _model_edit_maps(req):
 
 
 @app.post("/api/model/edit")
+@_heavy_gate(_MODEL_HEAVY_GATE, "已有模型编辑任务正在运行，请稍候")
 def model_edit(req: ModelEditReq):
     src = _require_file(req.path)
+    if os.path.getsize(src) > MAX_MODEL_OPEN_BYTES:
+        raise HTTPException(status_code=413, detail="模型文件超过 2 GiB 编辑上限")
     out = _model_out_path(src, req.out_path)
     meta, meta_delete, rename, tensor_delete = _model_edit_maps(req)
     fmt = modelfmt.probe(src).get("format", "")
@@ -1376,8 +1759,23 @@ def model_edit(req: ModelEditReq):
 
 
 @app.post("/api/model/patch")
+@_heavy_gate(_MODEL_HEAVY_GATE, "已有模型编辑任务正在运行，请稍候")
 def model_patch(req: ModelPatchReq):
+    if len(req.patches or []) > MAX_MODEL_PATCHES:
+        raise HTTPException(status_code=413, detail=f"补丁条目超过 {MAX_MODEL_PATCHES} 项上限")
+    total_hex = 0
+    for item in req.patches or []:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail="补丁项格式异常")
+        raw_hex = str(item.get("hex") or "")
+        if len(raw_hex) > MAX_MODEL_PATCH_BYTES * 2 + 64:
+            raise HTTPException(status_code=413, detail="单条补丁超过 16 MiB 上限")
+        total_hex += len(re.sub(r"\s+", "", raw_hex.removeprefix("0x")))
+        if total_hex > MAX_MODEL_PATCH_BYTES * 2:
+            raise HTTPException(status_code=413, detail="补丁总字节数超过 16 MiB 上限")
     src = _require_file(req.path)
+    if os.path.getsize(src) > MAX_MODEL_OPEN_BYTES:
+        raise HTTPException(status_code=413, detail="模型文件超过 2 GiB 编辑上限")
     out = _model_out_path(src, req.out_path)
     try:
         stats = modelfmt.byte_patch(src, out, req.patches)
@@ -1394,6 +1792,7 @@ def model_patch(req: ModelPatchReq):
 
 
 @app.post("/api/model/selftest")
+@_heavy_gate(_MODEL_HEAVY_GATE, "已有模型自检任务正在运行，请稍候")
 def model_selftest(req: ModelSelfTestReq):
     src = _require_file(req.path)
     ref = (req.ref or "").strip()
@@ -1504,8 +1903,11 @@ def _expand_runner(cfg, model, prompt, inp):
     return argv
 
 
-_SAFE_MODEL_RUNNERS = {"llama-cli.exe", "llama-server.exe", "main.exe", "ollama.exe",
-                       "llama-cli", "llama-server", "main", "ollama"}
+# The model test is a one-shot local CLI operation.  Server-style runners can
+# open a listener and Ollama may pull a missing model from the network, which
+# contradicts the offline/local-only contract of this application.  Detection
+# may still report those binaries so the UI can explain why they are rejected.
+_SAFE_MODEL_RUNNERS = {"llama-cli.exe", "main.exe", "llama-cli", "main"}
 _RUNNER_MAX_ARGS = 64
 _RUNNER_MAX_ARG_CHARS = 4096
 _RUNNER_MAX_OUTPUT = 200 * 1024
@@ -1529,7 +1931,7 @@ def _runner_executable(argv):
     path = Path(resolved).resolve()
     if path.name.lower() not in _SAFE_MODEL_RUNNERS:
         raise HTTPException(status_code=403,
-                            detail="只允许 llama.cpp / Ollama 运行器，已拒绝任意脚本或解释器")
+                            detail="只允许本地一次性 llama.cpp CLI 运行器，已拒绝服务型、联网型或任意脚本")
     vendor_root = (BASE / "vendor" / "llama.cpp" / "bin").resolve()
     detected = {Path(x).resolve() for x in _detect_runners().values() if x}
     if path not in detected and not (path == vendor_root / path.name):
@@ -1541,6 +1943,9 @@ def _validate_runner_argv(argv):
     if len(argv) > _RUNNER_MAX_ARGS:
         raise HTTPException(status_code=400, detail="运行器参数过多")
     runner_name = os.path.basename(str(argv[0] or "")).lower() if argv else ""
+    if runner_name not in _SAFE_MODEL_RUNNERS:
+        raise HTTPException(status_code=403,
+                            detail="只允许本地一次性 llama.cpp CLI 运行器")
     if runner_name == "ollama.exe" or runner_name == "ollama":
         if len(argv) < 2 or str(argv[1]).strip().lower() != "run":
             raise HTTPException(status_code=403,
@@ -1572,10 +1977,16 @@ def _runner_public_argv(argv):
 def _runner_input_path(src, inp):
     if not inp:
         return ""
-    p = Path(inp).expanduser().resolve()
+    try:
+        p = Path(inp).expanduser().resolve()
+    except (OSError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="输入文件路径无效") from exc
     if not p.is_file():
         raise HTTPException(status_code=404, detail=f"输入文件不存在: {inp}")
-    src_root = Path(src).expanduser().resolve().parent
+    try:
+        src_root = Path(src).expanduser().resolve().parent
+    except (OSError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="模型路径无效") from exc
     data_root = DATA.resolve()
     try:
         p.relative_to(src_root)
@@ -1602,7 +2013,9 @@ def model_testcfg(req: ModelTestCfgReq):
         "threads": max(1, min(int(req.threads or 4), 64)),
         "ctx": max(64, min(int(req.ctx or 512), 131072)),
         "max_tokens": max(1, min(int(req.max_tokens or 64), 4096)),
-        "timeout": max(5, min(int(req.timeout or 120), 3600)),
+        # A one-shot local test should not be able to reserve a worker for an
+        # hour through a hand-edited config file or API request.
+        "timeout": max(5, min(int(req.timeout or 120), 600)),
     }
     try:
         _save_model_test(cfg)
@@ -1612,7 +2025,17 @@ def model_testcfg(req: ModelTestCfgReq):
 
 
 @app.post("/api/model/run")
+@_heavy_gate(_MODEL_HEAVY_GATE, "已有模型任务正在运行，请稍候")
 def model_run(req: ModelRunReq):
+    if not _MODEL_RUN_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="已有模型试跑任务正在运行，请稍候")
+    try:
+        return _model_run_impl(req)
+    finally:
+        _MODEL_RUN_LOCK.release()
+
+
+def _model_run_impl(req: ModelRunReq):
     src = _require_file(req.path)
     cfg = _load_model_test()
     if not cfg.get("enabled"):
@@ -1624,6 +2047,7 @@ def model_run(req: ModelRunReq):
     exe = _runner_executable(argv)
     argv[0] = exe
     _validate_runner_argv(argv)
+    run_timeout = max(5, min(int(cfg.get("timeout", 120) or 120), 600))
     t0 = time.time()
     creation = (0x08000000 | 0x00000200) if os.name == "nt" else 0
     safe_env = {}
@@ -1663,11 +2087,11 @@ def model_run(req: ModelRunReq):
             reader.start()
             try:
                 try:
-                    proc.wait(timeout=cfg.get("timeout", 120))
+                    proc.wait(timeout=run_timeout)
                 except subprocess.TimeoutExpired:
                     lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
                     raise HTTPException(status_code=504,
-                                        detail=f"运行超时（{cfg.get('timeout', 120)}s），已终止运行器")
+                                        detail=f"运行超时（{run_timeout}s），已终止运行器")
             finally:
                 try:
                     reader.join(timeout=2.0)
@@ -1791,17 +2215,98 @@ def static_save(req: SaveReq):
         raise HTTPException(status_code=404, detail="尚未打开文件")
     if static.busy():
         raise HTTPException(status_code=409, detail="静态引擎正在分析，请稍候")
-    return _guard(static.save_db, req.path)
+    return _guard(static.save_db, _static_save_path(req.path))
 
 
 @app.get("/api/static/functions")
 def static_functions(max: int = 60000):
-    return _guard(static.call, "functions", {"max": max})
+    cap = builtins.max(1, builtins.min(int(max), MAX_STATIC_FUNCTIONS))
+    return _guard(static.call, "functions", {"max": cap})
 
 
 @app.get("/api/static/disasm")
 def static_disasm(ea: int, max: int = 3000):
-    return _guard(static.call, "disasm", {"ea": ea, "max": max})
+    cap = builtins.max(16, builtins.min(int(max), 12000))
+    return _guard(static.call, "disasm", {"ea": _static_ea(ea), "max": cap})
+
+
+@app.get("/api/static/cfg")
+def static_cfg(ea: int, max_bytes: int = 65536):
+    """Recover a bounded instruction IR/CFG with TakeApart-owned code.
+
+    Ghidra supplies only the already-open program's byte window.  Decoding,
+    block formation and confidence labels happen in ``cfg_core`` so reports
+    remain useful when the provider's decompiler output is unavailable.
+    """
+    if not static.meta:
+        raise HTTPException(status_code=400, detail="尚未打开文件")
+    # Reject malformed/out-of-range addresses before crossing the provider
+    # boundary.  Java/Ghidra expects a signed long-backed address and an
+    # arbitrary Python integer could otherwise reach the worker and turn a
+    # user typo into a provider exception or a stale CFG response.
+    requested_ea = reverse_core.parse_address(ea)
+    if requested_ea is None:
+        raise HTTPException(status_code=400, detail="入口地址无效")
+    cap = builtins.max(16, builtins.min(int(max_bytes), MAX_STATIC_CFG_BYTES))
+    dis = _guard(static.call, "disasm", {"ea": ea, "max": 256})
+    if dis is None:
+        dis = {}
+    if not isinstance(dis, dict):
+        raise HTTPException(status_code=502, detail="静态引擎返回了无效反汇编响应")
+    start = reverse_core.parse_address(dis.get("start"))
+    if start is None:
+        start = reverse_core.parse_address(ea)
+    if start is None:
+        raise HTTPException(status_code=400, detail="入口地址无效")
+    blob = _guard(static.call, "hex", {"ea": start, "size": cap})
+    if blob is None:
+        blob = {}
+    if not isinstance(blob, dict):
+        raise HTTPException(status_code=502, detail="静态引擎返回了无效字节响应")
+    raw_hex_value = blob.get("hex")
+    if not isinstance(raw_hex_value, str) or not raw_hex_value.strip():
+        raise HTTPException(status_code=502, detail="静态引擎未返回字节窗口")
+    raw_hex = raw_hex_value.strip()
+    if len(raw_hex) % 2 or len(raw_hex) > cap * 2:
+        raise HTTPException(status_code=502, detail="静态引擎返回了无效字节窗口")
+    try:
+        raw = bytes.fromhex(raw_hex)
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail="静态引擎返回了非法字节窗口") from exc
+    meta = static.meta if isinstance(static.meta, dict) else {}
+    # Ghidra reports both ARM and AArch64 as ``ARM`` in ``proc``.  Preserve
+    # the pointer width when selecting our independent decoder, while keeping
+    # unknown processor names visible so cfg_core can return an explicit
+    # unsupported-architecture result instead of silently decoding as x86.
+    proc = str(meta.get("proc") or "").strip()
+    proc_low = proc.lower()
+    try:
+        bits = int(meta.get("bits") or 0)
+    except (TypeError, ValueError, OverflowError):
+        bits = 0
+    if proc_low in {"metapc", "x86", "x86-64", "x64", "amd64"}:
+        arch = "x86-64" if bits >= 64 or proc_low in {"x86-64", "x64", "amd64"} else "x86"
+    elif ("aarch64" in proc_low or "arm64" in proc_low
+          or ("arm" in proc_low and (bits >= 64 or ":64:" in proc_low))):
+        arch = "arm64"
+    elif proc_low.startswith("arm") or "cortex" in proc_low:
+        arch = "arm"
+    elif "riscv" in proc_low or proc_low.startswith("rv"):
+        arch = "riscv64" if bits >= 64 or "64" in proc_low else "riscv32"
+    else:
+        arch = proc or ("x86-64" if bits >= 64 else "x86")
+    graph = cfg_core.analyze_bytes(
+        raw, arch=arch, base=start, entry=start,
+        source=meta.get("path") or "", max_bytes=cap,
+        max_instructions=12000, max_blocks=4000, max_edges=12000,
+    )
+    graph["function"] = {
+        "ea": start,
+        "name": str(dis.get("name") or "")[:256],
+        "end": reverse_core.parse_address(dis.get("end")),
+    }
+    graph["provider"] = {"name": "Ghidra bytes", "decoder": "TakeApart cfg_core"}
+    return graph
 
 
 @app.get("/api/static/lookup")
@@ -1811,67 +2316,167 @@ def static_lookup(name: str):
 
 @app.get("/api/static/decompile")
 def static_decompile(ea: int):
-    return _guard(static.call, "decompile", {"ea": ea})
+    return _guard(static.call, "decompile", {"ea": _static_ea(ea)})
 
 
 @app.get("/api/static/pseudo")
 def static_pseudo(ea: int, max: int = 1200, any: int = 0):
-    return _guard(static.call, "pseudo", {"ea": ea, "max": max, "any": bool(any)})
+    cap = builtins.max(16, builtins.min(int(max), 12000))
+    return _guard(static.call, "pseudo", {"ea": _static_ea(ea), "max": cap, "any": bool(any)})
 
 
 @app.get("/api/static/xrefs")
 def static_xrefs(ea: int, dir: str = "to"):
-    return _guard(static.call, "xrefs", {"ea": ea, "dir": dir})
+    if str(dir or "").lower() not in ("to", "from"):
+        raise HTTPException(status_code=400, detail="dir 只能是 to 或 from")
+    return _guard(static.call, "xrefs", {"ea": _static_ea(ea), "dir": dir})
 
 
 @app.get("/api/static/strings")
 def static_strings(min_len: int = 4, max: int = 20000):
-    return _guard(static.call, "strings", {"min_len": min_len, "max": max})
+    cap = builtins.max(1, builtins.min(int(max), MAX_STATIC_STRINGS))
+    min_cap = builtins.max(1, builtins.min(int(min_len), 256))
+    return _guard(static.call, "strings", {"min_len": min_cap, "max": cap})
 
 
 @app.get("/api/static/imports")
 def static_imports():
-    return _guard(static.call, "imports", {})
+    return _guard(static.call, "imports", {"max": MAX_STATIC_IMPORTS})
 
 
 @app.get("/api/static/entries")
 def static_entries():
-    return _guard(static.call, "entries", {})
+    return _guard(static.call, "entries", {"max": MAX_STATIC_ENTRIES})
 
 
 @app.get("/api/static/segments")
 def static_segments():
-    return _guard(static.call, "segments", {})
+    return _guard(static.call, "segments", {"max": MAX_STATIC_SEGMENTS})
 
 
 @app.get("/api/static/hex")
 def static_hex(ea: int, size: int = 512):
-    return _guard(static.call, "hex", {"ea": ea, "size": size})
+    cap = builtins.max(1, builtins.min(int(size), MAX_STATIC_CFG_BYTES))
+    return _guard(static.call, "hex", {"ea": _static_ea(ea), "size": cap})
 
 
 @app.get("/api/static/search")
 def static_search(pattern: str, max: int = 200):
+    if len(pattern or "") > 8 * 1024 or any(ord(ch) < 32 and ch not in "\t\r\n" for ch in (pattern or "")):
+        raise HTTPException(status_code=413, detail="搜索模式过长或包含控制字符")
     return _guard(static.call, "search", {"pattern": pattern, "max": max})
 
 
 @app.post("/api/static/rename")
 def static_rename(req: RenameReq):
-    return _guard(static.call, "rename", {"ea": req.ea, "name": req.name})
+    if len(req.name or "") > 256 or any(ord(ch) < 32 for ch in (req.name or "")):
+        raise HTTPException(status_code=413, detail="符号名过长或包含控制字符")
+    return _guard(static.call, "rename", {"ea": _static_ea(req.ea), "name": req.name})
 
 
 @app.post("/api/static/comment")
 def static_comment(req: CommentReq):
-    return _guard(static.call, "comment", {"ea": req.ea, "text": req.text})
+    if len(req.text or "") > 8192 or any(ord(ch) < 9 for ch in (req.text or "")):
+        raise HTTPException(status_code=413, detail="注释过长或包含控制字符")
+    return _guard(static.call, "comment", {"ea": _static_ea(req.ea), "text": req.text})
 
 
 @app.get("/api/static/names")
 def static_names(max: int = 60000, filter: str = ""):
-    return _guard(static.call, "names", {"max": max, "filter": filter})
+    cap = builtins.max(1, builtins.min(int(max), MAX_STATIC_FUNCTIONS))
+    if len(filter or "") > 256:
+        raise HTTPException(status_code=413, detail="名称过滤条件过长")
+    return _guard(static.call, "names", {"max": cap, "filter": filter})
 
 
 @app.get("/api/static/rel")
 def static_rel(ea: int):
-    return _guard(static.call, "func_rel", {"ea": ea})
+    return _guard(static.call, "func_rel", {"ea": _static_ea(ea)})
+
+
+@app.get("/api/static/reverse")
+def static_reverse(ea: Optional[int] = None, depth: int = 3,
+                   max_nodes: int = 80, max_edges: int = 240):
+    """Build a bounded, deterministic function dossier graph from worker facts.
+
+    Ghidra remains the provider of observed function and call-reference facts.
+    The graph IDs, limits, roles and serialization are TakeApart-owned logic so
+    reports and the assistant can reuse one reviewable reverse-engineering view.
+    """
+    if not static.meta:
+        raise HTTPException(status_code=400, detail="尚未打开文件")
+    node_cap = max(1, min(int(max_nodes or 80), 500))
+    edge_cap = max(1, min(int(max_edges or 240), 2000))
+    depth_cap = max(0, min(int(depth or 3), 8))
+    function_cap = min(MAX_STATIC_FUNCTIONS, max(64, node_cap * 8))
+    function_reply = _guard(static.call, "functions", {"max": function_cap})
+    if not isinstance(function_reply, dict):
+        raise HTTPException(status_code=502, detail="静态引擎返回了无效函数列表")
+    functions = function_reply.get("functions") or []
+    if not isinstance(functions, list):
+        raise HTTPException(status_code=502, detail="静态引擎返回了无效函数列表")
+    functions = functions[:function_cap]
+    by_ea = {}
+    for row in functions:
+        try:
+            addr = reverse_core.parse_address(row.get("ea")) if isinstance(row, dict) else None
+        except Exception:
+            addr = None
+        if addr is not None:
+            by_ea[addr] = row
+    root = reverse_core.parse_address(ea) if ea is not None else None
+    if ea is not None and root is None:
+        raise HTTPException(status_code=400, detail="根函数地址无效")
+    if root is None:
+        root = reverse_core.parse_address((static.meta or {}).get("entry"))
+    if root not in by_ea and root is not None:
+        for row in functions:
+            start = reverse_core.parse_address(row.get("ea")) if isinstance(row, dict) else None
+            end = reverse_core.parse_address(row.get("end")) if isinstance(row, dict) else None
+            if start is not None and (end is None or start <= root < end):
+                root = start
+                break
+    if root is None and functions:
+        root = reverse_core.parse_address(functions[0].get("ea"))
+    if root is None:
+        return reverse_core.build_function_dossiers([], [], source=(static.meta or {}).get("path") or "")
+
+    queue = [(root, 0)]
+    visited = set()
+    relations = []
+    truncated = False
+    deadline = time.monotonic() + 15.0
+    while queue and len(visited) < node_cap and time.monotonic() < deadline:
+        current, level = queue.pop(0)
+        if current in visited:
+            continue
+        visited.add(current)
+        try:
+            rel = _guard(static.call, "func_rel", {"ea": current})
+        except Exception:
+            continue
+        if not isinstance(rel, dict):
+            continue
+        relations.append(rel)
+        if level >= depth_cap:
+            continue
+        callees = rel.get("callees") or []
+        if not isinstance(callees, (list, tuple)):
+            continue
+        for item in callees[:64]:
+            endpoint = item.get("ea") if isinstance(item, dict) else item
+            addr = reverse_core.parse_address(endpoint)
+            if addr is not None and addr not in visited:
+                queue.append((addr, level + 1))
+        if len(visited) >= node_cap or time.monotonic() >= deadline:
+            truncated = bool(queue)
+    graph = reverse_core.build_function_dossiers(
+        functions, relations, source=(static.meta or {}).get("path") or "",
+        max_functions=function_cap, max_edges=edge_cap)
+    graph["query"] = {"root_ea": f"0x{root:x}", "depth": depth_cap,
+                       "relations_queried": len(relations),
+                       "truncated": bool(truncated or graph.get("truncated"))}
+    return graph
 
 
 @app.post("/api/static/patch")
@@ -1880,7 +2485,10 @@ def static_patch(req: PatchReq):
         raise HTTPException(status_code=404, detail="尚未打开文件")
     if static.busy():
         raise HTTPException(status_code=409, detail="静态引擎正在分析，请稍候")
-    return _guard(static.call, "patch", {"ea": req.ea, "bytes": req.bytes, "file": req.file})
+    clean = re.sub(r"[^0-9a-fA-F]", "", req.bytes or "")
+    if len(clean) == 0 or len(clean) % 2 or len(clean) // 2 > MAX_STATIC_PATCH_BYTES:
+        raise HTTPException(status_code=413, detail="补丁必须是偶数长度十六进制，且不超过 1 MiB")
+    return _guard(static.call, "patch", {"ea": _static_ea(req.ea), "bytes": clean, "file": req.file})
 
 
 @app.post("/api/static/export_c")
@@ -1889,7 +2497,27 @@ def static_export_c(max: int = 2000):
         raise HTTPException(status_code=404, detail="尚未打开文件")
     if static.busy():
         raise HTTPException(status_code=409, detail="静态分析正在进行，请稍候")
-    data = _guard(static.call, "decompile_all", {"max": max})
+    cap = builtins.max(1, builtins.min(int(max), MAX_STATIC_FUNCTIONS))
+    data = _guard(static.call, "decompile_all", {"max": cap})
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=502, detail="静态引擎返回了无效反编译导出")
+    raw_items = data.get("items")
+    if not isinstance(raw_items, list):
+        raise HTTPException(status_code=502, detail="静态引擎返回了无效反编译函数列表")
+    # A malformed worker response or a pathological sample must not turn the
+    # export route into an unbounded string builder.  Keep each function block
+    # bounded and enforce the same 16 MiB cap as the generic export endpoint.
+    items = [row for row in raw_items[:MAX_STATIC_FUNCTIONS] if isinstance(row, dict)]
+    def _export_count(name, default=0):
+        try:
+            return builtins.max(0, builtins.min(int(data.get(name, default)), MAX_STATIC_FUNCTIONS))
+        except (TypeError, ValueError, OverflowError):
+            return builtins.max(0, int(default))
+    export_count = _export_count("count", len(items))
+    export_fallback = _export_count("fallback")
+    export_skipped = _export_count("skipped")
+    export_decompiler = _export_count("decompiler")
+    export_truncated = bool(data.get("truncated"))
     meta = static.meta
     stem = re.sub(r"[^0-9A-Za-z_.-]", "_",
                   Path(meta.get("path") or "program").stem).strip("._") or "program"
@@ -1900,24 +2528,58 @@ def static_export_c(max: int = 2000):
         "// TakeApart 反编译导出（Ghidra 反编译器；失败函数用启发式伪 C 兜底）",
         f"// 源文件: {meta.get('path')}",
         f"// 架构: {data.get('proc') or '未知'} / {data.get('bits') or '?'} 位",
-        (f"// 函数: 导出 {data['count']} 个；反编译失败回落伪 C {data['fallback']} 个；"
-         f"跳过库/跳板函数 {data['skipped']} 个"
-         + ("；已达上限，其余未导出" if data.get("truncated") else "")),
+        (f"// 函数: 导出 {export_count} 个；反编译失败回落伪 C {export_fallback} 个；"
+         f"跳过库/跳板函数 {export_skipped} 个"
+         + ("；已达上限，其余未导出" if export_truncated else "")),
         f"// 生成: {time.strftime('%Y-%m-%d %H:%M:%S')}",
         "",
     ]
     blocks = []
-    for it in data["items"]:
+    encoded_size = len(("\n".join(head) + "\n").encode("utf-8", "replace"))
+    if encoded_size > MAX_EXPORT_TEXT_BYTES:
+        raise HTTPException(status_code=413, detail="反编译导出超过 16 MiB 上限")
+    size_truncated = False
+    for it in items:
         tag = "Ghidra" if it.get("source") == "decompiler" else "启发式伪C"
-        blocks.append(
+        try:
+            ea = int(it.get("ea") or 0)
+        except (TypeError, ValueError, OverflowError):
+            ea = 0
+        name = str(it.get("name") or "subroutine")[:256]
+        text = str(it.get("text") or "")[:256 * 1024]
+        block = (
             "// ============================================================\n"
-            f"// 0x{it['ea']:X}  {it['name']}  [{tag}]\n"
+            f"// 0x{ea:X}  {name}  [{tag}]\n"
             "// ============================================================\n"
-            f"{it['text']}\n")
-    out.write_text("\n".join(head) + "\n" + "\n".join(blocks), encoding="utf-8")
-    return {"path": str(out), "size": out.stat().st_size, "count": data["count"],
-            "fallback": data["fallback"], "skipped": data["skipped"],
-            "truncated": data["truncated"], "decompiler": data["decompiler"]}
+            f"{text}\n")
+        block_size = len(block.encode("utf-8", "replace"))
+        separator_size = 1 if blocks else 0
+        if encoded_size + separator_size + block_size > MAX_EXPORT_TEXT_BYTES:
+            size_truncated = True
+            break
+        blocks.append(block)
+        encoded_size += separator_size + block_size
+    payload = "\n".join(head) + "\n" + "\n".join(blocks)
+    # Keep the route's response deterministic when a pathological provider
+    # returns more functions than fit in the bounded export.  The caller sees
+    # an explicit truncation flag instead of a memory-heavy 500 response.
+    export_truncated = export_truncated or size_truncated or len(blocks) < len(items)
+    fd, temp_name = tempfile.mkstemp(prefix=out.name + ".", suffix=".part", dir=str(outdir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temp_name, out)
+    except Exception:
+        try:
+            os.remove(temp_name)
+        except OSError:
+            pass
+        raise
+    return {"path": str(out), "size": out.stat().st_size, "count": export_count,
+            "fallback": export_fallback, "skipped": export_skipped,
+            "truncated": export_truncated, "decompiler": export_decompiler}
 
 
 @app.post("/api/export")
@@ -1925,10 +2587,24 @@ def export_text(req: ExportReq):
     name = re.sub(r"[^0-9A-Za-z_.-]", "_", os.path.basename(req.name or "")).strip("._") or "export"
     if not req.text:
         raise HTTPException(status_code=400, detail="导出内容为空")
+    if len(req.text.encode("utf-8", "replace")) > MAX_EXPORT_TEXT_BYTES:
+        raise HTTPException(status_code=413, detail="导出内容超过 16 MiB 上限")
     outdir = DATA / "exports"
     outdir.mkdir(parents=True, exist_ok=True)
     out = outdir / name
-    out.write_text(req.text, encoding="utf-8")
+    fd, temp_name = tempfile.mkstemp(prefix=out.name + ".", suffix=".part", dir=str(outdir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(req.text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temp_name, out)
+    except Exception:
+        try:
+            os.remove(temp_name)
+        except OSError:
+            pass
+        raise
     return {"path": str(out), "size": out.stat().st_size}
 
 
@@ -1937,23 +2613,32 @@ def fs_list(path: str = ""):
     if not path.strip():
         drives = [f"{c}:\\" for c in string.ascii_uppercase if os.path.exists(f"{c}:\\")]
         return {"path": "", "parent": "", "drives": drives, "dirs": [], "files": []}
-    p = Path(path).expanduser()
+    try:
+        p = Path(path).expanduser()
+    except (OSError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="目录路径无效") from exc
     if p.is_file():
         p = p.parent
     if not p.exists() or not p.is_dir():
         raise HTTPException(status_code=404, detail=f"目录不存在: {p}")
     dirs, files = [], []
     try:
-        entries = sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+        entries = []
+        with os.scandir(p) as it:
+            for entry in it:
+                entries.append(entry)
+                if len(entries) >= 1200:
+                    break
     except PermissionError:
         raise HTTPException(status_code=403, detail="没有访问权限")
+    entries.sort(key=lambda x: (x.is_file(follow_symlinks=False), x.name.lower()))
     for entry in entries:
         try:
-            if entry.is_dir():
-                dirs.append({"name": entry.name, "path": str(entry)})
+            if entry.is_dir(follow_symlinks=False):
+                dirs.append({"name": entry.name, "path": str(entry.path)})
             else:
-                st = entry.stat()
-                files.append({"name": entry.name, "path": str(entry), "size": st.st_size})
+                st = entry.stat(follow_symlinks=False)
+                files.append({"name": entry.name, "path": str(entry.path), "size": st.st_size})
         except OSError:
             continue
         if len(dirs) + len(files) > 1200:
@@ -2077,11 +2762,27 @@ def _debug_load(req):
     cfg = _load_settings()
     # 启动哪个 GDB 只由设置页决定（且服务端校验必须是 gdb 可执行文件），请求体不能指定；
     # 本地 x86/x64 用内置 gdb.exe，远程/跨架构目标按 arch/remote 切 gdb-multiarch。
-    path = os.path.abspath(req.path.strip())
-    if not path or not os.path.exists(path):
+    raw_path = str(req.path or "").strip().strip('"')
+    if len(raw_path) > 4096:
+        raise HTTPException(status_code=400, detail="调试目标路径过长")
+    try:
+        path_obj = Path(raw_path).expanduser().resolve()
+    except (OSError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="调试目标路径无法解析") from exc
+    path = str(path_obj)
+    if not raw_path or not path_obj.is_file():
         raise HTTPException(status_code=404, detail=f"文件不存在: {req.path}")
+    try:
+        if path_obj.stat().st_size > MAX_STATIC_OPEN_BYTES:
+            raise HTTPException(status_code=413, detail="调试目标超过 2 GiB 上限")
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"无法读取调试目标: {exc}") from exc
     arch = req.arch or _arch_from_meta(static.meta)
     remote = (cfg.get("remote", "") if req.remote is None else req.remote).strip()
+    try:
+        remote = validate_remote_target(remote)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     gdb_cmd = _gdb_for_target(cfg.get("gdb_cmd") or _detect_gdb(), arch, remote)
     _reset_delta()
     try:
@@ -2101,7 +2802,13 @@ def _debug_load(req):
 @app.post("/api/debug/run")
 def debug_run(req: RunReq):
     try:
-        return gdb.run(req.args, req.cwd, stop_at_main=True, stdin_file=req.stdin)
+        if len(req.args or "") > 32768:
+            raise HTTPException(status_code=413, detail="调试参数过长")
+        cwd = _validate_debug_io_path(req.cwd, "工作目录") if req.cwd.strip() else ""
+        stdin = _validate_debug_io_path(req.stdin, "stdin 文件") if req.stdin.strip() else ""
+        return gdb.run(req.args, cwd, stop_at_main=True, stdin_file=stdin)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -2220,10 +2927,13 @@ def proc_list():
 @app.post("/api/debug/attach")
 def debug_attach(req: AttachReq):
     try:
+        _reject_unsafe_attach_pid(req.pid)
         with bridge.lock:
             if bridge.proc:
                 raise RuntimeError("请先结束硬件探针调试")
             return gdb.attach_pid(req.pid)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -2239,7 +2949,13 @@ def debug_mem_read(req: MemReadReq):
 @app.post("/api/debug/mem/write")
 def debug_mem_write(req: MemWriteReq):
     try:
+        hex_len = len(re.sub(r"[^0-9a-fA-F]", "", req.data or ""))
+        if hex_len // 2 > MAX_MEM_WRITE_BYTES:
+            raise HTTPException(status_code=413,
+                                detail=f"单次内存写入不能超过 {MAX_MEM_WRITE_BYTES // 1024} KiB")
         return gdb.mem_write(req.addr, req.data)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -2254,8 +2970,23 @@ def debug_reg_write(req: RegWriteReq):
 
 @app.post("/api/debug/eval")
 def debug_eval(req: EvalReq):
+    expr = str(req.expr or "").strip()
+    if len(expr) > 8192:
+        raise HTTPException(status_code=413, detail="调试表达式超过 8 KiB 上限")
+    # GDB's convenience shell/python commands are host-side execution
+    # primitives.  The assistant approval gate already blocks side effects,
+    # and the direct API must enforce the same boundary for a stolen/local
+    # session token.
+    if re.search(r"(?i)(?:\$_shell\b|\bpython(?:-interactive)?\b|\bshell\b)", expr):
+        raise HTTPException(status_code=403, detail="调试表达式包含被禁止的主机命令能力")
+    # The direct HTTP endpoint has no assistant approval card. Reuse the
+    # same conservative detector used by AgentManager so calls such as
+    # system()/popen()/execve(), assignments and function pointers cannot
+    # turn a stolen local session token into host-command execution.
+    if expr_may_have_side_effects(expr):
+        raise HTTPException(status_code=403, detail="调试表达式可能修改目标或调用函数，直接接口已拒绝")
     try:
-        return {"value": gdb.evaluate(req.expr)}
+        return {"value": gdb.evaluate(expr)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -2352,7 +3083,7 @@ def hw_locate(designator: str = "", net: str = ""):
 
 @app.post("/api/hw/open")
 def hw_open(req: HwOpenReq):
-    res = _guard(hw.open, req.path)
+    res = _guard(hw.open, _canonical_path(req.path))
     _invalidate_hwmap_corr_cache()
     _sync_hwmap_overlay()
     return res
@@ -2417,7 +3148,7 @@ def hw_audit_md():
 @app.post("/api/hw/cross")
 def hw_cross(req: HwCrossReq):
     try:
-        return hw.cross(req.firmware, req.rootfs)
+        return hw.cross(_canonical_path(req.firmware), _canonical_path(req.rootfs))
     except RuntimeError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -2425,7 +3156,7 @@ def hw_cross(req: HwCrossReq):
 @app.get("/api/hw/cross.md")
 def hw_cross_md(firmware: str = "", rootfs: str = ""):
     try:
-        text = hw.cross_markdown(firmware, rootfs)
+        text = hw.cross_markdown(_canonical_path(firmware), _canonical_path(rootfs))
     except RuntimeError as e:
         raise HTTPException(status_code=404, detail=str(e))
     return Response(
@@ -2464,6 +3195,7 @@ def _execute_pipeline(req: PipelineReq) -> dict:
 
 
 @app.post("/api/pipeline/run")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件或全链路分析任务正在运行，请稍候")
 def pipeline_run(req: PipelineReq):
     return _guard(_execute_pipeline, req)
 
@@ -2490,6 +3222,7 @@ def _get_or_run_pipeline(req: Optional[PipelineReq] = None) -> dict:
 
 
 @app.get("/api/pipeline/sarif")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件或全链路分析任务正在运行，请稍候")
 def pipeline_sarif_get(board: str = "", hwmap: str = "", firmware: str = "", rootfs: str = "", model: str = ""):
     req = PipelineReq(board=board, hwmap=hwmap, firmware=firmware, rootfs=rootfs,
                       models=[model] if model.strip() else [])
@@ -2503,6 +3236,7 @@ def pipeline_sarif_get(board: str = "", hwmap: str = "", firmware: str = "", roo
 
 
 @app.post("/api/pipeline/sarif")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件或全链路分析任务正在运行，请稍候")
 def pipeline_sarif_post(req: PipelineReq):
     rep = _guard(_get_or_run_pipeline, req)
     sarif = pipeline.to_sarif(rep)
@@ -2514,6 +3248,7 @@ def pipeline_sarif_post(req: PipelineReq):
 
 
 @app.get("/api/pipeline/report.md")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件或全链路分析任务正在运行，请稍候")
 def pipeline_md_get(board: str = "", hwmap: str = "", firmware: str = "", rootfs: str = "", model: str = ""):
     req = PipelineReq(board=board, hwmap=hwmap, firmware=firmware, rootfs=rootfs,
                       models=[model] if model.strip() else [])
@@ -2527,6 +3262,7 @@ def pipeline_md_get(board: str = "", hwmap: str = "", firmware: str = "", rootfs
 
 
 @app.post("/api/pipeline/report.md")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件或全链路分析任务正在运行，请稍候")
 def pipeline_md_post(req: PipelineReq):
     rep = _guard(_get_or_run_pipeline, req)
     text = pipeline.to_markdown(rep)
@@ -2578,6 +3314,11 @@ def mcp_reload():
 @app.post("/api/mcp/call")
 def mcp_call(req: McpCallReq):
     try:
+        info = mcp.tool_info(req.server, req.tool)
+        if info is None:
+            raise RuntimeError("MCP 工具不存在或服务尚未启动")
+        if not info.get("trusted_read_only"):
+            raise RuntimeError("MCP 工具未被本地只读 allowlist 信任，必须通过分析助手审批后调用")
         return mcp.call(req.server, req.tool, req.arguments or {})
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -2634,6 +3375,21 @@ class AgentQuickReq(BaseModel):
 @app.get("/api/agent/state")
 def agent_state(since: int = 0):
     return agent.state(since)
+
+
+@app.get("/api/agent/skills")
+def agent_skills(query: str = ""):
+    """Expose the bounded self-owned reverse skill catalog and planner."""
+    if len(query or "") > reverse_skills.MAX_QUERY_CHARS:
+        raise HTTPException(status_code=413, detail="技能查询过长")
+    if query.strip():
+        return reverse_skills.plan(query, {
+            "has_static": bool(static.meta),
+            "has_hardware": bool(hw is not None and getattr(hw, "path", "")),
+            "has_firmware": bool(agent._firmware_context.get("path") or
+                                 agent._firmware_context.get("dir")),
+        })
+    return {"skills": reverse_skills.catalog(), "offline_only": True}
 
 
 @app.get("/api/agent/config")
@@ -2722,6 +3478,8 @@ def agent_test(req: AgentTestReq):
 @app.post("/api/agent/chat")
 def agent_chat(req: AgentChatReq):
     try:
+        if len(req.text or "") > MAX_AGENT_TEXT:
+            raise HTTPException(status_code=413, detail=f"助手消息不能超过 {MAX_AGENT_TEXT} 个字符")
         return agent.chat(req.text, {
             "addr": req.addr, "func": req.func, "view": req.view,
             "ws": req.ws, "hw_comp": req.hw_comp, "hw_net": req.hw_net,
@@ -2879,6 +3637,8 @@ def ui_command_push(req: UiCommandReq):
     act = str(req.action or "").strip()
     if not act:
         raise HTTPException(status_code=400, detail="缺少 action")
+    if len(act) > 160 or len(json.dumps(req.payload or {}, ensure_ascii=False)) > MAX_UI_PAYLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="UI 命令负载超过上限")
     with _ui_bus_lock:
         _UI_BUS["cmd_seq"] += 1
         item = {"seq": _UI_BUS["cmd_seq"], "action": act, "payload": dict(req.payload or {})}

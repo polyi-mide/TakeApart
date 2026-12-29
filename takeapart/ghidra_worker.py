@@ -27,6 +27,26 @@ from contextlib import contextmanager
 from pathlib import Path
 
 BASE_DIR = Path(os.environ.get("TAKEAPART_ROOT") or Path(__file__).absolute().parent.parent)
+MAX_IPC_REQUEST_BYTES = 4 * 1024 * 1024
+MAX_PATCH_BYTES = 1024 * 1024
+MAX_TEXT_FIELD = 4096
+MAX_IMPORTS = 20_000
+MAX_ENTRIES = 20_000
+MAX_SEGMENTS = 4_096
+MAX_DECOMP_FUNCTION_TEXT = 64 * 1024
+MAX_DECOMP_TOTAL_TEXT = 64 * 1024 * 1024
+MAX_STRINGS_TOTAL_TEXT = 64 * 1024 * 1024
+MAX_SEARCH_PATTERN_CHARS = 8 * 1024
+MAX_SEARCH_TOKENS = 4_096
+MAX_SEARCH_SCAN_BYTES = 256 * 1024 * 1024
+MAX_GADGET_SCAN_BYTES = 256 * 1024 * 1024
+MAX_LIST_TEXT_BYTES = 64 * 1024 * 1024
+MAX_FILTER_BUFFER = 64 * 1024
+
+
+def _clip_text(value, limit=MAX_TEXT_FIELD):
+    text = str(value or "")
+    return text if len(text) <= limit else text[:limit]
 
 # 固件裸镜像 / 处理器名 -> Ghidra LanguageID。
 # 键同时接受原 IDA 风格（ARM:ARMv7-M、mipsl…）和 Ghidra 风格（MIPS:LE:32:default）。
@@ -52,6 +72,11 @@ LANG_MAP = {
     "riscv": "RISCV:LE:64:RV64GC",
     "riscv64": "RISCV:LE:64:RV64GC",
     "rv64": "RISCV:LE:64:RV64GC",
+    "xtensa": "Xtensa:LE:32:default",
+    "8051": "8051:BE:16:default",
+    "avr": "avr8:LE:16:default",
+    "msp430": "TI_MSP430:LE:16:default",
+    "tricore": "tricore:LE:32:default",
 }
 
 
@@ -69,6 +94,7 @@ class _FilteredLog:
         self._drop = False
         self._groups = 0
         self._lines = 0
+        self._truncated = 0
         self._lock = threading.Lock()
         self.encoding = "utf-8"
         self.errors = "replace"
@@ -85,6 +111,10 @@ class _FilteredLog:
                 keep = self._accept(line)
                 if keep is not None:
                     self._raw.write(keep + "\n")
+            if len(self._buf) > MAX_FILTER_BUFFER:
+                self._truncated += 1
+                self._raw.write("[takeapart] Ghidra 日志单行超过 64 KiB，已截断\n")
+                self._buf = ""
         return len(text)
 
     def _accept(self, line):
@@ -126,6 +156,9 @@ class _FilteredLog:
                     "[takeapart] 已过滤 %d 组 JPype property customization 警告"
                     "（约 %d 行，不影响分析）\n" % (self._groups, self._lines))
                 self._groups = 0
+            if self._truncated:
+                self._raw.write("[takeapart] 已截断 %d 行超长 Ghidra 日志\n" % self._truncated)
+                self._truncated = 0
             try:
                 self._raw.flush()
             finally:
@@ -299,13 +332,13 @@ class Worker:
         try:
             f = self.program.getFunctionManager().getFunctionAt(addr)
             if f is not None:
-                return str(f.getName())
+                return _clip_text(f.getName())
         except Exception:
             pass
         try:
             sym = self.program.getSymbolTable().getPrimarySymbol(addr)
             if sym is not None:
-                return str(sym.getName())
+                return _clip_text(sym.getName())
         except Exception:
             pass
         return ""
@@ -314,7 +347,7 @@ class Worker:
         try:
             f = self.program.getFunctionManager().getFunctionContaining(self._addr(ea))
             if f is not None:
-                return str(f.getName())
+                return _clip_text(f.getName())
         except Exception:
             pass
         return ""
@@ -350,13 +383,17 @@ class Worker:
     def _pick_language(self, proc, raw):
         key = proc.strip().lower()
         if not key:
-            return "x86:LE:32:default" if raw else ""
+            if raw:
+                raise RuntimeError("无法自动识别裸固件架构；请在处理器下拉框中选择 ARM/AArch64/RISC-V 等架构")
+            return ""
         if key in LANG_MAP:
             return LANG_MAP[key]
         # 已经是 Ghidra LanguageID（含 :LE: / :BE:）
         if ":" in proc and re.search(r":(LE|BE):", proc, re.I):
             return proc
-        return "x86:LE:32:default" if raw else ""
+        if raw:
+            raise RuntimeError(f"暂不支持裸固件处理器 '{proc}'；请选择已支持的 Ghidra LanguageID")
+        return ""
 
     def _language(self, lang_id):
         from ghidra.program.model.lang import LanguageID
@@ -716,8 +753,9 @@ class Worker:
     # ---------------- 列表类 ----------------
     def cmd_functions(self, args):
         program = self._require()
-        cap = int(args.get("max", 60000))
+        cap = max(1, min(int(args.get("max", 60000)), 200000))
         funcs = []
+        total_text = 0
         truncated = False
         fm = program.getFunctionManager()
         it = fm.getFunctions(True)
@@ -728,14 +766,19 @@ class Worker:
                 end = int(f.getBody().getMaxAddress().getOffset()) + 1
             except Exception:
                 continue
+            name = _clip_text(f.getName())
+            if total_text + len(name) > MAX_LIST_TEXT_BYTES:
+                truncated = True
+                break
             funcs.append({
                 "ea": start,
                 "end": end,
-                "name": str(f.getName()),
+                "name": name,
                 "size": end - start,
                 "lib": bool(f.isExternal()),
                 "thunk": bool(f.isThunk()),
             })
+            total_text += len(name)
             if len(funcs) >= cap:
                 truncated = True
                 break
@@ -748,12 +791,13 @@ class Worker:
         fm = program.getFunctionManager()
         st = program.getSymbolTable()
         items = []
+        total_text = 0
         truncated = False
         it = st.getAllSymbols(True)
         while it.hasNext():
             sym = it.next()
             try:
-                name = str(sym.getName() or "")
+                name = _clip_text(sym.getName() or "")
                 ea = int(sym.getAddress().getOffset())
             except Exception:
                 continue
@@ -765,7 +809,11 @@ class Worker:
                 is_func = fm.getFunctionAt(sym.getAddress()) is not None
             except Exception:
                 is_func = False
+            if total_text + len(name) > MAX_LIST_TEXT_BYTES:
+                truncated = True
+                break
             items.append({"ea": ea, "name": name, "func": is_func})
+            total_text += len(name)
             if len(items) >= cap:
                 truncated = True
                 break
@@ -797,7 +845,7 @@ class Worker:
         while it.hasNext():
             f = it.next()
             try:
-                n = str(f.getName())
+                n = _clip_text(f.getName())
                 ea = int(f.getEntryPoint().getOffset())
             except Exception:
                 continue
@@ -814,12 +862,12 @@ class Worker:
         try:
             from ghidra.program.model.listing import CommentType
             text = cu.getComment(CommentType.EOL)
-            return str(text) if text else ""
+            return _clip_text(text) if text else ""
         except Exception:
             pass
         try:
             text = cu.getComment(0)
-            return str(text) if text else ""
+            return _clip_text(text) if text else ""
         except Exception:
             return ""
 
@@ -843,7 +891,7 @@ class Worker:
                 size = 1
             text = ""
             try:
-                text = str(ins.toString())
+                text = _clip_text(ins.toString())
             except Exception:
                 text = ""
             ref, ref_name = None, ""
@@ -875,7 +923,7 @@ class Worker:
     def cmd_disasm(self, args):
         program = self._require()
         ea = int(args.get("ea", 0))
-        max_lines = int(args.get("max", 3000))
+        max_lines = max(16, min(int(args.get("max", 3000)), 12000))
         listing = program.getListing()
         fm = program.getFunctionManager()
         name = ""
@@ -887,7 +935,7 @@ class Worker:
         if f is not None and not args.get("any"):
             start = int(f.getEntryPoint().getOffset())
             end = int(f.getBody().getMaxAddress().getOffset()) + 1
-            name = str(f.getName())
+            name = _clip_text(f.getName())
         lines = []
         cur = start
         guard = 0
@@ -974,12 +1022,12 @@ class Worker:
         try:
             if not res.decompileCompleted():
                 raise RuntimeError(res.getErrorMessage() or "反编译未完成")
-            text = str(res.getDecompiledFunction().getC())
+            text = _clip_text(res.getDecompiledFunction().getC(), MAX_DECOMP_FUNCTION_TEXT)
         except RuntimeError:
             raise
         except Exception as e:
             raise RuntimeError(f"反编译异常: {e}")
-        return {"name": str(func.getName()),
+        return {"name": _clip_text(func.getName()),
                 "ea": int(func.getEntryPoint().getOffset()), "text": text}
 
     def cmd_decompile_all(self, args):
@@ -994,6 +1042,7 @@ class Worker:
         fm = program.getFunctionManager()
         it = fm.getFunctions(True)
         items, failed, skipped = [], 0, 0
+        total_text = 0
         decompiled_since_reset = 0
         truncated = False
         try:
@@ -1004,7 +1053,7 @@ class Worker:
                 f = it.next()
                 try:
                     start = int(f.getEntryPoint().getOffset())
-                    name = str(f.getName()) or f"sub_{start:X}"
+                    name = _clip_text(f.getName()) or f"sub_{start:X}"
                     is_lib = bool(f.isExternal() or f.isThunk())
                 except Exception:
                     continue
@@ -1033,6 +1082,8 @@ class Worker:
                             ifc = self._decompiler()
                         except Exception:
                             ifc, ready = None, False
+                if len(text) > MAX_DECOMP_FUNCTION_TEXT:
+                    text = text[:MAX_DECOMP_FUNCTION_TEXT]
                 if not text:
                     source = "pseudo"
                     failed += 1
@@ -1040,7 +1091,12 @@ class Worker:
                         text = self.cmd_pseudo({"ea": start, "max": 4000})["text"].rstrip()
                     except Exception as e:
                         text = f"// [无法生成反编译或伪 C] {e}"
-                items.append({"ea": start, "name": name, "source": source, "text": text})
+                text = _clip_text(text, MAX_DECOMP_FUNCTION_TEXT)
+                if total_text + len(text) > MAX_DECOMP_TOTAL_TEXT:
+                    truncated = True
+                    break
+                total_text += len(text)
+                items.append({"ea": start, "name": _clip_text(name), "source": source, "text": text})
                 f = None
         finally:
             self._drop_decomp()
@@ -1072,10 +1128,20 @@ class Worker:
                                 max_insn=max_lines, abi=abi, bits=bits)
         proc = str(meta.get("proc") or "")
         if proc.lower() not in ("metapc", "pc", "80386", "x86", ""):
-            text = (f"// 当前处理器为 {proc}：伪 C 启发式按 x86 语义生成，"
-                    f"仅供参考，请以反编译视图为准\n" + text)
+            # The local pseudoc generator is intentionally x86-only. Returning
+            # x86-shaped C for ARM/RISC-V is worse than an explicit limitation
+            # because it can make a reverse-engineering conclusion look factual.
+            asm = "\n".join(
+                f"0x{int(line.get('ea') or 0):x}: {str(line.get('text') or '')[:240]}"
+                for line in lines if isinstance(line, dict) and line.get("text"))
+            text = (f"// 当前处理器为 {proc}：本地伪 C 仅支持 x86。"
+                    "以下保留原始反汇编证据，请使用 Ghidra 反编译视图确认。\n" + asm)
+            return {"ea": start, "name": data.get("name") or "", "text": text,
+                    "count": len(lines), "is_func": is_func,
+                    "method": "disasm-fallback", "confidence": 0.25}
         return {"ea": start, "name": data.get("name") or "", "text": text,
-                "count": len(lines), "is_func": is_func}
+                "count": len(lines), "is_func": is_func,
+                "method": "heuristic-pseudoc", "confidence": 0.58}
 
     # ---------------- 交叉引用 ----------------
     def cmd_xrefs(self, args):
@@ -1141,7 +1207,7 @@ class Worker:
         def entry(owner_ea, ref_ea):
             f = fm.getFunctionContaining(self._addr(owner_ea))
             func_ea = int(f.getEntryPoint().getOffset()) if f is not None else int(owner_ea)
-            name = str(f.getName()) if f is not None else self._name_at(owner_ea)
+            name = _clip_text(f.getName()) if f is not None else self._name_at(owner_ea)
             return {"ea": func_ea, "name": name, "ref": int(ref_ea)}
 
         callers, callees = {}, {}
@@ -1177,7 +1243,7 @@ class Worker:
         except Exception:
             pass
         return {
-            "func": {"ea": start, "name": self._name_at(start) or str(func.getName())},
+            "func": {"ea": start, "name": self._name_at(start) or _clip_text(func.getName())},
             "callers": sorted(callers.values(), key=lambda x: x["ea"])[:300],
             "callees": sorted(callees.values(), key=lambda x: x["ea"])[:300],
         }
@@ -1185,10 +1251,11 @@ class Worker:
     # ---------------- 数据 ----------------
     def cmd_strings(self, args):
         program = self._require()
-        min_len = int(args.get("min_len", 4))
-        cap = int(args.get("max", 20000))
+        min_len = max(1, min(int(args.get("min_len", 4)), 256))
+        cap = max(1, min(int(args.get("max", 20000)), 100000))
         listing = program.getListing()
         items = []
+        total_text = 0
         truncated = False
         it = listing.getDefinedData(True)
         while it.hasNext():
@@ -1202,8 +1269,13 @@ class Worker:
             if len(val) < min_len:
                 continue
             try:
+                text = _clip_text(val)
+                if total_text + len(text) > MAX_STRINGS_TOTAL_TEXT:
+                    truncated = True
+                    break
                 items.append({"ea": int(d.getAddress().getOffset()),
-                              "len": int(d.getLength()), "text": val})
+                              "len": int(d.getLength()), "text": text})
+                total_text += len(text)
             except Exception:
                 continue
             if len(items) >= cap:
@@ -1217,6 +1289,7 @@ class Worker:
         program = self._require()
         items = []
         truncated = False
+        total_text = 0
         for block in program.getMemory().getBlocks():
             try:
                 if not block.isInitialized():
@@ -1236,8 +1309,11 @@ class Worker:
                         start = i
                 else:
                     if start is not None and i - start >= min_len:
-                        text = buf[start:i].decode("latin-1")
+                        text = _clip_text(buf[start:i].decode("latin-1"))
+                        if total_text + len(text) > MAX_STRINGS_TOTAL_TEXT:
+                            return items, True
                         items.append({"ea": base + start, "len": i - start, "text": text})
+                        total_text += len(text)
                         if len(items) >= cap:
                             return items, True
                     start = None
@@ -1246,16 +1322,20 @@ class Worker:
     def cmd_imports(self, args):
         program = self._require()
         imports = []
+        truncated = False
         st = program.getSymbolTable()
         rm = program.getReferenceManager()
         space = program.getAddressFactory().getDefaultAddressSpace()
         try:
             it = st.getExternalSymbols()
             while it.hasNext():
+                if len(imports) >= MAX_IMPORTS:
+                    truncated = True
+                    break
                 sym = it.next()
                 try:
                     ns = sym.getParentNamespace()
-                    module = str(ns.getName()) if ns is not None else ""
+                    module = _clip_text(ns.getName()) if ns is not None else ""
                     addr = sym.getAddress()
                     ea = int(addr.getOffset())
                     if addr.getAddressSpace() != space:
@@ -1270,29 +1350,33 @@ class Worker:
                     imports.append({
                         "module": module,
                         "ea": ea,
-                        "name": str(sym.getName()),
+                        "name": _clip_text(sym.getName()),
                         "ordinal": 0,
                     })
                 except Exception:
                     continue
         except Exception as e:
             raise RuntimeError(f"读取导入表失败: {e}")
-        return {"imports": imports}
+        return {"imports": imports, "truncated": truncated}
 
     def cmd_entries(self, args):
         program = self._require()
         entries = []
+        truncated = False
         seen = set()
         st = program.getSymbolTable()
         try:
             it = st.getExternalEntryPointIterator()
             while it.hasNext():
+                if len(entries) >= MAX_ENTRIES:
+                    truncated = True
+                    break
                 ea = int(it.next().getOffset())
                 if ea in seen:
                     continue
                 seen.add(ea)
                 entries.append({"ea": ea, "ordinal": len(entries),
-                                "name": self._name_at(ea)})
+                                "name": _clip_text(self._name_at(ea))})
         except Exception:
             pass
         try:
@@ -1300,15 +1384,22 @@ class Worker:
             if ep is not None:
                 ea = int(ep.getOffset())
                 if ea not in seen:
-                    entries.insert(0, {"ea": ea, "ordinal": 0, "name": self._name_at(ea)})
+                    if len(entries) >= MAX_ENTRIES:
+                        truncated = True
+                    else:
+                        entries.insert(0, {"ea": ea, "ordinal": 0, "name": _clip_text(self._name_at(ea))})
         except Exception:
             pass
-        return {"entries": entries}
+        return {"entries": entries, "truncated": truncated}
 
     def cmd_segments(self, args):
         program = self._require()
         segs = []
+        truncated = False
         for block in program.getMemory().getBlocks():
+            if len(segs) >= MAX_SEGMENTS:
+                truncated = True
+                break
             perm = 0
             try:
                 if block.isExecute():
@@ -1320,13 +1411,13 @@ class Worker:
             except Exception:
                 pass
             segs.append({
-                "name": str(block.getName() or ""),
+                "name": _clip_text(block.getName() or ""),
                 "start": int(block.getStart().getOffset()),
                 "end": int(block.getEnd().getOffset()) + 1,
                 "cls": "CODE" if perm & 1 else "DATA",
                 "perm": perm,
             })
-        return {"segments": segs}
+        return {"segments": segs, "truncated": truncated}
 
     def cmd_hex(self, args):
         self._require()
@@ -1338,7 +1429,12 @@ class Worker:
     # ---------------- 搜索 ----------------
     @staticmethod
     def _parse_pattern(patstr):
+        patstr = str(patstr or "").strip()
+        if len(patstr) > MAX_SEARCH_PATTERN_CHARS:
+            raise RuntimeError(f"搜索模式超过 {MAX_SEARCH_PATTERN_CHARS} 字符上限")
         tokens = patstr.replace(",", " ").split()
+        if len(tokens) > MAX_SEARCH_TOKENS:
+            raise RuntimeError(f"搜索模式超过 {MAX_SEARCH_TOKENS} 个字节上限")
         pat = []
         for t in tokens:
             t = t.lower()
@@ -1393,8 +1489,11 @@ class Worker:
         pat = self._parse_pattern((args.get("pattern") or "").strip())
         limit = max(1, min(int(args.get("max", 200)), 2000))
         results = []
+        scanned = 0
+        truncated = False
         for block in program.getMemory().getBlocks():
             if len(results) >= limit:
+                truncated = True
                 break
             try:
                 if not block.isInitialized():
@@ -1402,14 +1501,19 @@ class Worker:
                 size = int(block.getSize())
                 if size <= 0 or size > 64 * 1024 * 1024:
                     continue
+                if scanned + size > MAX_SEARCH_SCAN_BYTES:
+                    truncated = True
+                    break
                 base = int(block.getStart().getOffset())
                 buf = self._bytes(base, size)
             except Exception:
                 continue
             if not buf:
                 continue
+            scanned += len(buf)
             self._search_buffer(buf, pat, limit, base, results)
-        return {"results": results, "truncated": len(results) >= limit}
+        return {"results": results, "truncated": truncated or len(results) >= limit,
+                "scanned": scanned}
 
     def cmd_gadget_scan(self, args):
         program = self._require()
@@ -1483,6 +1587,9 @@ class Worker:
                 size = int(block.getSize())
                 if size <= 0 or size > 8 * 1024 * 1024:
                     continue
+                if scanned + size > MAX_GADGET_SCAN_BYTES:
+                    truncated = True
+                    break
                 start = int(block.getStart().getOffset())
                 buf = self._bytes(start, size)
             except Exception:
@@ -1518,6 +1625,8 @@ class Worker:
         name = (args.get("name") or "").strip()
         if not name:
             raise RuntimeError("名称不能为空")
+        if len(name) > 256 or any(ord(ch) < 32 for ch in name):
+            raise RuntimeError("名称过长或包含控制字符")
         from ghidra.program.model.symbol import SourceType
         addr = self._addr(ea)
         try:
@@ -1539,6 +1648,8 @@ class Worker:
         program = self._require()
         ea = int(args.get("ea", 0))
         text = args.get("text", "") or ""
+        if len(text) > 8192 or any(ord(ch) < 9 for ch in text):
+            raise RuntimeError("注释过长或包含控制字符")
         from ghidra.program.model.listing import CommentType
         addr = self._addr(ea)
         listing = program.getListing()
@@ -1577,8 +1688,8 @@ class Worker:
         program = self._require()
         ea = int(args.get("ea", 0))
         hexs = re.sub(r"[^0-9a-fA-F]", "", str(args.get("bytes") or ""))
-        if not hexs or len(hexs) % 2:
-            raise RuntimeError("补丁字节必须是非空偶数长度十六进制")
+        if not hexs or len(hexs) % 2 or len(hexs) // 2 > MAX_PATCH_BYTES:
+            raise RuntimeError("补丁字节必须是非空偶数长度十六进制，且不超过 1 MiB")
         data = bytes.fromhex(hexs)
         result = {"ea": ea, "size": len(data)}
         if args.get("file"):
@@ -1598,8 +1709,13 @@ class Worker:
                 raise RuntimeError("文件偏移越界，补丁未应用")
             out = src + ".patched"
             # 流式复制原文件并在目标偏移写入补丁，避免把大固件整文件读进内存
+            temp_out = None
             try:
-                with open(src, "rb") as fi, open(out, "wb") as fo:
+                fd, temp_name = tempfile.mkstemp(
+                    prefix=os.path.basename(out) + ".", suffix=".part",
+                    dir=os.path.dirname(out) or None)
+                temp_out = temp_name
+                with open(src, "rb") as fi, os.fdopen(fd, "wb") as fo:
                     left = off
                     while left > 0:
                         chunk = fi.read(min(1 << 20, left))
@@ -1610,11 +1726,14 @@ class Worker:
                     fo.write(data)
                     fi.seek(off + len(data))
                     shutil.copyfileobj(fi, fo, 1 << 20)
+                os.replace(temp_out, out)
+                temp_out = None
             except Exception:
-                try:
-                    os.remove(out)
-                except OSError:
-                    pass
+                if temp_out:
+                    try:
+                        os.remove(temp_out)
+                    except OSError:
+                        pass
                 raise
             result["file"] = out
             result["offset"] = off
@@ -2057,7 +2176,7 @@ class Worker:
                     fea = int(fn.getEntryPoint().getOffset())
                     if fea not in seen_f:
                         seen_f.add(fea)
-                        funcs.append({"ea": fea, "name": str(fn.getName()), "site": from_ea})
+                        funcs.append({"ea": fea, "name": _clip_text(fn.getName()), "site": from_ea})
                 else:
                     # 1-hop 追踪文字池：Function -> ldr [literal_pool] -> MMIO
                     it2 = rm.getReferencesTo(faddr)
@@ -2330,12 +2449,18 @@ def main():
 
     try:
         while True:
-            line = f.readline()
+            line = f.readline(MAX_IPC_REQUEST_BYTES + 1)
             if not line:
+                break
+            if len(line) > MAX_IPC_REQUEST_BYTES:
+                log.write("[ipc] request line exceeds 4 MiB, worker stopped\n")
+                log.flush()
                 break
             try:
                 req = json.loads(line.decode("utf-8"))
             except Exception:
+                continue
+            if not isinstance(req, dict):
                 continue
             rid = req.get("id")
             cmd = req.get("cmd", "")

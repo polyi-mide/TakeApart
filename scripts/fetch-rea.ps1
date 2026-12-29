@@ -4,6 +4,9 @@
 [CmdletBinding()]
 param(
     [string]$Dir = "",
+    # Pin the optional provider to a reviewed commit.  Pass an explicit commit
+    # when deliberately upgrading, then review the diff before running npm.
+    [string]$Ref = "ce315f04843ed3d70ba7659013dfffb68fc1e144",
     [switch]$SkipInstall
 )
 
@@ -19,13 +22,25 @@ $git = Get-Command git -ErrorAction SilentlyContinue
 if (-not $git) { Write-Host "缺少 git，请先安装 Git for Windows 后重试"; exit 1 }
 
 if (Test-Path (Join-Path $Dir "package.json")) {
-    Write-Host "已存在 REA 源码，执行 git pull…"
-    & git -C $Dir pull --ff-only
+    if (-not (Test-Path (Join-Path $Dir ".git"))) {
+        Write-Host "目标目录已有源码但不是 Git 仓库，拒绝覆盖：$Dir"
+        exit 1
+    }
+    Write-Host "已存在 REA 源码，获取并切换到固定提交：$Ref"
+    & git -C $Dir fetch --depth 1 origin $Ref
+    if ($LASTEXITCODE -eq 0) { & git -C $Dir checkout --detach --force $Ref }
 } else {
-    Write-Host "克隆 REA 源码…"
-    & git clone --depth 1 $Repo $Dir
+    Write-Host "克隆 REA 源码并获取固定提交：$Ref"
+    & git clone --filter=blob:none --no-checkout $Repo $Dir
+    if ($LASTEXITCODE -eq 0) { & git -C $Dir fetch --depth 1 origin $Ref }
+    if ($LASTEXITCODE -eq 0) { & git -C $Dir checkout --detach --force $Ref }
 }
 if ($LASTEXITCODE -ne 0) { Write-Host "获取 REA 源码失败"; exit 1 }
+
+$resolved = (& git -C $Dir rev-parse HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or $resolved -ne $Ref) {
+    Write-Host "REA 提交校验失败：期望 $Ref，实际 $resolved"; exit 1
+}
 
 if ($SkipInstall) {
     Write-Host "已跳过 npm 安装（-SkipInstall）"

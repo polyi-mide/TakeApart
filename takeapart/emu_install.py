@@ -29,6 +29,8 @@ ROOT = Path(__file__).resolve().parent.parent
 INSTALL_DIR = ROOT / "vendor" / "gdb" / "multiarch"
 CACHE_DIR = Path(os.environ.get("TAKEAPART_DOWNLOAD_CACHE") or
                  (Path(tempfile.gettempdir()) / "takeapart-downloads"))
+MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+MAX_DOWNLOAD_SECONDS = 300
 
 # MSYS2 镜像：国内镜像优先，失败自动换下一个
 MIRRORS = (
@@ -152,30 +154,49 @@ def _set(**kw):
             pass
 
 
-def _download(url, dest, expected_sha, on_progress=None, timeout=120):
-    """流式下载并校验 SHA-256；先写 .part，成功后原子替换。"""
-    part = str(dest) + ".part"
+def _download(url, dest, expected_sha, on_progress=None, timeout=120, expected_size=0):
+    """流式下载并校验 SHA-256，大小和总时限后原子替换。"""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, part = tempfile.mkstemp(prefix=dest.name + ".", suffix=".part", dir=str(dest.parent))
+    os.close(fd)
     h = hashlib.sha256()
     req = urllib.request.Request(url, headers={"User-Agent": "TakeApart/emu-install"})
-    with urllib.request.urlopen(req, timeout=timeout) as r, open(part, "wb") as f:
-        total = int(r.headers.get("Content-Length") or 0)
-        got = 0
-        while True:
-            chunk = r.read(256 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
-            h.update(chunk)
-            got += len(chunk)
-            if on_progress:
-                on_progress(got, total)
-    if expected_sha and h.hexdigest().lower() != expected_sha.lower():
+    part_path = Path(part)
+    max_bytes = MAX_DOWNLOAD_BYTES
+    if expected_size:
+        max_bytes = min(max_bytes, int(expected_size) + 1024 * 1024)
+    deadline = time.monotonic() + MAX_DOWNLOAD_SECONDS
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r, part_path.open("wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            if total > max_bytes:
+                raise RuntimeError("下载响应超过本地大小上限")
+            got = 0
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("下载超过总时限")
+                chunk = r.read(256 * 1024)
+                if not chunk:
+                    break
+                got += len(chunk)
+                if got > max_bytes:
+                    raise RuntimeError("下载内容超过本地大小上限")
+                f.write(chunk)
+                h.update(chunk)
+                if on_progress:
+                    on_progress(got, total or expected_size)
+        if expected_size and got != int(expected_size):
+            raise RuntimeError("下载大小不匹配：%d/%d" % (got, int(expected_size)))
+        if expected_sha and h.hexdigest().lower() != expected_sha.lower():
+            raise RuntimeError("SHA-256 不匹配：%s" % dest.name)
+        os.replace(part_path, dest)
+    except Exception:
         try:
-            os.remove(part)
+            part_path.unlink()
         except OSError:
             pass
-        raise RuntimeError("SHA-256 不匹配：%s" % dest.name)
-    os.replace(part, dest)
+        raise
 
 
 def _file_sha256(path):
@@ -214,7 +235,8 @@ def _fetch_pkg(pkg, index, total, force=False):
     for _attempt in range(2):
         for mirror in MIRRORS:
             try:
-                _download(mirror + pkg["filename"], dest, sha, on_progress=progress)
+                _download(mirror + pkg["filename"], dest, sha, on_progress=progress,
+                          expected_size=int(pkg.get("size") or 0))
                 return dest
             except Exception as e:
                 last_err = "%s（%s）" % (mirror, e)

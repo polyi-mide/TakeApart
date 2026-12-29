@@ -20,6 +20,17 @@ from takeapart.static_engine import StaticEngine
 
 
 class WorkerTests(unittest.TestCase):
+    def test_stale_temp_cleanup_accepts_underscore_random_suffix(self):
+        # tempfile's random-name alphabet includes ``_``.  This filename shape
+        # used to evade the cleanup regex and survive a force-killed session.
+        with tempfile.TemporaryDirectory() as folder:
+            stale = Path(folder) / "takeapart_out_999999_deadbeef_abc_.txt"
+            stale.write_bytes(b"")
+            with patch("takeapart.lifecycle.tempfile.gettempdir", return_value=folder), \
+                    patch("takeapart.lifecycle.is_pid_alive", return_value=False):
+                lifecycle.cleanup_stale_temp()
+            self.assertFalse(stale.exists())
+
     def test_progress_and_timeout(self):
         with tempfile.TemporaryDirectory() as folder:
             engine = StaticEngine(Path(folder))

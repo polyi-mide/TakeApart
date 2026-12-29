@@ -30,8 +30,22 @@ _tracked = weakref.WeakSet()
 _tracked_lock = threading.Lock()
 _k32 = None
 _k32_lock = threading.Lock()
+_stale_temp_cleaned = False
+_stale_temp_lock = threading.Lock()
 
-_OUT_RE = re.compile(r"^takeapart_out_(\d+)_\d+\.txt$")
+# Keep both the parent PID and a per-process marker.  PID reuse can otherwise
+# make an old file look live when the recycled PID belongs to another process.
+_PROCESS_MARKER = f"{time.time_ns():x}"
+# ``tempfile``'s random-name alphabet includes ``_``.  Keep the marker itself
+# strict, while allowing underscores in the random suffix so startup cleanup
+# cannot miss a valid output file such as ``..._7malf1u_.txt``.
+_OUT_RE = re.compile(r"^takeapart_out_(\d+)_([A-Za-z0-9]+)(?:_([A-Za-z0-9_]+))?\.txt$")
+
+
+def temp_output_prefix(pid=None):
+    """Return the private prefix used by stdin-redirected debug output files."""
+    owner = os.getpid() if pid is None else int(pid)
+    return f"takeapart_out_{owner}_{_PROCESS_MARKER}_"
 
 
 def _kernel32():
@@ -60,7 +74,17 @@ def _kernel32():
 
 def install_job_object(*, process_memory_limit=0):
     """把当前进程放进 kill-on-close 的 Job；幂等，任何失败都静默忽略。"""
-    global _job_handle
+    global _job_handle, _stale_temp_cleaned
+    # Every process entry point uses this initializer.  Run stale stdin-output
+    # cleanup here as a once-per-process operation so service/test wrappers and
+    # worker launches get the same cleanup guarantee as desktop.py.
+    if not _stale_temp_cleaned:
+        with _stale_temp_lock:
+            if not _stale_temp_cleaned:
+                try:
+                    cleanup_stale_temp()
+                finally:
+                    _stale_temp_cleaned = True
     if os.name != "nt" or _job_handle:
         return bool(_job_handle)
     with _job_lock:
@@ -421,28 +445,46 @@ def kill_children(parent_pid=None, names=None, timeout=2.5):
 def cleanup_stale_temp():
     """删除已退出进程遗留的 stdin 重定向输出文件（按 pid 判断是否仍存活）。"""
     removed = 0
-    try:
-        tmp = tempfile.gettempdir()
-        with os.scandir(tmp) as it:
-            for entry in it:
-                m = _OUT_RE.match(entry.name)
-                if not m:
-                    continue
-                try:
-                    if not entry.is_file(follow_symlinks=False):
+    # A force-killed Windows process can release its file handles a few
+    # milliseconds after the process wait completes.  Retry only failed
+    # removals, with a small fixed budget, so startup never turns into an
+    # unbounded directory scan or sleep.
+    for attempt in range(3):
+        failed = []
+        try:
+            tmp = tempfile.gettempdir()
+            with os.scandir(tmp) as it:
+                for entry in it:
+                    m = _OUT_RE.match(entry.name)
+                    if not m:
                         continue
-                except OSError:
-                    continue
-                pid = int(m.group(1))
-                if pid == os.getpid() or is_pid_alive(pid):
-                    continue
-                try:
-                    os.remove(entry.path)
-                    removed += 1
-                except OSError:
-                    pass
-    except OSError:
-        pass
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    pid = int(m.group(1))
+                    # Files created before the marker was introduced retain
+                    # the two-component form.  They are kept while the PID is
+                    # live.  New files can be removed safely after PID reuse
+                    # because the marker differs from the current marker.
+                    marker = m.group(2) if m.group(3) else ""
+                    if pid == os.getpid() and (not marker or marker == _PROCESS_MARKER):
+                        continue
+                    alive = is_pid_alive(pid)
+                    if alive and (not marker or marker == _PROCESS_MARKER):
+                        continue
+                    try:
+                        os.remove(entry.path)
+                        removed += 1
+                    except OSError:
+                        failed.append(entry.path)
+        except OSError:
+            break
+        if not failed:
+            break
+        if attempt < 2:
+            time.sleep(0.02)
     return removed
 
 

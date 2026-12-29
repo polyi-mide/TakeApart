@@ -2931,6 +2931,152 @@ function hwCrossPrefill(forceAll) {
   }
 }
 
+const EVIDENCE_LAYER_LABEL = {
+  hardware: "硬件",
+  hwmap: "设备树 / SVD",
+  firmware: "固件 / CFG",
+  models: "端侧模型",
+};
+
+function hwEvidenceNodeLabel(node) {
+  const label = String((node && node.label) || node && node.source_name || "证据");
+  return label.length > 72 ? label.slice(0, 69) + "…" : label;
+}
+
+function hwEvidenceGraphHtml(pipe) {
+  const graph = pipe && pipe.evidence_graph;
+  if (!graph || !Array.isArray(graph.nodes) || !graph.nodes.length) return "";
+  const allNodes = graph.nodes.filter((n) => n && n.evidence_id);
+  const layerOrder = ["hardware", "hwmap", "firmware", "models"];
+  const groups = new Map(layerOrder.map((layer) => [layer, []]));
+  const extra = [];
+  for (const node of allNodes) {
+    const rawLayer = String(node.layer || "").toLowerCase();
+    const layer = rawLayer === "model" ? "models" : rawLayer;
+    if (groups.has(layer)) groups.get(layer).push(node);
+    else extra.push(node);
+  }
+  if (extra.length) groups.get("firmware").push(...extra);
+  const maxPerLayer = 16;
+  const visible = [];
+  for (const layer of layerOrder) visible.push(...groups.get(layer).slice(0, maxPerLayer));
+  const byId = new Map(visible.map((node) => [String(node.evidence_id), node]));
+  const positions = new Map();
+  let rows = 1;
+  for (let col = 0; col < layerOrder.length; col++) {
+    const items = groups.get(layerOrder[col]).slice(0, maxPerLayer);
+    rows = Math.max(rows, items.length);
+    items.forEach((node, index) => positions.set(String(node.evidence_id), {
+      x: 10 + col * 250,
+      y: 12 + index * 55,
+    }));
+  }
+  const height = Math.max(210, rows * 55 + 30);
+  const edges = (Array.isArray(graph.edges) ? graph.edges : []).slice(0, 180)
+    .filter((edge) => edge && byId.has(String(edge.source)) && byId.has(String(edge.target)));
+  const edgeHtml = edges.map((edge) => {
+    const a = positions.get(String(edge.source));
+    const b = positions.get(String(edge.target));
+    const confidence = Number(edge.confidence);
+    const opacity = Number.isFinite(confidence) ? Math.max(.2, Math.min(1, confidence)) : .55;
+    return `<line class="evidence-edge" x1="${a.x + 220}" y1="${a.y + 24}" x2="${b.x}" y2="${b.y + 24}" opacity="${opacity.toFixed(2)}"><title>${esc(edge.relation || "related")} · 置信度 ${Number.isFinite(confidence) ? confidence.toFixed(2) : "?"}</title></line>`;
+  }).join("");
+  const nodeHtml = visible.map((node) => {
+    const pos = positions.get(String(node.evidence_id));
+    const confidence = Number(node.confidence);
+    const low = Number.isFinite(confidence) && confidence < .5 ? " low" : "";
+    const rawLayer = String(node.layer || "firmware").toLowerCase();
+    const layer = rawLayer === "model" ? "models" : rawLayer;
+    return `<button type="button" class="evidence-node ev-layer-${esc(layer)}${low}" data-evidence-node="${esc(node.evidence_id)}" style="left:${(pos.x / 1000 * 100).toFixed(2)}%;top:${pos.y}px;width:22%;" title="${esc(node.label || node.evidence_id)}">
+      <span class="evidence-node-layer">${esc(EVIDENCE_LAYER_LABEL[layer] || layer)}</span>
+      <span class="evidence-node-label">${esc(hwEvidenceNodeLabel(node))}</span>
+      <span class="evidence-node-id">${esc(node.evidence_id)} · ${Number.isFinite(confidence) ? confidence.toFixed(2) : "?"}</span>
+    </button>`;
+  }).join("");
+  const hidden = Math.max(0, allNodes.length - visible.length);
+  const counts = layerOrder.map((layer) => `${EVIDENCE_LAYER_LABEL[layer]} ${groups.get(layer).length}`).join(" · ");
+  return `<div class="hwcrossblock evidence-graph-block">
+    <div class="hwname">证据图 <span class="chip ok">${visible.length} 节点</span> <span class="chip gray">${edges.length} 边</span>${graph.truncated ? '<span class="chip busy">已截断</span>' : ""}</div>
+    <div class="dim small evidence-graph-hint">${esc(counts)} · 点击节点查看 evidence_id、置信度、来源与跨层跳转${hidden ? ` · 另有 ${hidden} 个节点收起` : ""}</div>
+    <div class="evidence-graph-canvas" style="height:${height}px">
+      <svg class="evidence-graph-svg" viewBox="0 0 1000 ${height}" preserveAspectRatio="none" aria-label="四层证据图">${edgeHtml}</svg>
+      ${nodeHtml}
+    </div>
+    <div class="evidence-node-detail" data-evidence-detail>选择一个节点查看详情</div>
+  </div>`;
+}
+
+function hwEvidenceNodeDetail(node) {
+  if (!node) return "<span class=\"dim\">选择一个节点查看详情</span>";
+  const confidence = Number(node.confidence);
+  const displayRawLayer = String(node.layer || "").toLowerCase();
+  const displayLayer = displayRawLayer === "model" ? "models" : displayRawLayer;
+  const rows = [
+    `<b>${esc(EVIDENCE_LAYER_LABEL[displayLayer] || node.layer || "证据")}</b> ${esc(node.label || "")}`,
+    `evidence_id <code>${esc(node.evidence_id || "")}</code>`,
+    `置信度 <span class="chip ${Number.isFinite(confidence) && confidence >= .8 ? "ok" : confidence < .5 ? "err" : "gray"}">${Number.isFinite(confidence) ? confidence.toFixed(3) : "?"}</span> · ${esc(node.confidence_basis || "")}`,
+  ];
+  if (node.source_path) rows.push(`来源 <code>${esc(node.source_path)}</code>`);
+  const meta = ["partition", "offset", "size", "designator", "net", "node", "address", "register", "format"]
+    .filter((key) => node[key] !== undefined && node[key] !== null && node[key] !== "")
+    .map((key) => `${esc(key)}=${esc(String(node[key]))}`);
+  if (meta.length) rows.push(`<span class="dim small">${meta.join(" · ")}</span>`);
+  const rawLayer = String(node.layer || "").toLowerCase();
+  const layer = rawLayer === "model" ? "models" : rawLayer;
+  const actions = [];
+  if (layer === "firmware" && node.source_path) {
+    const source = esc(node.source_path);
+    if (S.meta && S.meta.path === node.source_path && node.address) {
+      actions.push(`<button class="ghost small" data-pipe-act="static_goto" data-pipe-val="${esc(String(node.address))}">跳转地址</button>`);
+    } else {
+      actions.push(`<button class="ghost small" data-pipe-act="static_open" data-pipe-val="${source}">尝试载入静态分析</button>`);
+    }
+  }
+  if (layer === "models" && node.source_path) {
+    actions.push(`<button class="ghost small" data-pipe-act="model_open" data-pipe-val="${esc(node.source_path)}">打开模型检视</button>`);
+  }
+  if (actions.length) rows.push(`<div class="evidence-node-actions">${actions.join(" ")}</div>`);
+  return rows.map((row) => `<div>${row}</div>`).join("");
+}
+
+async function hwEvidenceSelect(node) {
+  if (!node) return;
+  const graph = S.hw.pipeline && S.hw.pipeline.evidence_graph;
+  const box = $("#hwCross");
+  if (box) {
+    $$("[data-evidence-node]", box).forEach((el) => el.classList.toggle("selected", el.dataset.evidenceNode === node.evidence_id));
+    const detail = $("[data-evidence-detail]", box);
+    if (detail) detail.innerHTML = hwEvidenceNodeDetail(node);
+  }
+  const rawLayer = String(node.layer || "").toLowerCase();
+  const layer = rawLayer === "model" ? "models" : rawLayer;
+  if (layer === "hardware") {
+    if (node.designator) hwSelectComp(node.designator);
+    else if (node.net) hwSelectNet(node.net);
+    else if (/^器件\s+/.test(node.label || "")) hwSelectComp(String(node.label).replace(/^器件\s+/, ""));
+    else if (/^网络\s+/.test(node.label || "")) hwSelectNet(String(node.label).replace(/^网络\s+/, ""));
+    return;
+  }
+  if (layer === "hwmap" && window.taOpenMmioFiltered) {
+    await window.taOpenMmioFiltered(node.peripheral || node.node || node.label || "", "periphs");
+    return;
+  }
+  if (layer === "models" && node.source_path && window.taOpenModelFloat) {
+    window.taOpenModelFloat(node.source_path);
+    return;
+  }
+  if (layer === "firmware" && node.address) {
+    const address = Number(String(node.address).replace(/^0x/i, "0x"));
+    if (Number.isFinite(address) && S.meta && (!node.source_path || S.meta.path === node.source_path)) {
+      setWorkspace("static");
+      await gotoAddress(address);
+    }
+  }
+  // Keep the graph reference explicit for future detail actions without
+  // putting a large report into DOM attributes.
+  void graph;
+}
+
 function hwRenderPipelineSection(pipe) {
   if (!pipe || !pipe.stages) return "";
   const st = pipe.stages || {};
@@ -3043,7 +3189,8 @@ function hwRenderPipelineSection(pipe) {
       }).join("")
     : "";
 
-  return barHtml +
+  const graphHtml = hwEvidenceGraphHtml(pipe);
+  return barHtml + graphHtml +
     (chains.length ? `<div class="panehint hwaudithead">跨层因果链路（${chains.length}）</div>` + chainHtml : "") +
     cfHtml;
 }
@@ -4057,6 +4204,13 @@ function wireHardware() {
     if (el) el.addEventListener("keydown", (e) => { if (e.key === "Enter") hwCrossRun(); });
   });
   $("#hwCross").addEventListener("click", async (e) => {
+    const evidence = e.target.closest("[data-evidence-node]");
+    if (evidence) {
+      const graph = S.hw.pipeline && S.hw.pipeline.evidence_graph;
+      const node = graph && (graph.nodes || []).find((item) => String(item.evidence_id) === evidence.dataset.evidenceNode);
+      if (node) await hwEvidenceSelect(node);
+      return;
+    }
     const pact = e.target.closest("[data-pipe-act]");
     if (pact) {
       const act = pact.dataset.pipeAct;
@@ -4201,26 +4355,80 @@ function fwSetBusy(task) {
   $("#btnFwDeep").textContent = task === "deep" ? "深度扫描中…" : "深度扫描";
   $("#btnFwStrings").textContent = task === "strings" ? "提取中…" : "提取字符串";
 }
-function fwRenderHits() {
-  const hits = S.fwHits || [];
-  $("#fwResults").innerHTML = hits.map((h, i) => {
-    const extra = [];
-    if (h.kind === "uimage") extra.push(`<button class="ghost small" data-fw="${i}" data-act="uimage">头部</button>`);
-    if (h.kind === "dtb") {
-      extra.push(`<button class="ghost small" data-fw="${i}" data-act="dtb">设备树</button>`);
-      extra.push(`<button class="ghost small" data-fw="${i}" data-act="dtb_inject" title="提取此 FDT 外设地址并一键注入 Ghidra 反编译与板图核对">注入映射</button>`);
-    }
-    if (["elf", "pe"].includes(h.kind)) extra.push(`<button class="ghost small" data-fw="${i}" data-act="open">载入</button>`);
-    const tag = h.src === "binwalk" ? `<span class="fwtag" title="binwalk 魔数库命中">BW</span>` : "";
-    return `<div class="fwrow">
-      <span class="mono">${hx(h.offset)}</span>
+const FW_TREE_CONTAINERS = new Set([
+  "rkfw", "rkaf", "fit", "uimage", "android_sparse", "ubi", "squashfs",
+  "ext", "cramfs", "jffs2", "ubifs", "fat", "tar", "zip", "cpio",
+]);
+
+function fwHitActions(h, i, displaySize = Number(h.size) || 0) {
+  const extra = [];
+  if (h.kind === "uimage") extra.push(`<button class="ghost small" data-fw="${i}" data-act="uimage">头部</button>`);
+  if (h.kind === "dtb") {
+    extra.push(`<button class="ghost small" data-fw="${i}" data-act="dtb">设备树</button>`);
+    extra.push(`<button class="ghost small" data-fw="${i}" data-act="dtb_inject" title="提取此 FDT 外设地址并一键注入 Ghidra 反编译与板图核对">注入映射</button>`);
+  }
+  if (["elf", "pe"].includes(h.kind)) extra.push(`<button class="ghost small" data-fw="${i}" data-act="open">载入</button>`);
+  const tag = h.src === "binwalk" ? `<span class="fwtag" title="binwalk 魔数库命中">BW</span>` : "";
+  return `<span class="mono">${hx(h.offset)}</span>
       <span title="${esc(h.title || "")}">${tag}${esc(h.label)}</span>
-      <span class="dim">${h.size ? fmtSize(h.size) : "-"}</span>
+      <span class="dim">${displaySize ? fmtSize(displaySize) : "-"}</span>
       <span class="fwbtns">
         <button class="ghost small" data-fw="${i}" data-act="extract">提取</button>
         ${extra.join("")}
-      </span>
-    </div>`;
+      </span>`;
+}
+
+function fwHitRow(h, i, child = false, displaySize = Number(h.size) || 0) {
+  return `<div class="fwrow${child ? " fw-tree-row" : ""}">${fwHitActions(h, i, displaySize)}</div>`;
+}
+
+function fwBuildHitTree(hits, fileSize) {
+  const rows = hits.map((hit, index) => ({
+    hit, index, children: [], parent: null,
+    offset: Math.max(0, Number(hit.offset) || 0),
+    size: Math.max(0, Number(hit.size) || 0),
+    displaySize: Math.max(0, Number(hit.size) || 0),
+  })).sort((a, b) => a.offset - b.offset || a.index - b.index);
+  // A hit can be nested in the smallest containing structural hit. Bounds are
+  // derived from the scanner's declared size and clipped to the source file.
+  for (const row of rows) {
+    if (!FW_TREE_CONTAINERS.has(String(row.hit.kind || "").toLowerCase())) continue;
+    // Some valid headers do not carry a declared length. Treat the remaining
+    // source window as a display-only parent range so RKAF/FIT/UBI still form
+    // a useful tree. Extraction continues to use the original hit size.
+    if (!row.size && Number(fileSize) > row.offset) {
+      row.displaySize = Number(fileSize) - row.offset;
+      row.end = Number(fileSize);
+    } else if (row.size) {
+      row.end = Math.min(Math.max(row.offset, Number(fileSize) || row.offset + row.size), row.offset + row.size);
+    }
+  }
+  for (const row of rows) {
+    let parent = null;
+    for (const candidate of rows) {
+      if (candidate === row || !candidate.end || candidate.offset >= row.offset || candidate.end <= row.offset) continue;
+      if (!parent || (candidate.end - candidate.offset) < (parent.end - parent.offset)) parent = candidate;
+    }
+    if (parent) { row.parent = parent; parent.children.push(row); }
+  }
+  const roots = rows.filter((row) => !row.parent);
+  const render = (row, depth = 0) => {
+    const inner = row.children
+      .filter((child) => depth < 4)
+      .map((child) => render(child, depth + 1)).join("");
+    const body = fwHitRow(row.hit, row.index, depth > 0, row.displaySize);
+    const kind = String(row.hit.kind || "容器").toLowerCase();
+    if (depth >= 4 || (!row.children.length && !FW_TREE_CONTAINERS.has(kind))) return body;
+    return `<details class="fw-tree-node" open><summary><span class="fw-tree-kind">${esc(kind.toUpperCase())}</span> ${esc(row.hit.label || "结构容器")} <span class="dim">${hx(row.hit.offset)} · ${row.displaySize ? fmtSize(row.displaySize) : "-"}</span></summary><div class="fw-tree-body">${body}${inner}</div></details>`;
+  };
+  return roots.map((row) => render(row)).join("");
+}
+
+function fwRenderHits() {
+  const hits = S.fwHits || [];
+  const tree = fwBuildHitTree(hits, S.fwScanSize || 0);
+  $("#fwResults").innerHTML = tree || hits.map((h, i) => {
+    return fwHitRow(h, i);
   }).join("") || `<div class="panehint">未发现已知固件特征</div>`;
 }
 async function runFwScan() {
@@ -4236,6 +4444,7 @@ async function runFwScan() {
     if (S.fwDirSrc && S.fwDirSrc !== r.path) S.fwLastDir = "";
     S.fwHitsPath = r.path;
     S.fwHits = r.hits || [];
+    S.fwScanSize = Number(r.file_size) || 0;
     const flags = [];
     if (r.truncated) flags.push(`仅扫描前 ${fmtSize(r.scanned)}`);
     if (r.hit_truncated) flags.push("命中过多，已截断");
@@ -4268,6 +4477,7 @@ async function runFwDeep() {
       method: "POST", body: { path, offset: 0, size: depth, max_hits: 400 },
     });
     S.fwPath = r.path;
+    S.fwScanSize = Number(r.file_size) || 0;
     if (S.fwDirSrc && S.fwDirSrc !== r.path) S.fwLastDir = "";
     if (S.fwHitsPath !== r.path) {
       S.fwHits = [];

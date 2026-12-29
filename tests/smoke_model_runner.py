@@ -51,14 +51,14 @@ def main():
                     assert exc.status_code == 403
                 else:
                     raise AssertionError(f"external model option was accepted: {bad}")
-            for bad in (["ollama.exe", "pull", "demo"], ["ollama.exe", "serve"]):
+            for bad in (["ollama.exe", "pull", "demo"], ["ollama.exe", "serve"],
+                        ["ollama.exe", "run", "demo"]):
                 try:
                     server._validate_runner_argv(bad)
                 except HTTPException as exc:
                     assert exc.status_code == 403
                 else:
                     raise AssertionError(f"unsafe Ollama command was accepted: {bad}")
-            server._validate_runner_argv(["ollama.exe", "run", "demo"])
             public = server._runner_public_argv([str(model), "--model", str(model), "prompt secret"])
             assert public[0] == "model.gguf" and public[1:] == ["--model", "<arg>", "<arg>"]
 
@@ -66,6 +66,15 @@ def main():
             fake.write_bytes(b"not executed")
             with patch.object(server, "_detect_runners", return_value={"llama_cli": str(fake)}):
                 assert server._runner_executable([str(fake)]) == str(fake.resolve())
+            fake_server = root / "llama-server.exe"
+            fake_server.write_bytes(b"not executed")
+            with patch.object(server, "_detect_runners", return_value={"llama_server": str(fake_server)}):
+                try:
+                    server._runner_executable([str(fake_server)])
+                except HTTPException as exc:
+                    assert exc.status_code == 403
+                else:
+                    raise AssertionError("server-style model runner was accepted")
     print("MODEL RUNNER POLICY SMOKE: PASS")
 
 

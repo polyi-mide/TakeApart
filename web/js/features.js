@@ -103,7 +103,7 @@
     return { kind: isUncond ? "jmp" : "cond", target };
   }
 
-  window.taRenderCfg = function () {
+  window.taRenderCfg = function (core) {
     const box = $("#cfgGraph");
     if (!box) return;
     const lines = S.lastDisasmLines || [];
@@ -111,31 +111,56 @@
       box.innerHTML = `<div class="panehint">先打开文件并选择一个函数查看基本块控制流图（CFG）</div>`;
       return;
     }
-    const lineIdx = new Map();
-    lines.forEach((l, i) => lineIdx.set(l.ea, i));
-    const leaders = new Set([lines[0].ea]);
+    const usingCore = core && Array.isArray(core.blocks) && Array.isArray(core.instructions);
     const brInfo = new Map();
-    for (let i = 0; i < lines.length; i++) {
-      const br = parseBranchTarget(lines[i]);
-      if (!br) continue;
-      brInfo.set(lines[i].ea, br);
-      if (br.target && lineIdx.has(br.target)) leaders.add(br.target);
-      if (i + 1 < lines.length) leaders.add(lines[i + 1].ea);
-    }
-    const blocks = [];
-    let cur = null;
-    for (let i = 0; i < lines.length; i++) {
-      const l = lines[i];
-      if (leaders.has(l.ea) || !cur) {
-        cur = { id: blocks.length, start: l.ea, lines: [], succ: [] };
-        blocks.push(cur);
+    let blocks = [];
+    if (usingCore) {
+      const byId = new Map(core.instructions.map((line) => [line.evidence_id, {
+        ea: Number(line.address), text: String(line.text || ""), ref: line.target,
+      }]));
+      const coreBlocks = core.blocks.slice(0, 140);
+      const blockByEvidence = new Map();
+      coreBlocks.forEach((raw, index) => {
+        const linesForBlock = (raw.instructions || []).map((id) => byId.get(id)).filter(Boolean);
+        const block = { id: index, evidenceId: raw.evidence_id, start: Number(raw.start),
+          lines: linesForBlock, succ: [] };
+        blocks.push(block);
+        blockByEvidence.set(block.evidenceId, block);
+      });
+      (core.edges || []).forEach((edge) => {
+        const source = blockByEvidence.get(edge.source);
+        const target = blockByEvidence.get(edge.target);
+        if (!source || !target) return;
+        const kind = edge.kind === "fallthrough" ? "fall" : edge.kind === "branch" ? "taken" : "jmp";
+        if (!source.succ.some((item) => item.to === target.id && item.kind === kind)) {
+          source.succ.push({ to: target.id, kind });
+        }
+      });
+    } else {
+      const lineIdx = new Map();
+      lines.forEach((l, i) => lineIdx.set(l.ea, i));
+      const leaders = new Set([lines[0].ea]);
+      for (let i = 0; i < lines.length; i++) {
+        const br = parseBranchTarget(lines[i]);
+        if (!br) continue;
+        brInfo.set(lines[i].ea, br);
+        if (br.target && lineIdx.has(br.target)) leaders.add(br.target);
+        if (i + 1 < lines.length) leaders.add(lines[i + 1].ea);
       }
-      cur.lines.push(l);
-      if (blocks.length >= 140) break;
+      let cur = null;
+      for (let i = 0; i < lines.length; i++) {
+        const l = lines[i];
+        if (leaders.has(l.ea) || !cur) {
+          cur = { id: blocks.length, start: l.ea, lines: [], succ: [] };
+          blocks.push(cur);
+        }
+        cur.lines.push(l);
+        if (blocks.length >= 140) break;
+      }
     }
     const blockByStart = new Map();
     blocks.forEach((b) => blockByStart.set(b.start, b));
-    for (let i = 0; i < blocks.length; i++) {
+    for (let i = 0; !usingCore && i < blocks.length; i++) {
       const b = blocks[i];
       const last = b.lines[b.lines.length - 1];
       const br = brInfo.get(last.ea);
@@ -248,6 +273,112 @@
       ${edgesSvg.join("")}
       ${nodesSvg.join("")}
     </svg>`;
+  };
+
+  // Prefer the bounded backend decoder so the visible CFG uses the same
+  // evidence and confidence data as the API and assistant.  The existing
+  // line-based renderer remains a local fallback when the provider is busy or
+  // an older server does not expose /api/static/cfg.
+  const taRenderCfgLocal = window.taRenderCfg;
+  let cfgRequestSerial = 0;
+
+  function cfgJumpAddress(value) {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value;
+    const text = String(value == null ? "" : value).trim();
+    if (!/^(?:0x[0-9a-f]+|[0-9]+)$/i.test(text)) return null;
+    const parsed = Number(text);
+    return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= Number.MAX_SAFE_INTEGER ? parsed : null;
+  }
+
+  function cfgJumpButton(value, label) {
+    const ea = cfgJumpAddress(value);
+    if (ea == null) return esc(label || "未知地址");
+    return `<button type="button" class="ghost small cfg-evidence-jump" data-cfg-jump="${ea}">${esc(label || (`0x${ea.toString(16)}`))}</button>`;
+  }
+
+  function renderCfgEvidenceSummary(box, graph, reverseGraph) {
+    if (!box) return;
+    const old = box.querySelector("[data-cfg-summary]");
+    if (old) old.remove();
+    const flow = graph && graph.dataflow && typeof graph.dataflow === "object" ? graph.dataflow : {};
+    const links = Array.isArray(flow.links) ? flow.links.slice(0, 24) : [];
+    const unknown = Array.isArray(flow.unknown) ? flow.unknown.slice(0, 16) : [];
+    const directUnknown = Array.isArray(graph && graph.unknown) ? graph.unknown.slice(0, 12) : [];
+    const parts = [];
+    if (links.length || unknown.length || directUnknown.length) {
+      const linkRows = links.map((link) => {
+        const conf = Number(link.confidence);
+        const confidence = Number.isFinite(conf) ? conf.toFixed(2) : "?";
+        return `<div class="cfg-evidence-row"><span class="chip ok">数据流</span><span class="cfg-evidence-main">${esc(link.register || "reg")} · ${cfgJumpButton(link.definition_address, link.definition_address || "定义")} → ${cfgJumpButton(link.use_address, link.use_address || "使用")}</span><span class="dim small">${confidence}</span></div>`;
+      }).join("");
+      const unknownRows = unknown.map((item) => `<div class="cfg-evidence-row"><span class="chip err">未解析</span><span class="cfg-evidence-main">${esc(item.register || "reg")} @ ${cfgJumpButton(item.address || item.use, item.address || item.use || "?")}</span></div>`).join("");
+      const directRows = directUnknown.map((item) => `<div class="cfg-evidence-row"><span class="chip busy">未知跳转</span><span class="cfg-evidence-main">${esc(item.kind || "indirect")} @ ${cfgJumpButton(item.address || item.target, item.address || item.target || "?")}</span></div>`).join("");
+      parts.push(`<div class="cfg-evidence-group"><div class="cfg-evidence-title">寄存器 reaching-definition <span class="chip gray">${links.length} 条 · 未解析 ${unknown.length + directUnknown.length}</span></div>${linkRows}${unknownRows}${directRows}</div>`);
+    }
+    if (reverseGraph && Array.isArray(reverseGraph.nodes)) {
+      const nodes = reverseGraph.nodes.slice(0, 32);
+      const byId = new Map(nodes.map((node) => [String(node.evidence_id), node]));
+      const rows = nodes.map((node) => {
+        const incoming = (node.incoming || []).slice(0, 4).map((id) => byId.get(String(id))).filter(Boolean).map((item) => item.name || item.evidence_id).join(", ");
+        const outgoing = (node.outgoing || []).slice(0, 4).map((id) => byId.get(String(id))).filter(Boolean).map((item) => item.name || item.evidence_id).join(", ");
+        const role = node.external ? "external" : (node.role || "internal");
+        const address = node.ea == null ? "" : cfgJumpButton(node.ea, `0x${Number(node.ea).toString(16)}`);
+        return `<div class="cfg-evidence-row"><span class="chip ${node.external ? "busy" : "gray"}">${esc(role)}</span><span class="cfg-evidence-main"><b>${esc(node.name || node.evidence_id || "function")}</b> ${address}<span class="dim small">调用者 ${esc(incoming || "—")} · 被调用 ${esc(outgoing || "—")}</span></span></div>`;
+      }).join("");
+      const stats = reverseGraph.stats || {};
+      parts.push(`<div class="cfg-evidence-group"><div class="cfg-evidence-title">函数 dossier / 调用图 <span class="chip gray">${stats.nodes || nodes.length} 节点 · ${stats.edges || 0} 边 · external ${stats.external_nodes || 0}</span>${reverseGraph.truncated ? '<span class="chip busy">已截断</span>' : ""}</div>${rows || '<div class="panehint">没有调用关系</div>'}</div>`);
+    }
+    if (!parts.length) return;
+    const summary = document.createElement("div");
+    summary.className = "cfg-evidence-summary";
+    summary.dataset.cfgSummary = "1";
+    summary.innerHTML = parts.join("");
+    box.appendChild(summary);
+  }
+
+  window.taRenderCfg = function () {
+    const box = $("#cfgGraph");
+    const lines = S.lastDisasmLines || [];
+    if (!box || !S.meta || !lines.length || typeof api !== "function") {
+      return taRenderCfgLocal();
+    }
+    const candidate = S.curFuncEA || S.curEA || lines[0].ea;
+    const ea = Number(candidate);
+    if (!Number.isFinite(ea)) return taRenderCfgLocal();
+    const serial = ++cfgRequestSerial;
+    box.innerHTML = `<div class="panehint">正在生成自研指令 IR 和控制流图…</div>`;
+    const reversePromise = Promise.resolve(api(`/api/static/reverse?ea=${encodeURIComponent(ea)}&depth=2&max_nodes=40&max_edges=80`)).catch(() => null);
+    Promise.resolve(api(`/api/static/cfg?ea=${encodeURIComponent(ea)}&max_bytes=65536`))
+      .then((graph) => {
+        if (serial !== cfgRequestSerial) return;
+        if (!graph || !graph.decoder_available || !Array.isArray(graph.blocks) || !graph.blocks.length) {
+          taRenderCfgLocal();
+          reversePromise.then((reverseGraph) => {
+            if (serial === cfgRequestSerial && reverseGraph) renderCfgEvidenceSummary(box, graph, reverseGraph);
+          });
+          return;
+        }
+        taRenderCfgLocal(graph);
+        const note = graph.truncated ? " · 已截断" : "";
+        const stats = graph.stats || {};
+        const flow = graph.dataflow || {};
+        const hint = document.createElement("div");
+        hint.className = "panehint";
+        hint.textContent = `TakeApart CFG · ${stats.instructions || 0} 条指令 · ${stats.blocks || 0} 个基本块 · ${stats.edges || 0} 条边 · 数据流 ${(flow.links || []).length} 条，未解析 ${(flow.unknown || []).length} 条${note}`;
+        box.insertBefore(hint, box.firstChild);
+        renderCfgEvidenceSummary(box, graph, null);
+        reversePromise.then((reverseGraph) => {
+          if (serial === cfgRequestSerial && reverseGraph) renderCfgEvidenceSummary(box, graph, reverseGraph);
+        });
+      })
+      .catch(() => {
+        if (serial === cfgRequestSerial) {
+          taRenderCfgLocal();
+          reversePromise.then((reverseGraph) => {
+            if (serial === cfgRequestSerial && reverseGraph) renderCfgEvidenceSummary(box, null, reverseGraph);
+          });
+        }
+      });
   };
 
   /* -------------------- 3. 设备树 (.dtb/.dts) · SVD 外设映射与软硬联动工作台 -------------------- */
@@ -936,6 +1067,14 @@
     }
     const cfgGraph = $("#cfgGraph");
     if (cfgGraph) {
+      cfgGraph.addEventListener("click", async (e) => {
+        const jump = e.target.closest("[data-cfg-jump]");
+        if (!jump) return;
+        const ea = cfgJumpAddress(jump.dataset.cfgJump);
+        if (ea == null) return;
+        showView("disasm");
+        await gotoAddress(ea);
+      });
       cfgGraph.addEventListener("dblclick", async (e) => {
         const node = e.target.closest("[data-cfg-ea]");
         if (!node) return;

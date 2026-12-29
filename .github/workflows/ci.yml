@@ -104,6 +104,16 @@ jobs:
       - name: Offline red-team malformed input smoke
         run: python tests/smoke_redteam_offline.py
 
+      - name: Independent reverse core and bounded CFG smoke
+        run: |
+          python tests/smoke_native_core.py
+          python tests/smoke_reverse_core.py
+          python tests/smoke_cfg_core.py
+          python tests/smoke_cfg_route.py
+          python tests/smoke_reverse_boundaries.py
+          python tests/smoke_redteam_boundaries.py
+          python tests/smoke_partition_evidence.py
+
       - name: Firmware smoke (scanner / unpack / health masking; Ghidra checks auto-skip)
         run: python tests/smoke_firmware.py
 
@@ -155,6 +165,12 @@ jobs:
 
       - name: Full pipeline and report export
         run: python tests/smoke_pipeline.py
+
+      - name: Hardware to CFG evidence graph smoke
+        run: python tests/smoke_soft_hardware_cfg.py
+
+      - name: Firmware partition evidence smoke
+        run: python tests/smoke_partition_evidence.py
 
       - name: SWD bridge with simulated probe
         run: python tests/smoke_probe.py

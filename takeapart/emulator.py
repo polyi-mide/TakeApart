@@ -136,7 +136,37 @@ def _port_free(port):
     return True
 
 
+def _listener_pids(port):
+    """Return listener PIDs when psutil can expose the local socket owner."""
+    try:
+        import psutil
+        out = set()
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == int(port):
+                if conn.pid:
+                    out.add(int(conn.pid))
+        return out
+    except Exception:
+        pass
+    try:
+        if os.name == "nt":
+            raw = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True,
+                                 text=True, encoding="ascii", errors="ignore", timeout=2).stdout
+            wanted = {f"127.0.0.1:{int(port)}", f"0.0.0.0:{int(port)}", f"[::]:{int(port)}"}
+            out = set()
+            for line in raw.splitlines():
+                cols = line.split()
+                if len(cols) >= 5 and cols[0].upper() == "TCP" and cols[3].upper() == "LISTENING":
+                    if cols[1] in wanted and cols[-1].isdigit():
+                        out.add(int(cols[-1]))
+            return out
+    except Exception:
+        pass
+    return set()
+
+
 class EmulatorManager:
+    MAX_OUTPUT_LINE = 64 * 1024
     def __init__(self):
         self._lock = threading.RLock()
         self.proc = None
@@ -176,10 +206,10 @@ class EmulatorManager:
 
     def _read_output(self, proc):
         try:
-            for line in iter(proc.stdout.readline, ""):
+            for line in iter(lambda: proc.stdout.readline(self.MAX_OUTPUT_LINE), ""):
                 text = line.rstrip("\r\n")
                 if text:
-                    self.output.append(text)
+                    self.output.append(text[:self.MAX_OUTPUT_LINE])
         except Exception:
             pass
         finally:
@@ -190,6 +220,7 @@ class EmulatorManager:
             with self._lock:
                 if self.proc is proc and self.exit_code is None:
                     self.exit_code = proc.poll()
+            lifecycle.untrack(proc)
 
     def _resolve_qemu(self, value, info):
         text = str(value or "").strip().strip('"')
@@ -244,9 +275,11 @@ class EmulatorManager:
                 proc = subprocess.Popen(
                     argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, encoding="utf-8", errors="replace",
-                    creationflags=flags, cwd=str(Path(info["path"]).parent))
+                    creationflags=flags, cwd=str(Path(info["path"]).parent),
+                    start_new_session=(os.name != "nt"))
             except OSError as e:
                 raise RuntimeError(f"启动模拟器失败：{e}")
+            lifecycle.track(proc)
             self.proc = proc
             self.elf = info["path"]
             self.arch = f"{info['arch']} {info['bits']} 位 {info['endian']}"
@@ -266,6 +299,14 @@ class EmulatorManager:
                 tail = "\n".join(list(self.output)[-12:])
                 self.error = "模拟器已退出" + (f"（code {proc.returncode}）" if proc.returncode is not None else "")
                 raise RuntimeError(self.error + (f"\n{tail}" if tail else ""))
+            owners = _listener_pids(port)
+            if owners and proc.pid not in owners:
+                try:
+                    lifecycle.kill_tree(proc, timeout=2.0, wait=0.5)
+                finally:
+                    self.proc = None
+                    lifecycle.untrack(proc)
+                raise RuntimeError("模拟器端口被其他进程占用，已拒绝连接以避免接入错误服务")
             return self.status()
 
     def stop(self):
@@ -282,5 +323,6 @@ class EmulatorManager:
                     proc.stdout.close()
             except Exception:
                 pass
+            lifecycle.untrack(proc)
             self.exit_code = proc.poll()
             return {"stopped": True, "was_running": running}

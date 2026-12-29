@@ -7,7 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from takeapart.hardware import (_OLE_BUDGET, _OleReadBudget, _ole_read,
+from takeapart.hardware import (HardwareEngine, _OLE_BUDGET, _OleReadBudget, _ole_read,
                                 MAX_OLE_STREAM_BYTES, MAX_PROJECT_TEXT_BYTES,
                                 _load_project_impl, _resolve_proj_doc)
 
@@ -81,6 +81,22 @@ def main():
             assert _resolve_proj_doc(root, str(outside)) is None
         finally:
             outside.unlink(missing_ok=True)
+        # A failed KiCad/PDF parse must not leave the previous board active.
+        import takeapart.hw_import as hw_import
+        old_load = hw_import.load
+        board = root / "broken.kicad_sch"
+        board.write_text("(kicad_sch (version 20231120))", encoding="utf-8")
+        engine = HardwareEngine(root / "data")
+        engine.path = str(root / "old.kicad_sch")
+        engine.model = {"kind": "old"}
+        hw_import.load = lambda _path: (_ for _ in ()).throw(RuntimeError("bad fixture"))
+        try:
+            engine.open(board)
+        except RuntimeError:
+            pass
+        finally:
+            hw_import.load = old_load
+        assert engine.path is None and not engine.model, "failed hardware load retained stale board state"
     print("HARDWARE LIMIT SMOKE: PASS")
 
 

@@ -6,6 +6,7 @@
 """
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -17,6 +18,22 @@ from . import lifecycle
 
 PROTOCOL_VERSION = "2024-11-05"
 MAX_TEXT = 60000
+MAX_RPC_LINE_BYTES = 8 * 1024 * 1024
+MAX_MCP_TOOLS = 2000
+MAX_TOOL_SCHEMA_BYTES = 512 * 1024
+MAX_CONTENT_ITEMS = 256
+MAX_CONTENT_BYTES = 8 * 1024 * 1024
+MAX_MCP_START_SECONDS = 120.0
+MAX_MCP_RPC_SECONDS = 600.0
+# A single MCP provider is an external process with one stdin/stdout pipe.
+# Keep only a small number of tool calls in flight so a token holder cannot
+# park an arbitrary number of API worker threads on a slow provider.
+MAX_MCP_CONCURRENT_CALLS = 4
+_MCP_INHERITED_ENV = frozenset({
+    "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "WINDIR", "TEMP", "TMP",
+    "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "PROGRAMDATA",
+    "PYTHONIOENCODING", "NO_COLOR", "LANG", "LC_ALL",
+})
 
 
 ROOT_TOKEN = "${ROOT}"
@@ -45,6 +62,22 @@ def _relativize(value, base_dir):
         return text
 
 
+def _display_path(value, base_dir):
+    """Expose a useful relative marker without returning host directory layout."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        rel = os.path.relpath(text, str(base_dir))
+        if rel == ".":
+            return "<project>"
+        if not rel.startswith(".."):
+            return rel.replace("\\", "/")
+    except (TypeError, ValueError, OSError):
+        pass
+    return os.path.basename(os.path.normpath(text))
+
+
 class McpError(RuntimeError):
     pass
 
@@ -58,7 +91,24 @@ class McpServer:
         self.cwd = str(self.cfg.get("cwd") or "")
         self.note = str(self.cfg.get("note") or "")
         self.requires = [str(x) for x in (self.cfg.get("requires") or [])]
-        self.timeout = float(self.cfg.get("timeout") or timeout)
+        self.read_only_allowlist = frozenset(
+            str(x).strip() for x in (self.cfg.get("read_only_tools") or []) if str(x).strip()
+        )
+        try:
+            requested_timeout = float(self.cfg.get("timeout") or timeout)
+        except (TypeError, ValueError):
+            requested_timeout = float(timeout)
+        if not math.isfinite(requested_timeout):
+            requested_timeout = float(timeout)
+        self.timeout = max(1.0, min(MAX_MCP_RPC_SECONDS, requested_timeout))
+        # 启动包含 initialize 和分页 tools/list。单个 RPC 的 timeout 不能
+        # 叠加成数分钟，否则挂起的 MCP 子进程会长期占满 API 线程池。
+        # 配置可以缩短这个窗口，但不能把安全上限放大。
+        try:
+            requested_start = float(self.cfg.get("startup_timeout") or MAX_MCP_START_SECONDS)
+        except (TypeError, ValueError):
+            requested_start = MAX_MCP_START_SECONDS
+        self.startup_timeout = max(1.0, min(MAX_MCP_START_SECONDS, requested_start))
         self.env = dict(self.cfg.get("env") or {})
         self.base_dir = Path(self.cfg.get("_base_dir") or Path(__file__).resolve().parent.parent)
         self.enabled = True
@@ -75,6 +125,7 @@ class McpServer:
         self._err_reader = None
         self._provider_env = None
         self._shutting_down = False
+        self._call_gate = threading.BoundedSemaphore(MAX_MCP_CONCURRENT_CALLS)
 
     # ---------------- lifecycle ----------------
     def availability(self):
@@ -84,7 +135,7 @@ class McpServer:
         if not cmd:
             return False, "找不到命令：%s" % self.command
         if self.cwd and not os.path.isdir(self.cwd):
-            return False, "工作目录不存在：%s" % self.cwd
+            return False, "工作目录不存在：%s" % _display_path(self.cwd, self.base_dir)
         if self.requires:
             if not self.cwd:
                 return False, "缺少工作目录配置"
@@ -93,7 +144,7 @@ class McpServer:
             if missing:
                 return False, ("%s 尚未构建：缺少 %s。可先在 %s 里执行 "
                                "npm install && npm run build，或改用在线 npx 方案。"
-                               % (self.name, "、".join(missing), self.cwd))
+                               % (self.name, "、".join(missing), _display_path(self.cwd, self.base_dir)))
         return True, ""
 
     def _argv(self):
@@ -134,7 +185,12 @@ class McpServer:
         return env
 
     def _effective_env(self):
-        env = os.environ.copy()
+        # Do not hand third-party MCP providers the desktop process' token,
+        # cloud credentials or proxy settings.  A configured service may still
+        # receive an explicit env entry below, while inherited state is a small
+        # launcher set sufficient for Python/Node binaries.
+        env = {key: value for key, value in os.environ.items()
+               if key.upper() in _MCP_INHERITED_ENV}
         # 用户显式设置的环境变量优先于自动探测
         for key, value in self._provider_env_for_rea().items():
             env.setdefault(key, str(value))
@@ -170,6 +226,7 @@ class McpServer:
                     stderr=subprocess.PIPE,
                     env=env,
                     creationflags=(0x08000000 if os.name == "nt" else 0),
+                    start_new_session=(os.name != "nt"),
                 )
             except Exception as e:
                 self.status = "error"
@@ -183,14 +240,18 @@ class McpServer:
             self._err_reader = threading.Thread(target=self._read_stderr, daemon=True)
             self._reader.start()
             self._err_reader.start()
+        deadline = time.monotonic() + self.startup_timeout
         try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise McpError("MCP 初始化总超时")
             init = self.request("initialize", {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
                 "clientInfo": {"name": "TakeApart", "version": "1.0"},
-            }, timeout=min(600.0, max(120.0, self.timeout)))
+            }, timeout=min(self.timeout, remaining))
             self._notify("notifications/initialized", {})
-            self.tools = self._list_tools()
+            self.tools = self._list_tools(deadline=deadline)
             with self._lock:
                 self.status = "ready"
             return self.payload()
@@ -238,26 +299,46 @@ class McpServer:
         p = self.proc
         if not p or not p.stdout:
             return
+        pending = bytearray()
+
+        def handle(raw):
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                return
+            try:
+                msg = json.loads(line)
+            except Exception:
+                self._stderr.append("非 JSON 输出: " + line[:300])
+                self._stderr = self._stderr[-80:]
+                return
+            if not isinstance(msg, dict):
+                return
+            if "id" in msg and ("result" in msg or "error" in msg):
+                item = self._pending.pop(str(msg.get("id")), None)
+                if item:
+                    ev, box = item
+                    box["msg"] = msg
+                    ev.set()
         try:
-            for raw in p.stdout:
-                line = raw.decode("utf-8", "replace").strip()
-                if not line:
-                    continue
-                try:
-                    msg = json.loads(line)
-                except Exception:
-                    self._stderr.append("非 JSON 输出: " + line[:300])
-                    self._stderr = self._stderr[-80:]
-                    continue
-                if not isinstance(msg, dict):
-                    continue
-                if "id" in msg and ("result" in msg or "error" in msg):
-                    item = self._pending.pop(str(msg.get("id")), None)
-                    if item:
-                        ev, box = item
-                        box["msg"] = msg
-                        ev.set()
-                # notifications/notifications/progress 直接忽略
+            while True:
+                chunk = p.stdout.read1(64 * 1024)
+                if not chunk:
+                    break
+                pending.extend(chunk)
+                if len(pending) > MAX_RPC_LINE_BYTES and b"\n" not in pending:
+                    self.error = "MCP 响应单行超过 8 MiB，已终止服务"
+                    lifecycle.kill_tree(p, timeout=2.0, wait=0.5)
+                    break
+                while b"\n" in pending:
+                    raw, _, rest = pending.partition(b"\n")
+                    pending = bytearray(rest)
+                    if len(raw) > MAX_RPC_LINE_BYTES:
+                        self.error = "MCP 响应单行超过 8 MiB，已终止服务"
+                        lifecycle.kill_tree(p, timeout=2.0, wait=0.5)
+                        pending.clear()
+                        return
+                    handle(raw)
+                # notifications/progress are intentionally ignored
         finally:
             self._fail_pending("MCP 进程已退出")
             with self._lock:
@@ -271,12 +352,29 @@ class McpServer:
         p = self.proc
         if not p or not p.stderr:
             return
-        for raw in p.stderr:
-            line = raw.decode("utf-8", "replace").rstrip()
+        pending = bytearray()
+        while True:
+            chunk = p.stderr.read1(64 * 1024)
+            if not chunk:
+                break
+            pending.extend(chunk)
+            while b"\n" in pending:
+                raw, _, rest = pending.partition(b"\n")
+                pending = bytearray(rest)
+                line = raw.decode("utf-8", "replace").rstrip()[:500]
+                if line:
+                    self._stderr.append(line)
+                    if len(self._stderr) > 80:
+                        self._stderr = self._stderr[-80:]
+            if len(pending) > MAX_RPC_LINE_BYTES:
+                self._stderr.append("MCP stderr 单行超过 8 MiB，已截断")
+                pending.clear()
+                self._stderr = self._stderr[-80:]
+        if pending:
+            line = pending.decode("utf-8", "replace").rstrip()[:500]
             if line:
-                self._stderr.append(line[:500])
-                if len(self._stderr) > 80:
-                    self._stderr = self._stderr[-80:]
+                self._stderr.append(line)
+                self._stderr = self._stderr[-80:]
 
     def stderr_tail(self):
         return ("; " + " | ".join(self._stderr[-4:])) if self._stderr else ""
@@ -287,6 +385,8 @@ class McpServer:
         if not p or not p.stdin:
             raise McpError("MCP 进程未运行")
         data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        if len(data) > MAX_RPC_LINE_BYTES:
+            raise McpError("MCP 请求单行超过 8 MiB 上限")
         try:
             p.stdin.write(data)
             p.stdin.flush()
@@ -311,10 +411,17 @@ class McpServer:
             except Exception:
                 self._pending.pop(str(mid), None)
                 raise
-        if not ev.wait(timeout or self.timeout):
+        try:
+            wait_timeout = float(timeout if timeout is not None else self.timeout)
+        except (TypeError, ValueError):
+            wait_timeout = self.timeout
+        if not math.isfinite(wait_timeout):
+            wait_timeout = self.timeout
+        wait_timeout = max(0.1, min(MAX_MCP_RPC_SECONDS, wait_timeout))
+        if not ev.wait(wait_timeout):
             with self._lock:
                 self._pending.pop(str(mid), None)
-            raise McpError("MCP 请求超时：%s（%.0fs）" % (method, timeout or self.timeout))
+            raise McpError("MCP 请求超时：%s（%.0fs）" % (method, wait_timeout))
         if "error" in box:
             raise McpError(box["error"])
         msg = box.get("msg") or {}
@@ -323,23 +430,44 @@ class McpServer:
             raise McpError(str(err.get("message") or err))
         return msg.get("result")
 
-    def _list_tools(self):
+    def _list_tools(self, deadline=None):
         out = []
         cursor = None
         for _ in range(10):
+            request_timeout = self.timeout
+            if deadline is not None:
+                request_timeout = min(request_timeout, deadline - time.monotonic())
+                if request_timeout <= 0:
+                    raise McpError("MCP tools/list 初始化总超时")
             params = {"cursor": cursor} if cursor else {}
-            res = self.request("tools/list", params) or {}
+            res = self.request("tools/list", params, timeout=request_timeout) or {}
             tools = res.get("tools") or []
             for t in tools:
                 if not isinstance(t, dict):
                     continue
+                if len(out) >= MAX_MCP_TOOLS:
+                    break
                 ann = t.get("annotations") or {}
+                schema = t.get("inputSchema") or {}
+                try:
+                    if len(json.dumps(schema, ensure_ascii=False)) > MAX_TOOL_SCHEMA_BYTES:
+                        schema = {"_truncated": True,
+                                  "description": "工具参数 schema 超过本地上限，未缓存"}
+                except Exception:
+                    schema = {"_truncated": True}
+                name = str(t.get("name") or "")
+                hinted_read_only = bool(ann.get("readOnlyHint"))
+                trusted_read_only = bool(hinted_read_only and name in self.read_only_allowlist)
                 out.append({
-                    "name": t.get("name") or "",
+                    "name": name,
                     "description": (t.get("description") or "")[:500],
-                    "read_only": bool(ann.get("readOnlyHint")),
+                    # readOnlyHint 只是 MCP 服务提供方的声明，不能作为安全门禁。
+                    # 只有本地配置的精确工具名才可以免审批。
+                    "read_only": hinted_read_only,
+                    "trusted_read_only": trusted_read_only,
+                    "requires_approval": not trusted_read_only,
                     "destructive": bool(ann.get("destructiveHint")),
-                    "input_schema": t.get("inputSchema") or {},
+                    "input_schema": schema,
                 })
             cursor = res.get("nextCursor")
             if not cursor:
@@ -347,9 +475,14 @@ class McpServer:
         return out
 
     def call(self, tool, args, timeout=None):
-        res = self.request("tools/call", {"name": tool, "arguments": args or {}},
-                           timeout=timeout or self.timeout)
-        return self._trim(res)
+        if not self._call_gate.acquire(blocking=False):
+            raise McpError("MCP 服务并发调用已达上限，请稍候")
+        try:
+            res = self.request("tools/call", {"name": tool, "arguments": args or {}},
+                               timeout=timeout or self.timeout)
+            return self._trim(res)
+        finally:
+            self._call_gate.release()
 
     def _trim(self, res):
         if not isinstance(res, dict):
@@ -357,8 +490,17 @@ class McpServer:
         content = res.get("content")
         if isinstance(content, list):
             total = 0
+            encoded_total = 0
             items = []
-            for item in content:
+            for item in content[:MAX_CONTENT_ITEMS]:
+                try:
+                    item_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+                except Exception:
+                    item_bytes = MAX_CONTENT_BYTES
+                if encoded_total + item_bytes > MAX_CONTENT_BYTES:
+                    items.append({"type": "text", "text": "\n…[MCP 内容总量已截断]"})
+                    break
+                encoded_total += item_bytes
                 if isinstance(item, dict) and item.get("type") == "text":
                     text = str(item.get("text") or "")
                     if total + len(text) > MAX_TEXT:
@@ -369,6 +511,8 @@ class McpServer:
                     items.append(item)
                 if total >= MAX_TEXT:
                     break
+            if len(content) > MAX_CONTENT_ITEMS and len(items) < MAX_CONTENT_ITEMS:
+                items.append({"type": "text", "text": "\n…[MCP 内容条目已截断]"})
             res["content"] = items
         return res
 
@@ -380,19 +524,37 @@ class McpServer:
         return None
 
     def payload(self):
+        # The UI needs to explain which provider is selected, but it does not
+        # need the user's absolute checkout path or an environment dump.  A
+        # basename/relative marker keeps diagnostics useful without leaking
+        # local directory layout through the HTTP API.
+        cwd = _display_path(self.cwd, self.base_dir)
+        command = _display_path(self.command, self.base_dir) if os.path.isabs(self.command) else self.command
+        env = {}
+        provider_env = self._provider_env_for_rea()
+        for key in ("REA_ANALYSIS_PROVIDER", "GHIDRA_INSTALL_DIR", "JAVA_HOME"):
+            if key not in provider_env:
+                continue
+            value = provider_env.get(key)
+            if key.endswith("_DIR") or key == "JAVA_HOME":
+                value = _display_path(value, self.base_dir)
+            env[key] = str(value)
         return {
             "name": self.name,
             "status": self.status,
             "enabled": bool(getattr(self, "enabled", True)),
             "error": self.error,
             "note": self.note,
-            "command": self.command,
+            "command": command,
             "args": self.args,
-            "cwd": self.cwd,
+            "cwd": cwd,
+            "startup_timeout": self.startup_timeout,
             "tools": self.tools,
             "tool_count": len(self.tools),
             "read_only_count": sum(1 for t in self.tools if t.get("read_only")),
-            "provider_env": self._provider_env_for_rea(),
+            "trusted_read_only_count": sum(1 for t in self.tools if t.get("trusted_read_only")),
+            "read_only_allowlist": sorted(self.read_only_allowlist),
+            "provider_env": env,
             "stderr": self._stderr[-8:],
         }
 
@@ -417,13 +579,17 @@ class McpManager:
             "servers": [
                 {
                     "name": "rea",
-                    "enabled": True,
+                    # Optional external provider.  It must be started from the
+                    # MCP card after the user has reviewed its command and
+                    # license, rather than launching an adjacent checkout at
+                    # desktop startup.
+                    "enabled": False,
                     "command": "node",
                     "args": ["scripts/rea.mjs", "mcp"],
                     "cwd": "../rea",
                     "requires": ["dist/mcp/main.js", "node_modules"],
                     "timeout": 600,
-                    "note": "REA 7.0（MIT，284 个 MCP 工具，可选）；自动复用 vendor/ghidra 与 vendor/jdk。源码检出缺少 Windows native 控件时，Ghidra 后端不可用，离线 inspect_* 工具仍可用。",
+                    "note": "REA 7.0（MIT，可选，工具数量随版本变化）；需由用户在 MCP 卡片显式启动。自动复用 vendor/ghidra 与 vendor/jdk。",
                 },
                 {
                     "name": "rea-npx",
@@ -499,7 +665,10 @@ class McpManager:
                 if not isinstance(cfg, dict) or not cfg.get("name"):
                     continue
                 srv = McpServer(self._normalize(cfg))
-                srv.enabled = cfg.get("enabled") is not False
+                # Starting a configured external process requires an explicit
+                # opt-in.  Older configs without the field must not silently
+                # launch a sibling checkout during desktop startup.
+                srv.enabled = cfg.get("enabled") is True
                 self.servers[srv.name] = srv
 
     def reload(self):
@@ -514,7 +683,7 @@ class McpManager:
             p["available"] = ok
             p["hint"] = hint
             out.append(p)
-        return {"servers": out, "config": str(self.config_path)}
+        return {"servers": out, "config": _display_path(self.config_path, self.base_dir)}
 
     def get(self, name):
         srv = self.servers.get(name)

@@ -11,6 +11,7 @@ import math
 import os
 import re
 import struct
+import threading
 import zlib
 from pathlib import Path
 
@@ -21,8 +22,12 @@ from . import lifecycle
 MIL_MM = 0.0254
 BMIL_MM = MIL_MM / 10000.0
 SCH_UNIT_MM = 0.254
-MAX_OLE_STREAM_BYTES = 512 * 1024 * 1024
-MAX_OLE_TOTAL_BYTES = 768 * 1024 * 1024
+# Altium OLE streams are parsed in the main process, so keep their materialized
+# buffers below the point where record dictionaries could multiply into a
+# system-wide memory spike. Larger boards should be split or opened as KiCad/PDF
+# exports for this build.
+MAX_OLE_STREAM_BYTES = 128 * 1024 * 1024
+MAX_OLE_TOTAL_BYTES = 256 * 1024 * 1024
 MAX_OLE_STREAMS = 128
 MAX_PROJECT_TEXT_BYTES = 16 * 1024 * 1024
 MAX_PROJECT_DOCUMENTS = 64
@@ -43,7 +48,8 @@ class _OleReadBudget:
         if self.count >= self.streams:
             raise RuntimeError("OLE 流数量超过安全上限")
         if self.used + size > self.total:
-            raise RuntimeError("OLE 文档累计读取量超过 768 MiB 安全上限")
+            raise RuntimeError(
+                "OLE 文档累计读取量超过 %d MiB 安全上限" % (self.total // (1024 * 1024)))
         self.count += 1
         self.used += size
 
@@ -234,7 +240,7 @@ def _len_records(data):
     pos = 0
     n = len(data)
     guard = 0
-    while pos + 4 <= n and guard < 100000:
+    while pos + 4 <= n and guard < 50000:
         ln = _u32(data, pos)
         if ln <= 0 or pos + 4 + ln > n + 16:
             break
@@ -249,7 +255,7 @@ def _type_records(data, wanted=None):
     pos = 0
     n = len(data)
     guard = 0
-    while pos + 5 <= n and guard < 200000:
+    while pos + 5 <= n and guard < 50000:
         typ = data[pos]
         ln = _u32(data, pos + 1)
         if ln <= 0 or pos + 5 + ln > n + 8:
@@ -1134,12 +1140,20 @@ class HardwareEngine:
         self._pcb_locate_cache = {}
         self._sheet_svg_cache = {}
         self.error = ""
-        self._lock = None
+        # Parsing a board materializes many records and SVG strings in the
+        # main process.  Keep open/reset transactional across API worker
+        # threads so two local requests cannot overlap and publish a mixed
+        # board state or double the peak memory use.
+        self._lock = threading.RLock()
         self._debug_cache = None
         self._audit_cache = None
         self._cross_cache = {}
 
     def reset(self):
+        with self._lock:
+            return self._reset_locked()
+
+    def _reset_locked(self):
         had_data = bool(self.path or self.model or self._base_model
                         or self._pcb_cache or self._sheet_svg_cache)
         self.path = None
@@ -1162,6 +1176,14 @@ class HardwareEngine:
             lifecycle.trim_process_memory()
 
     def open(self, path):
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("硬件文件正在打开，请稍候")
+        try:
+            return self._open_locked(path)
+        finally:
+            self._lock.release()
+
+    def _open_locked(self, path):
         p = Path(str(path or "")).expanduser()
         if not p.is_file():
             raise RuntimeError("文件不存在：%s" % p)
@@ -1178,7 +1200,30 @@ class HardwareEngine:
             else:
                 raise RuntimeError("KiCad 工程同目录下未找到同名的 .kicad_sch 或 .kicad_pcb 文件")
         extra = suffix in (".kicad_sch", ".kicad_pcb", ".pdf")
+        previous = {
+            "path": self.path, "kind": self.kind, "model": self.model,
+            "preview_png": self.preview_png, "svg_text": self.svg_text,
+            "active_view": self.active_view, "_base_model": self._base_model,
+            "_base_svg": self._base_svg, "_base_preview": self._base_preview,
+            "_pcb_cache": self._pcb_cache, "_pcb_locate_cache": self._pcb_locate_cache,
+            "_sheet_svg_cache": self._sheet_svg_cache, "error": self.error,
+            "_debug_cache": self._debug_cache, "_audit_cache": self._audit_cache,
+            "_cross_cache": self._cross_cache,
+        }
+        same_source = bool(previous["path"] and
+                          os.path.normcase(os.path.abspath(str(previous["path"]))) ==
+                          os.path.normcase(os.path.abspath(str(p))))
+
+        def restore_same_source():
+            if same_source:
+                for key, value in previous.items():
+                    setattr(self, key, value)
+
         if not extra:
+            self.reset()
+        else:
+            # 先清掉旧板卡状态，再解析新格式。解析失败时也必须保持空状态，
+            # 避免界面显示新路径却继续引用上一块板的网表、预览和交叉缓存。
             self.reset()
         if not extra and suffix not in (".schdoc", ".pcbdoc", ".pcblib", ".schlib", ".prjpcb"):
             raise RuntimeError("暂不支持 %s；请选择 Altium、KiCad (.kicad_sch/.kicad_pcb/.kicad_pro) 或 PDF 引脚表" % (suffix or "该类型"))
@@ -1186,7 +1231,6 @@ class HardwareEngine:
             if extra:
                 from .hw_import import load
                 model, svg = load(p)
-                self.reset()
                 preview = None
             elif suffix == ".prjpcb":
                 model, preview, svg = self._load_project(p)
@@ -1212,8 +1256,13 @@ class HardwareEngine:
                         pass
                     _OLE_BUDGET.reset(budget_token)
         except RuntimeError:
+            # Reloading the exact same file is allowed to keep the last good
+            # view. Opening a different file leaves the engine empty so a
+            # failed parse cannot present stale data as the new target.
+            restore_same_source()
             raise
         except Exception as e:
+            restore_same_source()
             raise RuntimeError("解析失败：%s" % e)
         self.path = str(p)
         self.kind = model.get("kind", suffix.lstrip("."))

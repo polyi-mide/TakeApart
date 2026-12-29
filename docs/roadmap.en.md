@@ -1,0 +1,51 @@
+# TakeApart roadmap and audit notes
+
+This roadmap follows the real reverse-engineering workflow. The priorities are a closed evidence loop, explainable failures, bounded handling of untrusted inputs, and predictable long-running behavior.
+
+## Already strengthened
+
+- Large firmware scans preserve structural containers such as RKFW/RKAF, FIT, UBI and ext4 when hit limits are reached.
+- Altium OLE streams are checked before reading. A single stream above 128 MiB or a single open above 256 MiB of materialized OLE data is rejected. Multi-page projects still cap the manifest at 64 documents and cumulative document reads at 768 MiB.
+- ext, SquashFS, UBI and JFFS2 extraction use bounded read windows. tar and ZIP extraction enforce central-directory, compression-ratio, output, path and deadline limits and use atomic temporary files.
+- Rootfs correlation scans cap visited files, bytes and wall time, and report truncation and stop reasons.
+- The local resource panel reports the process tree working set and releases idle caches without closing an active static, debug or hardware session.
+- The assistant applies request deadlines, endpoint checks, redaction and bounded context. The assistant still supports a local Ollama OpenAI-compatible endpoint. The separate model-test runner accepts only one-shot local llama.cpp CLI runners and rejects llama-server, Ollama, network and plugin options.
+- Non-upload API bodies are capped at 64 MiB by default, with lower assistant/model-edit limits and a 128 MiB cumulative in-flight body budget. Heavy tasks fail fast with HTTP 429 when their single-task gate is busy.
+- Uploads use 16 GiB per-file and 16.5 GiB shared staging budgets with streaming, `.part` files and atomic replacement.
+- Model metadata rendering is cancellable and chunked. `.rkllm` extension-only recognition remains explicitly low confidence.
+- CI and offline smoke tests cover documentation, model formats, resources, assistant transport, hardware limits, red-team input boundaries and firmware ordering.
+- Non-upload API bodies have a 64 MiB default chunked limit and a 128 MiB process-wide in-flight buffer budget. Assistant, model-edit, firmware and model heavy routes fail fast with 429 when their budget or single-task gate is busy.
+- The direct debug-expression route reuses the assistant side-effect check for assignments, increments, decrements, function calls and function-pointer calls. Batch execution only parallelizes low-peak read-only tools, keeping deep firmware, model and full-chain work serial.
+- MCP services allow at most four concurrent calls and 8 MiB JSON-RPC lines. Environment overrides for model or llama.cpp downloads require HTTPS, the default port and an approved host, with every redirect checked again.
+- The P0 evidence graph now has a bounded RKFW/RKAF/FIT partition index with names, source offsets and lengths. It does not copy a whole update image.
+
+## Next priorities
+
+### P0 Hardware-to-software evidence graph
+
+The first stage is implemented in `takeapart/evidence_graph.py`. Pipeline hops, finding locations and RKFW/RKAF/FIT partition indexes receive bounded graph nodes and edges with stable `evidence_id` values, source paths, addresses, offsets and confidence. `takeapart/reverse_core.py` additionally turns static function and `func_rel` records into bounded function dossiers, call edges, explicit external unknown nodes and reviewable fan-in/fan-out data. The `/api/static/reverse` route and the assistant `reverse_graph` tool reuse that result. `takeapart/cfg_core.py`, `/api/static/cfg` and the assistant `cfg` tool add independent instruction IR, basic blocks, control-flow edges, register summaries and reaching-definition data flow. The four-layer pipeline now connects MMIO functions to CFG blocks and data-flow evidence. The next stage should add more schematic netlist detail and Ghidra function indexes to the same graph.
+
+Each step from a designator or SWD test point to a network, device-tree node, firmware partition and function address should remain independently reviewable. See the [reverse core design](reverse_core.en.md) for algorithm boundaries and implementation provenance.
+
+### P1 Layered firmware view
+
+Keep every hit, while presenting top-level containers, partitions and nested files as a collapsible hierarchy. RKFW/RKAF partitions, FIT nodes and UBI volumes should expose parent offsets, lengths, checksum state and the next scan entry point.
+
+### P1 Assistant evidence and permissions
+
+Assistant answers should continue to include paths, designators, device-tree nodes, addresses or model names. Cloud models should receive summaries by default. Full strings, plaintext credential findings and large decompilations should require explicit approval. Write, remote and SWD operations should leave exportable approval records.
+
+### P1 Runtime reliability
+
+Keep API, assistant, UI and release-cleanup smoke tests self-contained. Track startup, failure, timeout, cleanup and orphan-process counts for Ghidra, GDB, probes, MCP and the local model as CI gates.
+
+### P2 Extension interfaces
+
+Expose stable read-only interfaces for filesystem analysis, chip databases, probe recommendations and report exporters. Plugins should declare input types, resource budgets and evidence outputs without bypassing path checks, approval or local-service boundaries.
+
+## Still requiring real hardware or external validation
+
+- OpenOCD, pyOCD and J-Link need the corresponding probe, driver, target chip and power conditions. Offline probe simulations cover lifecycle and parameter handling only.
+- Encrypted UBIFS validation requires a matching 64-byte master key. The project does not recover or guess keys.
+- Peak memory for Ghidra/JDK, large Altium files and production rootfs images still depends on input scale and should be recorded with representative samples.
+- Cloud model use still requires an explicit provider and key. Network checks reduce common SSRF paths but do not replace organizational egress controls or data-classification approval.

@@ -52,6 +52,14 @@ Offline extraction of raw UBIFS images encrypted with the default fscrypt v2 pol
 
 Follow strings and cross-references in Ghidra to find a function. Read the decompiled code alongside the control-flow graph, then set a breakpoint in GDB. Step through the code to see which registers change and where pointers lead. You can also analyze standalone Windows PE and Linux ELF files.
 
+Static results can also produce a bounded function evidence graph. Each function receives a stable `evidence_id`, call edges retain their reference sites, and unresolved indirect targets remain explicit external/unknown nodes with truncation and fan-in/fan-out metadata. The assistant and full-chain report can therefore reuse the same reviewable reverse evidence instead of presenting a heuristic as a fact.
+
+The `/api/static/cfg` route and the assistant `cfg` tool add a TakeApart-owned bounded instruction decoder. It emits instruction IR, basic blocks, control-flow edges, direct calls, register read/write summaries and reaching-definition data flow from the already-open byte window. The four-layer pipeline continues confirmed MMIO functions into CFG blocks and register-flow evidence. Unsupported architectures, out-of-window targets, indirect branches and unresolved register uses stay explicit as unknown or low-confidence evidence, and the decoder does not call IDA or Ghidra internals. See the [reverse core design](docs/reverse_core.en.md).
+
+You can also run `native_scan` before starting Ghidra. It performs bounded local triage of ELF, PE or a caller-specified raw image, indexes segments, symbols, strings, direct call targets and `/dev` or `/sys` hardware-path leads, then sends function windows to the self-owned CFG decoder. Hardware paths are explicitly `string_literal/inferred` leads. Results distinguish complete, partial and unknown coverage.
+
+For Rockchip update packages, the pipeline reads only RKFW/RKAF/FIT headers and records partition names, offsets and sizes as stable firmware evidence nodes. It does not copy the whole image to build this index.
+
 For Cortex-M, open the **硬件探针 · SWD** (Hardware Probe) panel from the hardware workspace. When TakeApart recognizes a supported STM32 chip, it automatically suggests a target configuration, such as OpenOCD’s `target/stm32f4x.cfg` for STM32F4. Review the settings and connect via OpenOCD, pyOCD or J-Link GDB Server. You’ll need a compatible probe, drivers and the corresponding debug tools.
 
 | Ghidra decompiler | Call graph |
@@ -65,6 +73,7 @@ For Cortex-M, open the **硬件探针 · SWD** (Hardware Probe) panel from the h
 - **Prepare an offline lab.** Python, GDB and other dependencies live in `vendor\`. Include Ghidra and the JDK when building a portable package.
 - **Keep long sessions observable.** The status bar shows the main and child-process working set. The assistant has a total request deadline and cooperative stop, while the resource button clears idle caches without closing an active session.
 - **Keep context reviewable.** Quick overview can use the current target, current workspace or project directory. It previews the file list and sizes first, and limits project discovery to a small set of sibling files instead of recursively scanning the disk.
+- **Reuse reverse workflows.** The assistant includes `reverse_skill_plan`, which turns binary triage, CFG/value flow, call graphs, firmware, dynamic debugging and hardware bridges into bounded offline tool steps without loading external prompt packs.
 
 <details>
 <summary>See the assistant’s quick overview</summary>
@@ -79,6 +88,7 @@ For Cortex-M, open the **硬件探针 · SWD** (Hardware Probe) panel from the h
 
 1. Download `TakeApart-<version>-source-windows-x64.zip` from [Releases](https://github.com/polyi-mide/TakeApart/releases). Extract the entire source and launcher package, then double-click `TakeApart.exe`. From a Git checkout, double-click [start.bat](start.bat).
 2. Open a single file in its workspace, or select **工程** (Project) in the toolbar to associate board files and firmware with the same device.
+3. Open the assistant and use `recon` or `reverse_skill_plan` to establish a local evidence baseline before going deeper in each workspace.
 
 This guide covers the current source tree. Published releases may differ. See [startup troubleshooting](docs/troubleshooting.md#english) or [file an issue](https://github.com/polyi-mide/TakeApart/issues) with sensitive details removed.
 
@@ -97,7 +107,7 @@ The command above creates `dist\TakeApart-portable-<version>.zip`. Omit `-Bundle
 
 > **Safety** · Only analyze authorized targets. Debugging executes target code. Connecting a probe may halt or reset a device. Isolate untrusted samples and review what you can share before using a remote model. See the [threat model and security boundaries](docs/security.md#english).
 
-**Documentation** · [Startup troubleshooting](docs/troubleshooting.md#english) · [Security boundaries](docs/security.md#english) · [Roadmap](docs/roadmap.md) · [CI status](https://github.com/polyi-mide/TakeApart/actions/workflows/ci.yml)
+**Documentation** · [Startup troubleshooting](docs/troubleshooting.md#english) · [Security boundaries](docs/security.md#english) · [Roadmap](docs/roadmap.en.md) · [CI status](https://github.com/polyi-mide/TakeApart/actions/workflows/ci.yml)
 
 ## License and credits
 

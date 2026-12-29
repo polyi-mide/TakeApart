@@ -8,6 +8,7 @@ import math
 import os
 import re
 import struct
+import time
 
 from pathlib import Path
 
@@ -23,11 +24,15 @@ _AI_MODEL_SUFFIX = {
 }
 
 MAX_FILES = 8000
+# Metadata is an auxiliary index, so keep its JSON parse peak small even when
+# the rootfs itself is large or the file was supplied by an untrusted sample.
+MAX_META_BYTES = 8 * 1024 * 1024
 MAX_ELF_LIST = 400
 MAX_FINDINGS = 120
 MAX_CREDS = 30
 ELF_READ = 8 * 1024 * 1024
 TEXT_READ = 1024 * 1024
+MAX_HEALTH_SECONDS = 30.0
 
 _MACHINE = {
     3: "x86", 6: "x86", 8: "MIPS", 20: "PowerPC", 21: "PowerPC64", 40: "ARM",
@@ -266,6 +271,7 @@ def analyze_rootfs(root: str, reveal: bool = False):
     total_bytes = 0
     truncated = False
     limit_hit = False
+    deadline = time.monotonic() + MAX_HEALTH_SECONDS
 
     # 解包器写入的权限/链接元数据；老版本只写 _symlinks.json，做兼容回退
     meta = {}
@@ -273,8 +279,9 @@ def analyze_rootfs(root: str, reveal: bool = False):
     meta_links = {}
     try:
         meta_path = p / "_takeapart_meta.json"
-        if meta_path.is_file():
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta_path.is_file() and meta_path.stat().st_size <= MAX_META_BYTES:
+            with meta_path.open("rb") as mf:
+                meta = json.loads(mf.read(MAX_META_BYTES + 1).decode("utf-8", "replace"))
             meta_files = meta.get("files") or {}
             meta_links = meta.get("symlinks") or {}
     except Exception:
@@ -283,7 +290,10 @@ def analyze_rootfs(root: str, reveal: bool = False):
         meta_links = {}
     if not meta_links:
         try:
-            old_links = json.loads((p / "_symlinks.json").read_text(encoding="utf-8"))
+            old_path = p / "_symlinks.json"
+            if old_path.stat().st_size > MAX_META_BYTES:
+                raise ValueError("symlink metadata too large")
+            old_links = json.loads(old_path.read_text(encoding="utf-8"))
             if isinstance(old_links, dict):
                 meta_links = {str(k): {"target": str(v)} for k, v in old_links.items()}
         except Exception:
@@ -291,10 +301,17 @@ def analyze_rootfs(root: str, reveal: bool = False):
 
     for dirpath, dirnames, filenames in os.walk(p, topdown=True, followlinks=False,
                                                 onerror=lambda e: None):
-        if limit_hit:
+        if limit_hit or time.monotonic() >= deadline:
+            truncated = True
+            limit_hit = True
             break
         dirnames[:] = sorted(d for d in dirnames if d not in ("proc", "sys"))
         for fn in sorted(filenames):
+            if time.monotonic() >= deadline:
+                truncated = True
+                limit_hit = True
+                dirnames.clear()
+                break
             if fn in ("_takeapart_meta.json", "_symlinks.json"):
                 continue
             if total_files >= MAX_FILES:
@@ -342,6 +359,10 @@ def analyze_rootfs(root: str, reveal: bool = False):
                         data = None
             except OSError:
                 continue
+            if time.monotonic() >= deadline:
+                truncated = True
+                limit_hit = True
+                break
 
             if data and data[:4] == b"\x7fELF":
                 info = _elf_info(data)
@@ -458,6 +479,9 @@ def analyze_rootfs(root: str, reveal: bool = False):
     suid = []
     sgid = []
     for rel, info in sorted(meta_files.items()):
+        if time.monotonic() >= deadline:
+            truncated = True
+            break
         if not isinstance(info, dict):
             continue
         mode = info.get("mode")
@@ -480,6 +504,9 @@ def analyze_rootfs(root: str, reveal: bool = False):
     # 符号链接：BusyBox 常用 applet 链接（telnetd/ftpd 等）是体检线索
     busybox_links = []
     for rel, info in sorted(meta_links.items()):
+        if time.monotonic() >= deadline:
+            truncated = True
+            break
         target = info.get("target") if isinstance(info, dict) else info
         target = str(target or "")
         rel = str(rel).lstrip("/").replace("\\", "/")

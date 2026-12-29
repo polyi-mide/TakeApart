@@ -12,6 +12,35 @@ from . import lifecycle
 from .emulator import _port_free, elf_info
 
 
+def _listener_pids(port):
+    """Return local TCP listener PIDs for a port when the platform exposes them."""
+    try:
+        import psutil
+        out = set()
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == int(port):
+                if conn.pid:
+                    out.add(int(conn.pid))
+        return out
+    except Exception:
+        pass
+    try:
+        if os.name == "nt":
+            raw = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True,
+                                 text=True, encoding="ascii", errors="ignore", timeout=2).stdout
+            wanted = {f"127.0.0.1:{int(port)}", f"0.0.0.0:{int(port)}", f"[::]:{int(port)}"}
+            out = set()
+            for line in raw.splitlines():
+                cols = line.split()
+                if len(cols) >= 5 and cols[0].upper() == "TCP" and cols[3].upper() == "LISTENING":
+                    if cols[1] in wanted and cols[-1].isdigit():
+                        out.add(int(cols[-1]))
+            return out
+    except Exception:
+        pass
+    return set()
+
+
 def detect():
     tools = {}
     # Never resolve a server from a board/project folder via an implicit cwd search.
@@ -173,8 +202,15 @@ class Probe:
                 self.proc = subprocess.Popen([server, *argv], cwd=str(Path(server).parent),
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, encoding="utf-8", errors="replace",
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    start_new_session=(os.name != "nt"))
                 lifecycle.track(self.proc)
+                owned_pids = {int(self.proc.pid)}
+                try:
+                    import psutil
+                    owned_pids.update(int(p.pid) for p in psutil.Process(self.proc.pid).children(recursive=True))
+                except Exception:
+                    pass
                 reader = threading.Thread(target=self._read, args=(self.proc, self.log), daemon=True)
                 reader.start()
                 threading.Thread(target=self._watch, args=(done, cancel, self.proc, gdb),
@@ -188,6 +224,9 @@ class Probe:
                         raise RuntimeError("探针服务启动超时，请检查接线、供电和目标型号")
                     if cancel.wait(0.1):
                         raise RuntimeError("连接已取消")
+                owners = _listener_pids(req.port)
+                if owners and not (owners & owned_pids):
+                    raise RuntimeError("GDB 端口被其他进程抢占，已拒绝连接以避免接入错误服务")
                 if self.proc.poll() is not None:
                     raise RuntimeError("探针服务已退出")
                 started = True

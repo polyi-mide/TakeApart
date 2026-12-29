@@ -52,6 +52,14 @@ TakeApart 是一款中文 Windows 桌面工具。用一个设备工程管理板�
 
 用 Ghidra 从字符串和交叉引用定位函数，结合反编译结果和控制流图读懂分支。切到 GDB，设断点、单步执行，直接查看哪些寄存器变了、指针指向哪里。也可以单独分析 Windows PE 和 Linux ELF。
 
+静态分析结果可以进一步生成有界的函数证据图。每个函数得到稳定 `evidence_id`，调用边保留来源地址，无法解析的间接目标保留为 external/unknown 节点，并返回截断状态和入出度。这样助手和全链路报告可以复用同一份可复核的逆向证据，而不会把启发式推断当成确定事实。
+
+在此基础上，`/api/static/cfg` 和助手的 `cfg` 工具使用本项目自研的有界指令解码器生成 IR、基本块、控制流边、直接调用、寄存器读写摘要和 reaching-definition 数据流。四层流水线会把已确认的 MMIO 函数继续连接到 CFG 基本块和寄存器数据流证据。解码器只接收已经打开的字节窗口，不调用 IDA 或 Ghidra 的内部实现，对不支持的架构、越界目标、间接跳转和未解析寄存器使用明确标注未知或低置信度。详见[逆向核心设计](docs/reverse_core.md)。
+
+无需启动 Ghidra 也可以用 `native_scan` 对当前目标做本地初筛。它在有界窗口内解析 ELF、PE 或指定架构的裸镜像，索引段、符号、字符串、直接调用目标和 `/dev`、`/sys` 硬件路径线索，再把函数窗口交给自研 CFG。硬件路径只作为 `string_literal/inferred` 线索，结果明确区分 complete、partial 和 unknown。
+
+对 Rockchip 升级包，流水线会只读索引 RKFW/RKAF/FIT 分区的名称、偏移和大小，把分区作为固件证据图中的稳定节点。它不会为了建立索引而复制整张镜像。
+
 调试 Cortex-M 时，可从硬件页打开 **硬件探针 · SWD** 面板。识别到支持的 STM32 型号后，面板会自动推荐探针目标配置，例如为 STM32F4 推荐 OpenOCD 的 `target/stm32f4x.cfg`。确认配置后，通过 OpenOCD、pyOCD 或 J-Link GDB Server 连接目标板。真机调试需要兼容的探针、驱动和对应的调试工具。
 
 | Ghidra 反编译 | 函数调用关系 |
@@ -65,6 +73,7 @@ TakeApart 是一款中文 Windows 桌面工具。用一个设备工程管理板�
 - **按需分发**。Python、GDB 等运行环境放在项目的 `vendor\` 目录。可把 Ghidra 和 JDK 一起打进便携包，方便在离线实验室部署。
 - **可控地长期运行**。状态栏显示主进程与子进程工作集，助手支持单次请求总超时和停止，点击资源胶囊只清理空闲缓存，不会关闭当前分析会话。
 - **上下文可核对**。快速剖析可选择当前目标、当前工作区或项目目录，先预览文件清单与大小，再生成报告；项目目录只读取有限同级文件，不递归扫描整块磁盘。
+- **逆向工作流可复用**。助手内置 `reverse_skill_plan`，会把二进制初筛、CFG/值流、调用图、固件、动态调试和软硬桥接整理成离线工具步骤，不加载外部提示词包。
 
 <details>
 <summary>查看分析助手的「快速剖析」界面</summary>
@@ -79,6 +88,7 @@ TakeApart 是一款中文 Windows 桌面工具。用一个设备工程管理板�
 
 1. 从 [Releases](https://github.com/polyi-mide/TakeApart/releases) 下载源码与启动器压缩包 `TakeApart-<版本>-source-windows-x64.zip`，完整解压后双击 `TakeApart.exe`。从 Git 仓库启动可直接双击 [start.bat](start.bat)。
 2. 只有一个文件时，直接在对应工作区打开。有板图和固件时，点顶栏 **工程**，把它们关联到同一台设备。
+3. 打开分析助手后，先用 `recon` 或 `reverse_skill_plan` 建立本地证据基线，再按工作区逐步深入。
 
 本文介绍当前源码，已发布版本的功能可能有所不同。遇到问题可先看[启动排错](docs/troubleshooting.md)，也可[提交 Issue](https://github.com/polyi-mide/TakeApart/issues)。请隐去敏感信息。
 

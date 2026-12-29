@@ -1,6 +1,7 @@
 """Parent-side manager for the Ghidra static-analysis worker process."""
 
 import json
+import math
 import os
 import re
 import shutil
@@ -32,11 +33,16 @@ def engine_hint() -> str:
 
 
 # ---------------- JVM 堆策略 ----------------
-# 按物理内存与文件大小自动选 -Xmx（上限 min(物理内存 50%, 8 GB)）；
+# 按物理内存与文件大小自动选 -Xmx，避免一个小样本突然申请整机大半内存；
 # 自动分析仍 OOM 时由父进程重启 worker、放大堆后重试。
-MIN_HEAP_BYTES = 2 * 1024 ** 3
-MAX_HEAP_BYTES = 8 * 1024 ** 3
+MIN_HEAP_BYTES = 1536 * 1024 ** 2
+MAX_HEAP_BYTES = 4 * 1024 ** 3
 MAX_OOM_RETRIES = 2
+MAX_IPC_RESPONSE_BYTES = 128 * 1024 * 1024
+# Bound a hostile or malformed sample's reservation of the sole Ghidra
+# worker.  The UI can still cancel an active job through lifecycle controls.
+MAX_OPEN_SECONDS = 300
+MAX_DECOMPILE_SECONDS = 180
 _HEAP_ALIGN = 256 * 1024 ** 2
 
 
@@ -88,7 +94,26 @@ def parse_heap(text):
         return 0
     unit = (m.group(2) or "").lower()
     mult = {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4}[unit]
-    return int(float(m.group(1)) * mult)
+    try:
+        value = float(m.group(1)) * mult
+        if not math.isfinite(value) or value <= 0:
+            return 0
+        return int(value)
+    except (OverflowError, ValueError):
+        return 0
+
+
+def _ram_value(value):
+    """Coerce optional RAM overrides without letting NaN/Inf poison heap math."""
+    if value is None:
+        return total_ram_bytes()
+    try:
+        number = float(value)
+        if not math.isfinite(number) or number <= 0:
+            return total_ram_bytes()
+        return min(int(number), 1 << 60)
+    except (TypeError, ValueError, OverflowError):
+        return total_ram_bytes()
 
 
 def fmt_heap(n):
@@ -101,24 +126,31 @@ def fmt_heap(n):
 
 
 def heap_cap(ram=None):
-    ram = int(ram or total_ram_bytes())
-    return max(1024 ** 3, min(int(ram * 0.5), MAX_HEAP_BYTES))
+    ram = _ram_value(ram)
+    return max(1024 ** 3, min(int(ram * 0.30), MAX_HEAP_BYTES))
 
 
 def pick_heap(file_size=0, boost=0, ram=None, env_value=None):
-    """选 JVM 最大堆：小文件默认 max(2 GB, 25% 物理内存) 且不超过 4 GB，
-    >16 MB 的大文件放宽到 max(4 GB, 40% 物理内存)；上限 min(50% 物理内存, 8 GB)。
-    boost 为 OOM 重试次数，每次 ×1.5。"""
-    ram = int(ram or total_ram_bytes())
+    """选 JVM 最大堆：按物理内存给出 1.5–2.5 GB 的基线。
+    大于 16 MiB 的样本只提高到最多 3 GB，OOM 重试仍受 30% RAM / 4 GB 上限约束。"""
+    ram = _ram_value(ram)
     cap = heap_cap(ram)
     start = parse_heap(env_value) if env_value else 0
+    try:
+        sample_size = max(0, int(file_size or 0))
+    except (TypeError, ValueError, OverflowError):
+        sample_size = 0
     if start <= 0:
-        if file_size and int(file_size) > 16 * 1024 ** 2:
-            start = max(4 * 1024 ** 3, int(ram * 0.4))
+        if sample_size > 16 * 1024 ** 2:
+            start = min(3 * 1024 ** 3, max(2 * 1024 ** 3, int(ram * 0.20)))
         else:
-            start = min(max(MIN_HEAP_BYTES, int(ram * 0.25)), 4 * 1024 ** 3)
+            start = min(max(MIN_HEAP_BYTES, int(ram * 0.15)), 2560 * 1024 ** 2)
     heap = min(start, cap)
-    for _ in range(max(0, int(boost))):
+    try:
+        retry_count = max(0, min(int(boost), 32))
+    except (TypeError, ValueError, OverflowError):
+        retry_count = 0
+    for _ in range(retry_count):
         heap = min(cap, int(heap * 1.5))
     heap = max(1024 ** 2, (heap // _HEAP_ALIGN) * _HEAP_ALIGN)
     return fmt_heap(heap)
@@ -223,6 +255,10 @@ class StaticEngine:
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 cwd=str(root), env=self._env(root),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                # On POSIX this gives the worker its own process group so a
+                # forced close cannot leave Ghidra/JVM descendants behind.
+                # Windows uses the existing lifecycle tree-kill path.
+                start_new_session=(os.name != "nt"),
             )
         except Exception:
             listener.close()
@@ -351,7 +387,12 @@ class StaticEngine:
         with self._lock:
             self._ensure()
             if timeout is None:
-                timeout = 900 if cmd in ("open", "decompile_all") else 120
+                if cmd == "open":
+                    timeout = MAX_OPEN_SECONDS
+                elif cmd == "decompile_all":
+                    timeout = MAX_DECOMPILE_SECONDS
+                else:
+                    timeout = 120
             # Use one high-resolution clock throughout. On Windows before Python
             # 3.13 monotonic() can miss a late reply within a 15.6 ms tick.
             deadline = time.perf_counter() + timeout
@@ -403,7 +444,7 @@ class StaticEngine:
                 raise socket.timeout()
             conn.settimeout(remaining)
             conn.sendall(payload)
-            line = self._read_reply(stream, conn, deadline)
+            line = self._read_reply(stream, conn, deadline, limit=MAX_IPC_RESPONSE_BYTES)
         except socket.timeout as exc:
             error = f"静态分析 {cmd} 超时（{timeout:g} 秒），已停止 worker，请重新打开目标"
             self._kill(error)

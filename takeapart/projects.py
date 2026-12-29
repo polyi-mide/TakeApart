@@ -7,6 +7,7 @@
 import json
 import os
 import re
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -73,9 +74,23 @@ class ProjectStore:
 
     def _write(self, pid, doc):
         path = self._file(pid)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, path)
+        payload = json.dumps(doc, ensure_ascii=False, indent=1).encode("utf-8")
+        if len(payload) > MAX_FILE_BYTES:
+            raise RuntimeError("工程内容超过安全上限")
+        fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(self.root))
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
         return doc
 
     def list(self):

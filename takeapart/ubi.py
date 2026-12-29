@@ -7,6 +7,10 @@ from .rootfs import image_budget
 
 LAYOUT = 0x7fffefff
 ERASED = b"\xff" * 65536
+MAX_PEB_COUNT = 262144
+MAX_VOLUME_COUNT = 128
+MAX_LOGICAL_BLOCKS = 262144
+MAX_IMAGE_BYTES = 16 * 1024 ** 3
 
 
 def crc_ok(record):
@@ -46,10 +50,11 @@ def table(v, pos, width):
     return records or None
 
 
-def unpack(v, folder, writer):
+def _collect_volumes(v, budget):
+    """Validate UBI metadata and return volume mappings without writing files."""
     step, vid, start, seq = geometry(v)
     width = step - start
-    check(v.length // step <= 262144, "UBI 擦除块数量超限")
+    check(v.length // step <= MAX_PEB_COUNT, "UBI 擦除块数量超限")
     chosen, layouts = {}, []
     for base in range(0, v.length, step):
         if v.length - base < 64:
@@ -92,18 +97,18 @@ def unpack(v, folder, writer):
         chosen[key] = (sq, kind, used, pad, pos, n)
     check(layouts and chosen, "UBI 卷表或数据缺失")
     records = max(layouts, key=lambda x: x[0])[1]
-    budget = image_budget(folder)
-    images = []
     volumes = {}
     for (vol, num), entry in chosen.items():
         if vol in records:
             volumes.setdefault(vol, {})[num] = entry
     check(volumes, "UBI 无有效用户卷")
+    check(len(volumes) <= MAX_VOLUME_COUNT, "UBI 用户卷数量超限")
+    result = []
     for vol, mapping in sorted(volumes.items()):
         reserved, pad, kind, label = records[vol]
         count = max(mapping) + 1
         span = width - pad
-        check(count <= min(reserved, 262144), "UBI 逻辑块序号越界")
+        check(count <= min(reserved, MAX_LOGICAL_BLOCKS), "UBI 逻辑块序号越界")
         for num, (_, typ, used, padding, _, n) in mapping.items():
             check(typ == kind and pad == padding and
                   (kind == 1 or (used == count and (num == count-1 or n == span))),
@@ -113,6 +118,41 @@ def unpack(v, folder, writer):
         budget -= size
         check(budget >= 0, "UBI 卷超过 16 GiB 或可用磁盘空间")
         ubifs = 0 in mapping and v.read(mapping[0][4], 4) == b"\x31\x18\x10\x06"
+        result.append({
+            "volume": vol,
+            "label": label[:127],
+            "offset": min(entry[4] for entry in mapping.values()),
+            "size": size,
+            "holes": count - len(mapping),
+            "ubifs": bool(ubifs),
+            "kind": kind,
+            "count": count,
+            "span": span,
+            "pad": pad,
+            "mapping": mapping,
+        })
+    return result
+
+
+def inspect(v):
+    """Return bounded UBI volume metadata without extracting any bytes."""
+    return [
+        {key: item[key] for key in ("volume", "label", "offset", "size", "holes", "ubifs", "kind", "count")}
+        for item in _collect_volumes(v, MAX_IMAGE_BYTES)
+    ]
+
+
+def unpack(v, folder, writer):
+    volumes = _collect_volumes(v, image_budget(folder))
+    images = []
+    for item in volumes:
+        vol = item["volume"]
+        label = item["label"]
+        kind = item["kind"]
+        count = item["count"]
+        span = item["span"]
+        mapping = item["mapping"]
+        ubifs = item["ubifs"]
         name = writer._rel("", f"{vol}-{label}" + (".ubifs" if ubifs else ".img"))
         check(name, "UBI 卷名无效")
         with (folder / name).open("xb") as out:
@@ -123,5 +163,5 @@ def unpack(v, folder, writer):
                 else:
                     for j in range(0, span, len(ERASED)):
                         out.write(ERASED[:min(len(ERASED), span-j)])
-        images.append(dict(name=name, size=size, volume=vol, holes=count-len(mapping)))
+        images.append(dict(name=name, size=item["size"], volume=vol, holes=item["holes"]))
     return images

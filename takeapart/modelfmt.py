@@ -27,6 +27,14 @@ MAX_FINDINGS = 200
 MAX_EVENTS = 300
 MAX_GLOBALS = 300
 MAX_STORAGES = 5000
+MAX_ZIP_MEMBERS = 100_000
+MAX_ZIP_CENTRAL_BYTES = 64 * 1024 * 1024
+MAX_EXT_OPS = 50
+MAX_GGUF_HEADERS = 20_000
+MAX_GGUF_ARRAY_ITEMS = 200_000
+MAX_SAFETENSORS_HEADER_BYTES = 32 * 1024 * 1024
+MAX_PICKLE_ARG_BYTES = 16 * 1024 * 1024
+MAX_PICKLE_FILE_BYTES = 64 * 1024 * 1024
 
 _FORMAT_LABELS = {
     "gguf": "GGUF 模型（llama.cpp）",
@@ -192,8 +200,29 @@ def _read_head(path, n=65536):
         return f.read(n)
 
 
+def _preflight_zip(path, max_members=MAX_ZIP_MEMBERS):
+    size = Path(path).stat().st_size
+    tail_len = min(size, 65_557)
+    with open(path, "rb") as f:
+        f.seek(size - tail_len)
+        tail = f.read(tail_len)
+    pos = tail.rfind(b"PK\x05\x06")
+    if pos < 0 or len(tail) - pos < 22:
+        raise ValueError("ZIP 缺少有效的结束目录")
+    members = int.from_bytes(tail[pos + 10:pos + 12], "little")
+    central_size = int.from_bytes(tail[pos + 12:pos + 16], "little")
+    central_offset = int.from_bytes(tail[pos + 16:pos + 20], "little")
+    if members == 0xffff or central_size == 0xffffffff or central_offset == 0xffffffff:
+        raise ValueError("暂不支持超大 ZIP64 中央目录")
+    if members > max_members or central_size > MAX_ZIP_CENTRAL_BYTES:
+        raise ValueError("ZIP 中央目录超过安全上限")
+    if central_offset + central_size > size:
+        raise ValueError("ZIP 中央目录越界")
+
+
 def _zip_kind(p):
     try:
+        _preflight_zip(p)
         with zipfile.ZipFile(p) as zf:
             names = zf.namelist()
     except Exception:
@@ -378,7 +407,7 @@ def _gguf_read_value(cur, vtype, depth=0):
             raise ValueError("不支持嵌套数组")
         etype = cur.u32()
         count = cur.u64()
-        if count > 50_000_000:
+        if count > MAX_GGUF_ARRAY_ITEMS:
             raise ValueError(f"数组长度异常: {count}")
         samples = []
         for i in range(count):
@@ -423,7 +452,7 @@ def _analyze_gguf(p: Path):
             notes.append(f"GGUF 版本 {version} 不在已知范围（2/3），按 v3 结构尝试解析")
         tensor_count = cur.u64()
         kv_count = cur.u64()
-        if kv_count > 2_000_000 or tensor_count > 2_000_000:
+        if kv_count > MAX_GGUF_HEADERS or tensor_count > MAX_GGUF_HEADERS:
             raise ValueError("头部的 KV / 张量数量异常")
         for _ in range(kv_count):
             key = cur.s(1 * 1024 * 1024)
@@ -532,7 +561,7 @@ def _analyze_safetensors(p: Path):
         if len(prefix) < 8:
             raise ValueError("文件过短")
         hlen = struct.unpack("<Q", prefix[:8])[0]
-        if not _looks_like_safetensors(prefix, size):
+        if hlen > MAX_SAFETENSORS_HEADER_BYTES or not _looks_like_safetensors(prefix, size):
             raise ValueError(f"头部长度异常: {hlen}")
         f.seek(8)
         raw = f.read(hlen)
@@ -921,7 +950,30 @@ def _classify(name):
     return "external"
 
 
-def _audit_pickle(fp, max_ops=2_000_000):
+class _PickleGuardedReader:
+    """Prevent pickletools from materializing a declared multi-gigabyte arg."""
+    def __init__(self, raw):
+        self.raw = raw
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            size = MAX_PICKLE_ARG_BYTES
+        if size > MAX_PICKLE_ARG_BYTES:
+            raise ValueError("pickle 单个 bytes/string 参数超过 16 MiB，已拒绝审计")
+        return self.raw.read(size)
+
+    def readline(self, size=-1):
+        if size is None or size < 0:
+            size = MAX_PICKLE_ARG_BYTES
+        if size > MAX_PICKLE_ARG_BYTES:
+            raise ValueError("pickle 单行超过安全上限，已拒绝审计")
+        return self.raw.readline(size)
+
+    def __getattr__(self, name):
+        return getattr(self.raw, name)
+
+
+def _audit_pickle(fp, max_ops=500_000):
     stack = []
     memo = {}
     calls = []
@@ -968,7 +1020,7 @@ def _audit_pickle(fp, max_ops=2_000_000):
             events.append({"pos": pos, "op": "GLOBAL", "detail": name})
 
     try:
-        for op, arg, pos in pickletools.genops(fp):
+        for op, arg, pos in pickletools.genops(_PickleGuardedReader(fp)):
             ops += 1
             if ops > max_ops:
                 truncated = True
@@ -1024,14 +1076,16 @@ def _audit_pickle(fp, max_ops=2_000_000):
                         args = pop()
                         cls = pop()
                         cname = cls.desc if isinstance(cls, _Obj) else "?"
-                        events.append({"pos": pos, "op": n, "detail": cname})
+                        if len(events) < MAX_EVENTS:
+                            events.append({"pos": pos, "op": n, "detail": cname})
                         push(_Obj(f"new<{cname}>"))
                     elif n == "NEWOBJ_EX":
                         pop()
                         pop()
                         cls = pop()
                         cname = cls.desc if isinstance(cls, _Obj) else "?"
-                        events.append({"pos": pos, "op": n, "detail": cname})
+                        if len(events) < MAX_EVENTS:
+                            events.append({"pos": pos, "op": n, "detail": cname})
                         push(_Obj(f"new<{cname}>"))
                     else:
                         pop_to_mark()
@@ -1080,8 +1134,10 @@ def _audit_pickle(fp, max_ops=2_000_000):
                     if stack:
                         push(stack[-1])
                 elif n in ("EXT1", "EXT2", "EXT4"):
-                    ext_ops.append({"pos": pos, "op": n, "detail": str(arg)})
-                    events.append({"pos": pos, "op": n, "detail": f"copyreg 扩展 {arg}"})
+                    if len(ext_ops) < MAX_EXT_OPS:
+                        ext_ops.append({"pos": pos, "op": n, "detail": str(arg)})
+                    if len(events) < MAX_EVENTS:
+                        events.append({"pos": pos, "op": n, "detail": f"copyreg 扩展 {arg}"})
                     push(_Obj("ext"))
                 elif n == "READONLY_BUFFER":
                     pass
@@ -1139,6 +1195,8 @@ def _pickle_findings(audit, where=""):
 
 
 def _analyze_pickle(p: Path):
+    if p.stat().st_size > MAX_PICKLE_FILE_BYTES:
+        raise ValueError("pickle 文件超过 64 MiB，已拒绝直接审计")
     with open(p, "rb") as fp:
         audit = _audit_pickle(fp)
     findings = _pickle_findings(audit)
@@ -1161,6 +1219,7 @@ def _analyze_torch_zip(p: Path):
     size = p.stat().st_size
     findings = []
     notes = []
+    _preflight_zip(p)
     with zipfile.ZipFile(p) as zf:
         infos = zf.infolist()
         members = [{"name": i.filename, "size": i.file_size, "packed": i.compress_size}
@@ -1170,12 +1229,18 @@ def _analyze_torch_zip(p: Path):
         version = ""
         if "version" in names:
             try:
-                version = zf.read("version", 64).decode("utf-8", "replace").strip()
+                with zf.open("version") as version_fp:
+                    version = version_fp.read(64).decode("utf-8", "replace").strip()
             except Exception:
                 pass
         audits = []
         for name in pickles[:6]:
             try:
+                info = zf.getinfo(name)
+                if info.file_size > MAX_PICKLE_FILE_BYTES:
+                    findings.append({"level": "warn", "title": f"无法审计 {name}",
+                                     "detail": "pickle 成员超过 64 MiB，已拒绝读取以避免内存峰值"})
+                    continue
                 with zf.open(name) as fp:
                     audits.append((name, _audit_pickle(fp)))
             except Exception as e:
@@ -1610,6 +1675,7 @@ def _npy_header_from_bytes(blob):
 def _analyze_npz(p: Path, size: int):
     rows = []
     findings = []
+    _preflight_zip(p)
     with zipfile.ZipFile(p) as zf:
         infos = [i for i in zf.infolist() if i.filename.lower().endswith(".npy")]
         for i in infos[:MAX_TENSOR_ROWS]:
@@ -1767,6 +1833,8 @@ def _analyze_ggml_legacy(p: Path, size: int):
 
 _GGUF_EDIT_TYPES = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12}
 _COPY_CHUNK = 4 << 20
+MAX_BYTE_PATCHES = 4096
+MAX_BYTE_PATCH_BYTES = 16 * 1024 * 1024
 
 
 def _write_gguf_str(buf, s):
@@ -1814,7 +1882,7 @@ def _gguf_scan(f, size):
     version = cur.u32()
     tensor_count = cur.u64()
     kv_count = cur.u64()
-    if kv_count > 2_000_000 or tensor_count > 2_000_000:
+    if kv_count > MAX_GGUF_HEADERS or tensor_count > MAX_GGUF_HEADERS:
         raise ValueError("头部的 KV / 张量数量异常")
     kvs = []
     for _ in range(kv_count):
@@ -2072,19 +2140,30 @@ def byte_patch(src, dst, patches):
     src, dst = Path(src), Path(dst)
     size = src.stat().st_size
     items = []
-    for p in patches or []:
+    patch_list = patches or []
+    if len(patch_list) > MAX_BYTE_PATCHES:
+        raise ValueError(f"补丁条目超过 {MAX_BYTE_PATCHES} 项上限")
+    total_bytes = 0
+    for p in patch_list:
         if not isinstance(p, dict):
             raise ValueError("补丁项格式异常")
         off = _parse_patch_offset(p.get("offset"))
         h = str(p.get("hex") or "").replace(" ", "").replace("\n", "").replace("\t", "")
         if h.lower().startswith("0x"):
             h = h[2:]
+        if len(h) > MAX_BYTE_PATCH_BYTES * 2 + 64:
+            raise ValueError("单条补丁超过 16 MiB 上限")
+        if total_bytes + len(h) // 2 > MAX_BYTE_PATCH_BYTES:
+            raise ValueError("补丁总字节数超过 16 MiB 上限")
         try:
             data = bytes.fromhex(h)
         except ValueError:
             raise ValueError(f"补丁十六进制不合法: {h[:40]}")
         if not data:
             continue
+        total_bytes += len(data)
+        if total_bytes > MAX_BYTE_PATCH_BYTES:
+            raise ValueError(f"补丁总字节数超过 {MAX_BYTE_PATCH_BYTES // (1024 * 1024)} MiB 上限")
         if off < 0 or off + len(data) > size:
             raise ValueError(f"补丁越界: 0x{off:x} + {len(data)} > 文件 {size} 字节")
         items.append((off, data))

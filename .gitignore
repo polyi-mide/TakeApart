@@ -10,6 +10,11 @@ __pycache__/
 .screenshots/
 tests/_work/
 
+# 临时本地四层 Demo，不得进入公开仓库
+examples/demo-iot-board/
+tests/smoke_demo.py
+tests/smoke_demo_project.py
+
 # 本地构建产物：启动器由 init.ps1 / build.ps1 用 Windows 自带 .NET Framework 编译器
 # 从 launcher/TakeApart.cs 编译，仓库不收录（发布包走 GitHub Releases；samples/*.exe 是刻意保留的测试夹具）
 /TakeApart.exe

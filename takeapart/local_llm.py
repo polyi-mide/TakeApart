@@ -21,6 +21,7 @@ import zipfile
 from pathlib import Path
 from urllib import error as urlerror
 from urllib import request as urlrequest
+from urllib.parse import urlsplit
 
 from . import lifecycle
 
@@ -32,6 +33,72 @@ MODEL_MAGIC = b"GGUF"
 MODEL_SIZE = 491400032
 MODEL_SHA256 = "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
 UA = "TakeApart/1.0 (+local-llm)"
+DOWNLOAD_TOTAL_SECONDS = 30 * 60
+MAX_SERVER_ZIP_BYTES = 2 * 1024 ** 3
+MAX_LLM_ZIP_FILES = 4096
+MAX_LLM_ZIP_OUTPUT_BYTES = 2 * 1024 ** 3
+MAX_LLM_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_LLM_METADATA_BYTES = 4 * 1024 * 1024
+MAX_ZIP_CENTRAL_BYTES = 64 * 1024 * 1024
+MAX_LLM_LOG_BYTES = 16 * 1024 * 1024
+_LLM_DOWNLOAD_HOSTS = frozenset({
+    # Model sources and the mirrors used by the bundled defaults.
+    "modelscope.cn", "www.modelscope.cn",
+    "huggingface.co", "www.huggingface.co", "hf-mirror.com",
+    # llama.cpp release API/assets and the two configured mirrors.
+    "api.github.com", "github.com", "www.github.com",
+    "ghproxy.net", "gh-proxy.com",
+    "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+})
+
+
+class _PrepareCancelled(RuntimeError):
+    """Internal cancellation marker for the background download job."""
+
+
+def _validate_download_override(value, label="本地模型下载地址"):
+    """Validate an environment-provided download URL before opening it.
+
+    The normal source list above is part of the application and remains
+    unchanged.  Environment overrides are user-controlled process input, so
+    they must stay on HTTPS and on an explicitly recognised model/release
+    host.  Credentials and custom ports are rejected to avoid leaking secrets
+    or turning the downloader into a local-network fetch primitive.
+    """
+    raw = str(value or "").strip()
+    try:
+        parts = urlsplit(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{label} URL 无效") from exc
+    host = (parts.hostname or "").rstrip(".").lower()
+    if parts.scheme.lower() != "https" or not host:
+        raise RuntimeError(f"{label}必须使用 HTTPS URL")
+    if parts.username or parts.password:
+        raise RuntimeError(f"{label}不能包含用户名或密码")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise RuntimeError(f"{label}端口无效") from exc
+    if port not in (None, 443):
+        raise RuntimeError(f"{label}只允许 HTTPS 默认端口")
+    if host not in _LLM_DOWNLOAD_HOSTS:
+        raise RuntimeError(f"{label}主机不在官方/镜像允许列表中：{host}")
+    return raw
+
+
+class _StrictDownloadRedirectHandler(urlrequest.HTTPRedirectHandler):
+    """Re-validate every redirect for an environment-provided URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_download_override(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_download(req, timeout, strict_hosts=False):
+    if strict_hosts:
+        opener = urlrequest.build_opener(_StrictDownloadRedirectHandler())
+        return opener.open(req, timeout=timeout)
+    return urlrequest.urlopen(req, timeout=timeout)
 
 MODEL_URLS = [
     "https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/master/" + MODEL_NAME,
@@ -52,6 +119,35 @@ def _free_port():
         s.close()
 
 
+def _listener_pids(port):
+    """Return listener PIDs, or ``None`` when ownership cannot be proven."""
+    try:
+        import psutil
+        out = set()
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == int(port):
+                if conn.pid:
+                    out.add(int(conn.pid))
+        return out
+    except Exception:
+        pass
+    try:
+        if os.name == "nt":
+            raw = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True,
+                                 text=True, encoding="ascii", errors="ignore", timeout=2).stdout
+            wanted = {f"127.0.0.1:{int(port)}", f"0.0.0.0:{int(port)}", f"[::]:{int(port)}"}
+            out = set()
+            for line in raw.splitlines():
+                cols = line.split()
+                if len(cols) >= 5 and cols[0].upper() == "TCP" and cols[3].upper() == "LISTENING":
+                    if cols[1] in wanted and cols[-1].isdigit():
+                        out.add(int(cols[-1]))
+            return out
+    except Exception:
+        pass
+    return None
+
+
 def _log_tail(path, limit=1200):
     try:
         with open(path, "rb") as f:
@@ -64,12 +160,70 @@ def _log_tail(path, limit=1200):
     return data.decode("utf-8", "replace").strip()
 
 
+def _read_metadata(resp):
+    raw = _read_response_limited(
+        resp, time.monotonic() + 20, MAX_LLM_METADATA_BYTES)
+    return raw.decode("utf-8", "replace")
+
+
+def _read_response_limited(resp, deadline, limit):
+    """Read in bounded chunks with a wall-clock deadline."""
+    chunks = []
+    total = 0
+    sock = None
+    try:
+        sock = resp.fp.raw._sock
+    except Exception:
+        pass
+    while total <= limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("本地模型响应超过总时限")
+        if sock is not None:
+            try:
+                sock.settimeout(min(2.0, max(0.2, remaining)))
+            except OSError:
+                pass
+        try:
+            chunk = resp.read(min(64 * 1024, limit + 1 - total))
+        except socket.timeout:
+            continue
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > limit:
+        raise RuntimeError("本地模型响应超过大小上限")
+    return b"".join(chunks)
+
+
 def _sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _preflight_zip(path, max_entries):
+    """在 ZipFile 构造 ZipInfo 列表前限制中央目录，避免目录炸弹。"""
+    size = Path(path).stat().st_size
+    tail_len = min(size, 65_557)
+    with open(path, "rb") as f:
+        f.seek(size - tail_len)
+        tail = f.read(tail_len)
+    pos = tail.rfind(b"PK\x05\x06")
+    if pos < 0 or len(tail) - pos < 22:
+        raise RuntimeError("ZIP 缺少有效的结束目录")
+    total_entries = int.from_bytes(tail[pos + 10:pos + 12], "little")
+    central_size = int.from_bytes(tail[pos + 12:pos + 16], "little")
+    central_offset = int.from_bytes(tail[pos + 16:pos + 20], "little")
+    if total_entries in (0xffff,) or central_size in (0xffffffff,) or central_offset in (0xffffffff,):
+        raise RuntimeError("暂不接受 ZIP64 运行时包")
+    if total_entries > max_entries or central_size > MAX_ZIP_CENTRAL_BYTES:
+        raise RuntimeError("ZIP 中央目录超过安全上限")
+    if central_offset + central_size > size:
+        raise RuntimeError("ZIP 中央目录越界")
 
 
 class LocalLLM:
@@ -87,6 +241,9 @@ class LocalLLM:
         self._last_error = ""
         self._server_digest = ""
         self._shutting_down = False
+        self._ensure_lock = threading.Lock()
+        self._prep_cancel = threading.Event()
+        self._ensure_generation = 0
 
     # ---------------- 状态 ----------------
     def _has_files(self):
@@ -146,6 +303,7 @@ class LocalLLM:
             if self._prep.get("running"):
                 return self.status()
             self._last_error = ""
+            self._prep_cancel.clear()
             self._prep = {"running": True, "phase": "check", "progress": 0,
                           "detail": "检查本地文件…"}
             threading.Thread(target=self._prepare_job, name="llm-prepare",
@@ -154,6 +312,7 @@ class LocalLLM:
 
     def _prepare_job(self):
         try:
+            self._check_prepare_cancel()
             if not self.server_exe.is_file():
                 self._set_prep(phase="server", progress=2, detail="下载 llama.cpp 运行时…")
                 self._install_server()
@@ -161,32 +320,63 @@ class LocalLLM:
                 self._set_prep(phase="model", progress=10, detail="下载模型（" + MODEL_SIZE_HINT + "）…")
                 self._install_model()
             self._ensure_licenses()
+            self._check_prepare_cancel()
             self._set_prep(phase="start", progress=96, detail="启动本地模型…")
             self.ensure()
+            self._check_prepare_cancel()
             self._set_prep(running=False, phase="done", progress=100, detail="本地模型已就绪")
+        except _PrepareCancelled:
+            self._set_prep(running=False, phase="cancelled", progress=0, detail="已取消本地模型准备")
         except Exception as e:
             self._last_error = str(e)
             self._set_prep(running=False, error=str(e), detail=f"准备失败：{e}")
 
-    def _download(self, urls, dest, label, on_progress=None):
+    def _check_prepare_cancel(self):
+        if self._prep_cancel.is_set() or self._shutting_down:
+            raise _PrepareCancelled()
+
+    def _cleanup_prepare_parts(self):
+        candidates = [
+            self.model_path.with_name(self.model_path.name + ".part"),
+            self.llm_dir / "cache" / "llama-server.zip.part",
+        ]
+        for path in candidates:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    def _download(self, urls, dest, label, on_progress=None, max_bytes=0):
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_name(dest.name + ".part")
         last = None
+        strict_hosts = bool(getattr(self, "_strict_download_hosts", False))
         for url in urls:
             if not url:
                 continue
             try:
+                self._check_prepare_cancel()
+                deadline = time.monotonic() + DOWNLOAD_TOTAL_SECONDS
                 req = urlrequest.Request(url, headers={"User-Agent": UA})
-                with urlrequest.urlopen(req, timeout=60) as resp:
+                with _open_download(req, timeout=60, strict_hosts=strict_hosts) as resp:
                     total = int(resp.headers.get("Content-Length") or 0)
+                    if max_bytes and total > max_bytes:
+                        raise RuntimeError(f"{label}超过大小上限")
                     done = 0
                     last_tick = 0
-                    with open(part, "wb") as f:
+                    # Exclusive create prevents a pre-existing symlink/junction
+                    # from redirecting downloaded bytes to another file.
+                    with open(part, "xb") as f:
                         while True:
+                            self._check_prepare_cancel()
+                            if time.monotonic() > deadline:
+                                raise TimeoutError(f"{label}下载超过时间上限")
                             chunk = resp.read(1 << 20)
                             if not chunk:
                                 break
+                            if max_bytes and done + len(chunk) > max_bytes:
+                                raise RuntimeError(f"{label}超过大小上限")
                             f.write(chunk)
                             done += len(chunk)
                             if on_progress and (done - last_tick >= (4 << 20) or done == total):
@@ -199,6 +389,12 @@ class LocalLLM:
                 part.replace(dest)
                 return dest
             except Exception as e:
+                if isinstance(e, _PrepareCancelled):
+                    try:
+                        part.unlink()
+                    except OSError:
+                        pass
+                    raise
                 last = e
                 try:
                     part.unlink()
@@ -208,9 +404,11 @@ class LocalLLM:
 
     def _server_zip_urls(self):
         self._server_digest = ""
+        self._strict_download_hosts = False
         env = os.environ.get("TAKEAPART_LLM_SERVER_ZIP", "").strip()
         if env:
-            return [env]
+            self._strict_download_hosts = True
+            return [_validate_download_override(env, "llama.cpp 运行时下载地址")]
         urls = self._server_zip_urls_api()
         if not urls:
             urls = self._server_zip_urls_nightly()
@@ -224,7 +422,7 @@ class LocalLLM:
             "User-Agent": UA, "Accept": "application/vnd.github+json"})
         try:
             with urlrequest.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace"))
+                data = json.loads(_read_metadata(resp))
         except Exception:
             return []
         urls = []
@@ -252,7 +450,7 @@ class LocalLLM:
                    "nightly-tag.txt")
             with urlrequest.urlopen(urlrequest.Request(url, headers={"User-Agent": UA}),
                                     timeout=20) as resp:
-                build = resp.read().decode("utf-8", "replace").strip()
+                build = _read_metadata(resp).strip()
         except Exception:
             return []
         if not build.startswith("b"):
@@ -269,7 +467,7 @@ class LocalLLM:
                 f"https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{tag}",
                 headers={"User-Agent": UA, "Accept": "application/vnd.github+json"})
             with urlrequest.urlopen(req, timeout=20) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace"))
+                data = json.loads(_read_metadata(resp))
         except Exception:
             return ""
         for asset in data.get("assets") or []:
@@ -287,7 +485,8 @@ class LocalLLM:
             self._set_prep(progress=max(2, min(9, pct)),
                            detail=f"下载 llama.cpp 运行时 {done >> 20} MB…")
 
-        self._download(urls, zip_path, "llama.cpp 运行时", prog)
+        self._download(urls, zip_path, "llama.cpp 运行时", prog,
+                       max_bytes=MAX_SERVER_ZIP_BYTES)
         if self._server_digest:
             self._set_prep(progress=9, detail="校验 llama.cpp 运行时…")
             if "sha256:" + _sha256(zip_path) != self._server_digest.lower():
@@ -296,19 +495,28 @@ class LocalLLM:
                     "llama.cpp 运行时校验失败（SHA-256 与 GitHub 发布页不一致），已删除，请重试")
         self._set_prep(progress=9, detail="解压 llama.cpp 运行时…")
         self.llm_dir.mkdir(parents=True, exist_ok=True)
+        written = []
+        _preflight_zip(zip_path, MAX_LLM_ZIP_FILES)
         with zipfile.ZipFile(zip_path) as z:
-            names = z.namelist()
-            hit = next((n for n in names if n.lower().endswith("llama-server.exe")), None)
+            infos = z.infolist()
+            if len(infos) > MAX_LLM_ZIP_FILES:
+                raise RuntimeError("llama.cpp 压缩包条目过多")
+            normalized = [(info, str(info.filename or "").replace("\\", "/")) for info in infos]
+            hit = next((n for _info, n in normalized
+                        if n.lower().endswith("llama-server.exe")), None)
             if not hit:
                 raise RuntimeError("运行时压缩包里没有 llama-server.exe")
             prefix = hit[:hit.rfind("/") + 1]
-            for n in names:
+            total_out = 0
+            selected = 0
+            for info, n in normalized:
+                self._check_prepare_cancel()
                 if n.endswith("/"):
                     continue
                 if prefix and not n.startswith(prefix):
                     continue
                 rel = n[len(prefix):]
-                if not rel or rel.startswith(".."):
+                if not rel:
                     continue
                 base = rel.rsplit("/", 1)[-1].lower()
                 # 只保留 llama-server 及其运行期依赖，避免把 cli/bench/quantize 等工具一起塞进来
@@ -318,10 +526,59 @@ class LocalLLM:
                                      and base != "llama-server-impl.dll")))
                 if not keep:
                     continue
-                out = self.llm_dir / rel
+                mode = (int(info.external_attr) >> 16) & 0o170000
+                if mode == 0o120000:
+                    raise RuntimeError("llama.cpp 压缩包包含链接条目")
+                if info.file_size < 0 or total_out + int(info.file_size) > MAX_LLM_ZIP_OUTPUT_BYTES:
+                    raise RuntimeError("llama.cpp 解压结果超过大小上限")
+                parts = [p for p in rel.split("/") if p not in ("", ".")]
+                if any(p == ".." for p in parts) or not parts:
+                    raise RuntimeError("llama.cpp 压缩包路径非法")
+                out = (self.llm_dir.joinpath(*parts)).resolve()
+                try:
+                    out.relative_to(self.llm_dir.resolve())
+                except ValueError as exc:
+                    raise RuntimeError("llama.cpp 压缩包路径越界") from exc
+                cur = out
+                while cur != self.llm_dir.resolve():
+                    if cur.is_symlink() or bool(getattr(cur, "is_junction", lambda: False)()):
+                        raise RuntimeError("llama.cpp 输出目录包含链接")
+                    cur = cur.parent
                 out.parent.mkdir(parents=True, exist_ok=True)
-                with z.open(n) as src, open(out, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                part = out.with_name(out.name + ".part")
+                if part.exists():
+                    raise RuntimeError("llama.cpp 输出存在未完成临时文件")
+                try:
+                    copied = 0
+                    with z.open(info) as src, open(part, "xb") as dst:
+                        while True:
+                            self._check_prepare_cancel()
+                            chunk = src.read(1 << 20)
+                            if not chunk:
+                                break
+                            copied += len(chunk)
+                            if copied > int(info.file_size):
+                                raise RuntimeError("llama.cpp 压缩条目声明大小不一致")
+                            dst.write(chunk)
+                    if copied != int(info.file_size):
+                        raise RuntimeError("llama.cpp 压缩条目截断")
+                    os.replace(part, out)
+                    written.append(out)
+                except Exception:
+                    try:
+                        part.unlink()
+                    except OSError:
+                        pass
+                    for old in written:
+                        try:
+                            old.unlink()
+                        except OSError:
+                            pass
+                    raise
+                total_out += int(info.file_size)
+                selected += 1
+            if selected > MAX_LLM_ZIP_FILES:
+                raise RuntimeError("llama.cpp 有效条目过多")
         try:
             zip_path.unlink()
         except OSError:
@@ -343,7 +600,12 @@ class LocalLLM:
 
     def _install_model(self):
         env = os.environ.get("TAKEAPART_LLM_MODEL", "").strip()
-        urls = [env] if env else list(MODEL_URLS)
+        if env:
+            self._strict_download_hosts = True
+            urls = [_validate_download_override(env, "本地模型下载地址")]
+        else:
+            self._strict_download_hosts = False
+            urls = list(MODEL_URLS)
 
         def prog(done, total):
             if total:
@@ -354,7 +616,7 @@ class LocalLLM:
                 detail = f"下载模型 {done >> 20} MB…"
             self._set_prep(progress=max(10, min(94, pct)), detail=detail)
 
-        self._download(urls, self.model_path, "本地模型", prog)
+        self._download(urls, self.model_path, "本地模型", prog, max_bytes=MODEL_SIZE)
         if not self._valid_model():
             try:
                 self.model_path.unlink()
@@ -391,9 +653,16 @@ class LocalLLM:
 
     # ---------------- 启动 / 推理 ----------------
     def ensure(self, timeout=120):
+        # 启动过程包含选端口、Popen 和 health 探测，不能让并发 chat/prepare
+        # 各自启动一个约 0.5 GB 的 llama-server 后互相覆盖句柄。
+        with self._ensure_lock:
+            return self._ensure_impl(timeout)
+
+    def _ensure_impl(self, timeout=120):
         with self.lock:
-            if self._shutting_down:
+            if self._shutting_down or self._prep_cancel.is_set():
                 raise RuntimeError("程序正在退出，跳过启动本地模型")
+            generation = self._ensure_generation
             if self._alive():
                 return self.status()
         if not self._has_files():
@@ -412,23 +681,32 @@ class LocalLLM:
                "--host", "127.0.0.1", "--port", str(port),
                "-c", "4096", "-t", str(threads), "-b", "512", "--no-warmup"]
         with self.lock:
-            if self._shutting_down:
+            if (self._shutting_down or self._prep_cancel.is_set()
+                    or generation != self._ensure_generation):
                 raise RuntimeError("程序正在退出，跳过启动本地模型")
             logf = open(self.log_path, "ab")
             try:
                 proc = subprocess.Popen(
                     cmd, cwd=str(self.llm_dir), stdin=subprocess.DEVNULL,
                     stdout=logf, stderr=subprocess.STDOUT,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    start_new_session=(os.name != "nt"))
             finally:
                 logf.close()
+            lifecycle.track(proc)
             self._proc = proc
             self._port = port
             self._last_error = ""
+        threading.Thread(target=self._log_guard, args=(proc,),
+                         name="llm-log-guard", daemon=True).start()
         deadline = time.time() + timeout
         while time.time() < deadline:
+            if self._prep_cancel.is_set() or self._shutting_down:
+                self.stop()
+                raise _PrepareCancelled()
             if proc.poll() is not None:
                 self._last_error = "llama-server 启动失败：" + (_log_tail(self.log_path) or "无日志")
+                lifecycle.untrack(proc)
                 with self.lock:
                     self._proc = None
                     self._port = 0
@@ -436,12 +714,36 @@ class LocalLLM:
             try:
                 with urlrequest.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
                     if r.status == 200:
+                        owners = _listener_pids(port)
+                        if owners is None:
+                            self.stop()
+                            raise RuntimeError("无法确认本地模型端口归属，已拒绝连接")
+                        if proc.pid not in owners:
+                            self.stop()
+                            raise RuntimeError("本地模型端口由其他进程提供，已拒绝连接")
                         return self.status()
+            except RuntimeError:
+                raise
             except Exception:
                 pass
             time.sleep(0.4)
         self.stop()
         raise RuntimeError(f"本地模型启动超时（{timeout} 秒），详见 {self.log_path}")
+
+    def _log_guard(self, proc):
+        """Keep a noisy local server from growing its log without bound."""
+        while proc.poll() is None:
+            try:
+                if self.log_path.stat().st_size > MAX_LLM_LOG_BYTES:
+                    with self.log_path.open("rb") as src:
+                        src.seek(-MAX_LLM_LOG_BYTES // 2, os.SEEK_END)
+                        tail = src.read(MAX_LLM_LOG_BYTES // 2)
+                    with self.log_path.open("wb") as dst:
+                        dst.write(b"[takeapart] log truncated\n")
+                        dst.write(tail)
+            except OSError:
+                pass
+            time.sleep(0.5)
 
     def chat(self, messages, temperature=0.2, max_tokens=512, timeout=300):
         self.ensure()
@@ -453,9 +755,11 @@ class LocalLLM:
             f"http://127.0.0.1:{port}/v1/chat/completions",
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST",
             headers={"Content-Type": "application/json", "Authorization": "Bearer local"})
+        deadline = time.monotonic() + max(0.1, float(timeout))
         try:
-            with urlrequest.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace"))
+            with urlrequest.urlopen(req, timeout=min(60, max(1.0, float(timeout)))) as resp:
+                raw = _read_response_limited(resp, deadline, MAX_LLM_RESPONSE_BYTES)
+                data = json.loads(raw.decode("utf-8", "replace"))
         except urlerror.HTTPError as e:
             raise RuntimeError(f"本地模型推理失败 HTTP {e.code}")
         except Exception as e:
@@ -466,6 +770,13 @@ class LocalLLM:
         return str((choices[0].get("message") or {}).get("content") or "").strip()
 
     def stop(self):
+        # Cancel an in-flight prepare before detaching the current server. The
+        # download/extract loops check this event between chunks, so Stop does
+        # not leave a background job that later starts a new server.
+        with self.lock:
+            self._ensure_generation += 1
+            if self._prep.get("running"):
+                self._prep_cancel.set()
         with self.lock:
             proc = self._proc
             self._proc = None
@@ -478,6 +789,9 @@ class LocalLLM:
                 pass
             if proc.poll() is None:
                 lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+        if proc is not None:
+            lifecycle.untrack(proc)
+        self._cleanup_prepare_parts()
         return self.status()
 
     def shutdown(self):

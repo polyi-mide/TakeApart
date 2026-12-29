@@ -185,12 +185,19 @@ def wait_debug(port, token, timeout=30):
 
 
 def prepare_session(tmpdir, port, token, tag):
-    stdin_file = tmpdir / f"stdin_{tag}.txt"
+    # The debug API intentionally accepts stdin only from the project/data or
+    # current target directory. Keep this lifecycle fixture inside data/ too.
+    stdin_file = ROOT / "data" / f"smoke_release_stdin_{os.getpid()}_{tag}.txt"
+    stdin_file.parent.mkdir(parents=True, exist_ok=True)
     stdin_file.write_text("takeapart\n", encoding="utf-8")
     api(port, token, "POST", "/api/static/open", {"path": str(SAMPLE)})
     wait_static(port, token)
     api(port, token, "POST", "/api/debug/load", {"path": str(SAMPLE)})
     rr = api(port, token, "POST", "/api/debug/run", {"stdin": str(stdin_file)})
+    try:
+        stdin_file.unlink()
+    except OSError:
+        pass
     assert rr.get("mode") == "attach-stdin", rr
     snap = wait_debug(port, token)
     return int(snap["pid"])

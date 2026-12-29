@@ -337,6 +337,44 @@ class Images(unittest.TestCase):
         path.write_bytes(gzip.compress(b"fixture")[:-4])
         self.assertTrue(firmware.extract_firmware(str(path), 0, "gzip")["truncated"])
 
+    def test_archive_entry_budget(self):
+        """目录项本身也必须有界，防止无文件归档耗尽 CPU/磁盘。"""
+        def cpio_entry(name, mode=0o040755):
+            namesize = len(name) + 1
+            hdr = b"070701" + b"".join(
+                b"%08X" % v for v in (0, mode, 0, 0, 1, 0, 0, 0, 0, 0, 0, namesize, 0))
+            out = hdr + name.encode() + b"\0"
+            return out + b"\0" * ((-len(out)) % 4)
+
+        blob = b"".join(cpio_entry("d%d" % i) for i in range(4))
+        out = self.folder / "cpio-limit"
+        out.mkdir()
+        with patch.object(firmware, "MAX_FILES", 2):
+            files, total, note, truncated, reason = firmware._unpack_cpio(blob, out)
+        self.assertEqual((files, total), (0, 0))
+        self.assertTrue(truncated)
+        self.assertEqual(reason, "entry_budget")
+        self.assertIn("条目超过", note)
+
+    def test_rootfs_diff_budget_keeps_both_trees(self):
+        left = self.folder / "left"
+        right = self.folder / "right"
+        left.mkdir()
+        right.mkdir()
+        for i in range(4):
+            (left / f"f{i}").write_bytes(bytes([i]))
+            (right / f"f{i}").write_bytes(bytes([i + 1]))
+        old_limit = firmware.MAX_DIFF_FILES
+        try:
+            firmware.MAX_DIFF_FILES = 2
+            state = {"truncated": False}
+            a = firmware._collect_tree(left, [firmware.MAX_HASH_TOTAL], state)
+            b = firmware._collect_tree(right, [firmware.MAX_HASH_TOTAL], state)
+            self.assertTrue(state["truncated"])
+            self.assertTrue(a and b, "second tree must still be scanned after first hits budget")
+        finally:
+            firmware.MAX_DIFF_FILES = old_limit
+
     def test_fit(self):
         r = self.extract(fit(), "fit")
         self.assertEqual([Path(i["path"]).read_bytes() for i in r["images"]], [b"KERN", b"DTB!", b"RAM!"])
@@ -427,6 +465,14 @@ class Images(unittest.TestCase):
             r = self.extract(image, "ext")
             self.assertTrue(r["dir"], r)
             self.assertEqual((Path(r["path"]) / "hello.txt").read_bytes(), b"hello\n")
+
+    def test_ui_tree_zero_size_container_fallback(self):
+        """Keep the UI fallback for valid headers without declared lengths."""
+        source = Path(__file__).resolve().parents[1] / "web" / "js" / "app.js"
+        text = source.read_text(encoding="utf-8")
+        self.assertIn("display-only parent range", text)
+        self.assertIn("row.displaySize = Number(fileSize) - row.offset", text)
+        self.assertIn('class="fw-tree-node"', text)
 
 
 if __name__ == "__main__":

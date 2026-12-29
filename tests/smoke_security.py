@@ -89,6 +89,7 @@ def wait_health(timeout=30):
 def unit_checks():
     from takeapart import secretstore
     from takeapart.agent import AgentManager, _split_cmd, _wrap_tool_content, TOOL_RESULT_MAX
+    from takeapart.local_llm import _validate_download_override
 
     print("[1] DPAPI roundtrip")
     cipher = secretstore.protect("sk-unit-secret-9876")
@@ -153,6 +154,25 @@ def unit_checks():
     assert "<tool_result>" in LOCAL_SYSTEM
     assert "dbg_eval" in SYSTEM_PROMPT and "只读工具的文件路径" in SYSTEM_PROMPT
     print("    prompt rules present")
+
+    print("[4b] local model download overrides stay on approved HTTPS hosts")
+    valid = "https://huggingface.co/Qwen/model/resolve/main/model.gguf"
+    assert _validate_download_override(valid) == valid
+    for bad in (
+            "http://huggingface.co/model.gguf",
+            "https://user:pass@huggingface.co/model.gguf",
+            "https://huggingface.co:8443/model.gguf",
+            "file:///C:/model.gguf",
+            "https://127.0.0.1/model.gguf",
+            "https://evil.example/model.gguf",
+    ):
+        try:
+            _validate_download_override(bad)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("untrusted model URL accepted: " + bad)
+    print("    invalid scheme/credentials/port/host rejected")
 
 
 def guard_checks():
@@ -272,9 +292,9 @@ def guard_checks():
 
         before = len(asked)
         mgr._execute({"id": "t2", "function": {"name": "fw_scan",
-                     "arguments": json.dumps({"path": str(outside)})}}, {"confirm_writes": False})
-        assert len(asked) == before, "user-disabled confirmations are honoured"
-        print("    confirm_writes=False still disables the gate (explicit opt-out)")
+                     "arguments": json.dumps({"path": str(inside)})}}, {"confirm_writes": False})
+        assert len(asked) == before, "user-disabled confirmations are honoured for authorized paths"
+        print("    confirm_writes=False disables optional confirmations without widening path access")
 
     print("[12] session transcripts are pruned and clearable")
     with tempfile.TemporaryDirectory() as td:

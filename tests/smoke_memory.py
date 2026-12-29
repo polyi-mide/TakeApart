@@ -108,19 +108,19 @@ def test_gdb_stale_results():
 
 
 def test_jvm_heap_policy(td):
-    """JVM 堆按物理内存/文件大小选择，上限 8 GB；自动分析 OOM 时重启 worker 放大堆重试。"""
+    """JVM 堆按物理内存/文件大小选择，避免小样本触发整机大堆。"""
     from takeapart.static_engine import (StaticEngine, pick_heap, parse_heap, fmt_heap,
                                          MAX_OOM_RETRIES)
     g = 1024 ** 3
     assert parse_heap("2g") == 2 * g and parse_heap("4096m") == 4 * g and parse_heap("bad") == 0
     assert fmt_heap(4 * g) == "4g"
-    assert pick_heap(0, 0, ram=16 * g) == "4g"
-    assert pick_heap(64 * 1024 ** 2, 0, ram=16 * g) == "6400m"   # >16 MB 大文件放宽到 40%
-    assert pick_heap(0, 0, ram=32 * g) == "4g"                    # 小文件默认封顶 4 GB
-    assert pick_heap(64 * 1024 ** 2, 0, ram=32 * g) == "8g"       # 大文件仍可到 8 GB 上限
-    assert pick_heap(0, 5, ram=16 * g) == "8g"
+    assert pick_heap(0, 0, ram=16 * g) == "2304m"
+    assert pick_heap(64 * 1024 ** 2, 0, ram=16 * g) == "3g"
+    assert pick_heap(0, 0, ram=32 * g) == "2560m"
+    assert pick_heap(64 * 1024 ** 2, 0, ram=32 * g) == "3g"
+    assert pick_heap(0, 5, ram=16 * g) == "4g"
     assert pick_heap(0, 0, ram=16 * g, env_value="3g") == "3g"    # 环境变量覆盖
-    assert pick_heap(0, 1, ram=16 * g, env_value="3g") == "4608m"
+    assert pick_heap(0, 1, ram=16 * g, env_value="3g") == "4g"
 
     class Fake(StaticEngine):
         def __init__(self, script):
@@ -146,8 +146,8 @@ def test_jvm_heap_policy(td):
     ok = Fake([oom, {"ok": True}])
     res = ok._open_with_retry("x.bin", on_retry=lambda a, o, n: notes.append((a, o, n)))
     assert res == {"ok": True} and ok.kills == 1, (res, ok.kills)
-    assert [c["xmx"] for c in ok.calls] == ["4g", "6g"], ok.calls
-    assert notes == [(1, "4g", "6g")], notes
+    assert [c["xmx"] for c in ok.calls] == ["2304m", "3584m"], ok.calls
+    assert notes == [(1, "2304m", "3584m")], notes
 
     bad = Fake([oom, oom, oom])
     try:
@@ -157,14 +157,14 @@ def test_jvm_heap_policy(td):
     else:
         raise AssertionError("OOM retry should eventually fail with a hint")
     assert MAX_OOM_RETRIES == 2
-    assert bad.kills == 2 and [c["xmx"] for c in bad.calls] == ["4g", "6g", "8g"], bad.calls
+    assert bad.kills == 2 and [c["xmx"] for c in bad.calls] == ["2304m", "3584m", "4g"], bad.calls
 
     other = Fake([RuntimeError("Ghidra 无法识别该文件格式")])
     try:
         other._open_with_retry("x.bin")
     except RuntimeError:
         assert other.kills == 0
-    print("[4b] JVM heap policy + OOM retry: 4g -> 6g -> 8g cap, hint on exhaustion")
+    print("[4b] JVM heap policy + OOM retry: bounded baseline -> 4g cap, hint on exhaustion")
 
     class Alive:
         def poll(self):

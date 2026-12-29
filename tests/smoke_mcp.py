@@ -8,7 +8,7 @@ from pathlib import Path
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
 
-from takeapart.mcp_client import McpManager
+from takeapart.mcp_client import McpError, McpManager, MAX_MCP_CONCURRENT_CALLS, MAX_RPC_LINE_BYTES
 
 _vendor_py = BASE / "vendor" / "python" / "python.exe"
 PY = str(_vendor_py if _vendor_py.exists() else sys.executable)
@@ -27,7 +27,9 @@ print("[2] local REA availability hint (not built)")
 st = mgr.status()
 rea = next(s for s in st["servers"] if s["name"] == "rea")
 print("    available:", rea["available"], "| hint:", (rea["hint"] or "")[:90])
-assert not rea["available"] or Path(rea["cwd"]).is_dir()
+assert rea["enabled"] is False
+assert not Path(rea["cwd"]).is_absolute()
+assert not Path(st["config"]).is_absolute()
 
 print("[3] mock MCP server start / list / call / stop")
 with tempfile.TemporaryDirectory() as td:
@@ -54,6 +56,27 @@ with tempfile.TemporaryDirectory() as td:
     res2 = mgr.call("mock", "write_demo", {})
     print("    write_demo:", res2["content"][0]["text"])
     assert res2["content"][0]["text"] == "write-demo-ok"
+    print("    outbound RPC line cap and per-server call gate")
+    try:
+        mgr.call("mock", "echo", {"text": "x" * MAX_RPC_LINE_BYTES})
+    except McpError as exc:
+        assert "8 MiB" in str(exc), exc
+    else:
+        raise AssertionError("oversized outbound MCP request was accepted")
+    server_obj = mgr.get("mock")
+    held = [server_obj._call_gate.acquire(blocking=False) for _ in range(MAX_MCP_CONCURRENT_CALLS)]
+    assert all(held), held
+    try:
+        try:
+            mgr.call("mock", "echo", {"text": "gate"})
+        except McpError as exc:
+            assert "并发" in str(exc), exc
+        else:
+            raise AssertionError("MCP call gate was bypassed")
+    finally:
+        for ok in held:
+            if ok:
+                server_obj._call_gate.release()
     stopped = mgr.stop("mock")
     print("    stopped:", stopped["status"])
     assert stopped["status"] == "stopped"

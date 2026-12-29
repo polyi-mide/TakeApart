@@ -24,7 +24,8 @@ def load(path):
         timeout = 135 if path.suffix.lower() == ".pdf" else 35
         with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                              start_new_session=(os.name != "nt")) as proc:
             lifecycle.track(proc)
             try:
                 data, _ = proc.communicate(timeout=timeout)
@@ -32,8 +33,9 @@ def load(path):
                 raise RuntimeError("硬件文件解析超时（%d 秒）" % timeout) from None
             finally:
                 if proc.poll() is None:
-                    proc.kill()
-                proc.wait()
+                    lifecycle.kill_tree(proc, timeout=2.0, wait=1.0)
+                else:
+                    proc.wait()
                 lifecycle.untrack(proc)
         if proc.returncode or not data:
             raise RuntimeError("解析进程异常退出或超出内存限制")

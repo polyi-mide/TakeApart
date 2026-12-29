@@ -353,6 +353,13 @@ def test_cramfs_ext_fat(tmp):
     _pipeline(tmp, "fat", build_tiny_fat(12), "HELLO.TXT")
     print("  FAT12/16/32：ok")
 
+    # 红队样本：头部把卷声明成极大容量，但输入缓冲区很小。遍历上限
+    # 必须按实际数据区收紧，不能信任伪造的 total_sectors。
+    forged = bytearray(build_tiny_fat(12))
+    struct.pack_into("<H", forged, 19, 0xFFFF)
+    bounded = rootfs.FatFS(bytes(forged))
+    assert bounded.max_clusters <= len(forged) // bounded.cluster_size + 2
+
 
 def test_decompress_bounds():
     """压缩块很小、展开很大时，解压器必须只产出 want 字节或直接拒绝。"""

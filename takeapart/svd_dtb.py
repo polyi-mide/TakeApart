@@ -23,6 +23,7 @@ import os
 import re
 import struct
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 from pathlib import Path
 
 MAX_FILE_BYTES = 32 * 1024 * 1024
@@ -35,6 +36,9 @@ MAX_REGS_PER_PERIPH = 256
 MAX_TOTAL_REGS = 12000
 MAX_SUBDEVICES = 300
 MAX_FIELDS_PER_REG = 32
+MAX_SVD_ELEMENTS = 500_000
+MAX_SVD_DEPTH = 128
+MAX_SVD_ATTRIBUTES = 2_000_000
 
 HWMAP_EXTS = (".dtb", ".dts", ".dtsi", ".svd", ".itb")
 
@@ -1662,15 +1666,51 @@ def _expand_svd_dim(elem: ET.Element, base_name: str, base_off: int) -> list[tup
     return [(base_name.replace("%s", indices[i]), base_off + i * inc) for i in range(dim)]
 
 
+def _preflight_svd_xml(raw_bytes: bytes) -> None:
+    """Count XML structure with a non-building parser before ElementTree allocates it."""
+    parser = expat.ParserCreate()
+    depth = 0
+    elements = 0
+    attrs = 0
+
+    def start(_name, values):
+        nonlocal depth, elements, attrs
+        elements += 1
+        depth += 1
+        attrs += len(values or {})
+        if elements > MAX_SVD_ELEMENTS:
+            raise ValueError(f"SVD 元素数量超过 {MAX_SVD_ELEMENTS} 上限")
+        if depth > MAX_SVD_DEPTH:
+            raise ValueError(f"SVD XML 嵌套深度超过 {MAX_SVD_DEPTH} 上限")
+        if attrs > MAX_SVD_ATTRIBUTES:
+            raise ValueError(f"SVD XML 属性数量超过 {MAX_SVD_ATTRIBUTES} 上限")
+
+    def end(_name):
+        nonlocal depth
+        depth = max(0, depth - 1)
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.ExternalEntityRefHandler = lambda *_args: 0
+    try:
+        parser.Parse(raw_bytes, True)
+    except ValueError:
+        raise
+    except expat.ExpatError as exc:
+        raise ValueError(f"SVD XML 格式异常：{exc}") from exc
+
+
 def _parse_svd(path: Path) -> dict:
     st = path.stat()
     if st.st_size > MAX_FILE_BYTES:
         raise ValueError(f"SVD 文件超过 {MAX_FILE_BYTES // (1024 * 1024)} MB 上限")
     raw_bytes = path.read_bytes()
-    # 安全防护：拒绝包含 DTD 实体声明的 XML（防 XXE / Billion Laughs 内存炸弹）
-    head_upper = raw_bytes[:65536].upper()
-    if b"<!ENTITY" in head_upper:
-        raise ValueError("安全拦截：拒绝包含 <!ENTITY 声明的 XML 文件")
+    # 安全防护：扫描完整原文，不能只看前 64 KiB，否则攻击者可用填充
+    # 把 DTD/ENTITY 推到前缀之外，绕过 XXE / Billion Laughs 拦截。
+    raw_upper = raw_bytes.upper()
+    if b"<!DOCTYPE" in raw_upper or b"<!ENTITY" in raw_upper:
+        raise ValueError("安全拦截：拒绝包含 DTD/ENTITY 声明（<!ENTITY/<!DOCTYPE）的 XML 文件")
+    _preflight_svd_xml(raw_bytes)
     root = ET.fromstring(raw_bytes.decode("utf-8", errors="replace"))
     dev_name = _svd_child_text(root, "name") or path.stem
     dev_desc = re.sub(r"\s+", " ", _svd_child_text(root, "description")).strip()

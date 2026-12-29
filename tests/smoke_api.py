@@ -136,7 +136,8 @@ def run_all():
     assert os.path.exists(ex["path"])
     os.remove(ex["path"])
     print("    export:", ex["size"], "bytes")
-    save_path = str(WORK / "keygenme.gzf")
+    # Static databases are intentionally confined to data/db by the API.
+    save_path = str(ROOT / "data" / "db" / "smoke_keygenme.gzf")
     sv = req("POST", "/api/static/save", {"path": save_path})
     assert os.path.exists(save_path)
     print("    saved:", save_path, os.path.getsize(save_path), "bytes")

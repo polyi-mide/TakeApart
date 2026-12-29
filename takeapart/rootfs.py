@@ -931,7 +931,13 @@ class FatFS:
             self.bits = 32
         self.fat_offset = self.reserved * self.bytes_per_sector
         self.root_offset = (self.reserved + self.num_fats * self.fat_size) * self.bytes_per_sector
-        self.max_clusters = self.cluster_count + 2
+        # A forged total-sector field can advertise billions of clusters even
+        # when the input buffer contains only a few sectors.  Bound traversal
+        # by the physically present data area so a cyclic FAT cannot force an
+        # attacker-controlled million-entry walk or set allocation.
+        data_bytes = max(0, len(self.d) - self.first_data_sector * self.bytes_per_sector)
+        physical_clusters = data_bytes // self.cluster_size
+        self.max_clusters = min(self.cluster_count + 2, physical_clusters + 2)
 
     def _cluster_off(self, cluster):
         return (self.first_data_sector + (cluster - 2) * self.sectors_per_cluster) * self.bytes_per_sector

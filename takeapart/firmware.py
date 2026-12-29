@@ -11,6 +11,7 @@ import os
 import shutil
 import struct
 import tarfile
+import tempfile
 import threading
 import time
 import zipfile
@@ -40,6 +41,11 @@ MAX_UNPACK = 512 * 1024 * 1024
 MAX_FILES = 10000
 MAX_ARCHIVE_SECONDS = 60
 MAX_ARCHIVE_RATIO = 1000
+# This is a disk-output guard. Individual readers still enforce their much
+# smaller in-memory/decompression limits. Keep it high enough that a legitimate
+# multi-part firmware can be inspected after previous results are retained.
+MAX_FW_OUTPUT_TOTAL = 8 * 1024 ** 3
+MAX_FW_OUTPUT_ENTRIES = 100_000
 
 _DEEP_CACHE = {}
 _DEEP_CACHE_MAX = 4
@@ -591,7 +597,7 @@ def _safe_archive_dst(base, name):
             return None
         cur = dst.parent
         while cur != base_real and base_real in cur.parents:
-            if cur.is_symlink():
+            if cur.is_symlink() or bool(getattr(cur, "is_junction", lambda: False)()):
                 return None
             cur = cur.parent
     except OSError:
@@ -716,6 +722,51 @@ def _unique_dir(out_dir, stem, offset, kind):
     return base
 
 
+def _unique_file(out_dir, stem, offset, kind):
+    """Choose a new output name without following a pre-existing symlink."""
+    base = out_dir / f"{stem}_{offset:08x}.{_carve_ext(kind)}"
+    n = 1
+    while os.path.lexists(base):
+        base = out_dir / f"{stem}_{offset:08x}_{n}.{_carve_ext(kind)}"
+        n += 1
+    return base
+
+
+def _atomic_temp_path(dst):
+    """Create a same-directory temporary file for an atomic final replace."""
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=dst.name + ".", suffix=".part", dir=str(dst.parent))
+    os.close(fd)
+    return Path(name)
+
+
+def _ensure_fw_output_budget(out_dir):
+    """Reject repeated extraction when data/fw already consumes the local budget."""
+    total = 0
+    entries = 0
+    stack = [Path(out_dir)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    entries += 1
+                    if entries > MAX_FW_OUTPUT_ENTRIES:
+                        raise RuntimeError("固件提取目录条目超过全局安全上限，请先清理旧结果")
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += int(entry.stat(follow_symlinks=False).st_size)
+                    except OSError:
+                        continue
+                    if total > MAX_FW_OUTPUT_TOTAL:
+                        raise RuntimeError("固件提取目录已超过 8 GiB 全局预算，请先清理旧结果")
+        except FileNotFoundError:
+            continue
+
+
 def _archive_view(source, offset=0, size=0):
     if isinstance(source, (bytes, bytearray, memoryview)):
         return io.BytesIO(bytes(source))
@@ -751,7 +802,7 @@ def _zip_entry_count(view):
 
 
 def _unpack_tar(blob, base, offset=0, size=0):
-    files = total = 0
+    files = total = entries = 0
     skipped = 0
     note = ""
     truncated = False
@@ -762,6 +813,11 @@ def _unpack_tar(blob, base, offset=0, size=0):
         with tarfile.open(fileobj=view, mode="r:*") as tf:
             try:
                 for m in tf:
+                    entries += 1
+                    if entries > MAX_FILES:
+                        note = "归档条目超过上限"
+                        truncated, stop_reason = True, "entry_budget"
+                        break
                     if time.monotonic() > deadline:
                         raise TimeoutError("归档解包超过时间上限")
                     if files >= MAX_FILES or total >= MAX_UNPACK:
@@ -882,7 +938,7 @@ def _unpack_zip(blob, base, offset=0, size=0):
 
 
 def _unpack_cpio(blob, base):
-    files = total = 0
+    files = total = entries = 0
     skipped = 0
     note = ""
     truncated = False
@@ -891,6 +947,11 @@ def _unpack_cpio(blob, base):
     deadline = time.monotonic() + MAX_ARCHIVE_SECONDS
     pos = 0
     while pos + 110 <= len(blob):
+        entries += 1
+        if entries > MAX_FILES:
+            note = "归档条目超过上限"
+            truncated, stop_reason = True, "entry_budget"
+            break
         if time.monotonic() > deadline:
             note = _note_add(note, "归档解包超过时间上限")
             truncated, stop_reason = True, "deadline"
@@ -965,17 +1026,25 @@ def _unpack_cpio(blob, base):
 def _unpack_firmware(path, source, kind, offset, size=0):
     out_dir = Path(__file__).resolve().parent.parent / "data" / "fw"
     out_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_fw_output_budget(out_dir)
     stem = Path(path).stem.replace(" ", "_")[:40] or "firmware"
     base = _unique_dir(out_dir, stem, offset, kind)
-    if kind == "tar":
-        files, total, note, truncated, stop_reason = _unpack_tar(source, base, offset, size)
-    elif kind == "zip":
-        files, total, note, truncated, stop_reason = _unpack_zip(source, base, offset, size)
-    else:
-        files, total, note, truncated, stop_reason = _unpack_cpio(source, base)
-    return {"path": str(base), "size": total, "files": files, "kind": kind,
-            "source": str(path), "offset": offset, "note": note, "dir": True,
-            "truncated": bool(truncated), "stop_reason": stop_reason}
+    try:
+        if kind == "tar":
+            files, total, note, truncated, stop_reason = _unpack_tar(source, base, offset, size)
+        elif kind == "zip":
+            files, total, note, truncated, stop_reason = _unpack_zip(source, base, offset, size)
+        else:
+            files, total, note, truncated, stop_reason = _unpack_cpio(source, base)
+        return {"path": str(base), "size": total, "files": files, "kind": kind,
+                "source": str(path), "offset": offset, "note": note, "dir": True,
+                "truncated": bool(truncated), "stop_reason": stop_reason}
+    except Exception:
+        # Archive parsing can fail after creating a partial output tree. Remove
+        # only the freshly allocated directory so fuzzed failures cannot fill
+        # data/fw with unusable remnants.
+        shutil.rmtree(base, ignore_errors=True)
+        raise
 
 
 def _cap_decompressed(out, note):
@@ -1004,21 +1073,32 @@ def _declared_size(head, kind, off=0):
     return 0
 
 
-def _stream_copy(f, dst, limit):
+def _stream_copy(f, dst, limit, deadline=None):
     total = 0
     left = max(0, int(limit))
-    with open(dst, "wb") as out:
-        while left > 0:
-            chunk = f.read(min(1 << 20, left))
-            if not chunk:
-                break
-            out.write(chunk)
-            total += len(chunk)
-            left -= len(chunk)
+    temp = _atomic_temp_path(dst)
+    try:
+        with open(temp, "wb") as out:
+            while left > 0:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError("固件提取超过时间上限")
+                chunk = f.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                out.write(chunk)
+                total += len(chunk)
+                left -= len(chunk)
+        os.replace(temp, dst)
+    except Exception:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
     return total
 
 
-def _stream_decompress(kind, f, dst, note):
+def _stream_decompress(kind, f, dst, note, deadline=None):
     """流式解压到文件，避免把整个固件窗口（最大 512 MB）读进内存。"""
     if kind in ("gzip", "zlib"):
         d = (zlib.decompressobj(16 + zlib.MAX_WBITS) if kind == "gzip"
@@ -1032,27 +1112,38 @@ def _stream_decompress(kind, f, dst, note):
     total = 0
     truncated = False
     leftover = 0
-    with open(dst, "wb") as out:
-        while True:
-            chunk = f.read(1 << 20)
-            if not chunk:
-                break
-            room = MAX_UNPACK + 1 - total
-            try:
-                data = d.decompress(chunk, room)
-            except Exception as e:
-                raise RuntimeError(f"{kind} 解压失败: {e}")
-            if data:
-                if total + len(data) > MAX_UNPACK:
-                    out.write(data[:MAX_UNPACK - total])
-                    total = MAX_UNPACK
-                    truncated = True
+    temp = _atomic_temp_path(dst)
+    try:
+        with open(temp, "wb") as out:
+            while True:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError("固件解压超过时间上限")
+                chunk = f.read(1 << 20)
+                if not chunk:
                     break
-                out.write(data)
-                total += len(data)
-            if getattr(d, "eof", False):
-                leftover = len(getattr(d, "unused_data", b"") or b"")
-                break
+                room = MAX_UNPACK + 1 - total
+                try:
+                    data = d.decompress(chunk, room)
+                except Exception as e:
+                    raise RuntimeError(f"{kind} 解压失败: {e}")
+                if data:
+                    if total + len(data) > MAX_UNPACK:
+                        out.write(data[:MAX_UNPACK - total])
+                        total = MAX_UNPACK
+                        truncated = True
+                        break
+                    out.write(data)
+                    total += len(data)
+                if getattr(d, "eof", False):
+                    leftover = len(getattr(d, "unused_data", b"") or b"")
+                    break
+        os.replace(temp, dst)
+    except Exception:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
     if truncated:
         note = _note_add(note, f"解压结果超过 {MAX_UNPACK // (1024 * 1024)} MB，已截断")
     if leftover:
@@ -1117,6 +1208,7 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0, *, f
 
     out_dir = Path(__file__).resolve().parent.parent / "data" / "fw"
     out_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_fw_output_budget(out_dir)
     stem = p.stem.replace(" ", "_")[:40] or "firmware"
     note = ""
     image_need = _declared_size(head, kind, 0)
@@ -1183,14 +1275,15 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0, *, f
 
     if declared > 0 and available < min(declared, MAX_SCAN):
         note = _note_add(note, "文件在声明大小前结束")
-    dst = out_dir / f"{stem}_{offset:08x}.{_carve_ext(kind)}"
+    dst = _unique_file(out_dir, stem, offset, kind)
+    deadline = time.monotonic() + MAX_ARCHIVE_SECONDS
     out_len = 0
     truncated = declared > available
     try:
         if kind in ("gzip", "zlib", "bzip2", "xz", "lzma"):
             with p.open("rb") as f:
                 f.seek(offset)
-                out_len, note, incomplete = _stream_decompress(kind, f, dst, note)
+                out_len, note, incomplete = _stream_decompress(kind, f, dst, note, deadline)
                 truncated |= incomplete
         elif kind == "uimage":
             body = 0
@@ -1206,8 +1299,17 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0, *, f
             if len(payload) < body:
                 truncated = True
                 note = _note_add(note, f"头部声明 {body} 字节，实际截断")
-            with open(dst, "wb") as out:
-                out.write(payload)
+            temp = _atomic_temp_path(dst)
+            try:
+                with open(temp, "wb") as out:
+                    out.write(payload)
+                os.replace(temp, dst)
+            except Exception:
+                try:
+                    temp.unlink()
+                except OSError:
+                    pass
+                raise
             out_len = len(payload)
         elif kind in ("squashfs", "ext", "fat", "ubifs", "jffs2", "cramfs", "ubi",
                       "android_boot", "trx"):
@@ -1217,7 +1319,7 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0, *, f
             truncated |= need < (image_need or declared or available)
             with p.open("rb") as f:
                 f.seek(offset)
-                out_len = _stream_copy(f, dst, need)
+                out_len = _stream_copy(f, dst, need, deadline)
         elif kind == "zstd":
             raise RuntimeError("zstd 解压需要额外依赖，请先提取原始数据再用 zstd 解压")
         else:
@@ -1227,10 +1329,8 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0, *, f
                 note = _note_add(note, "仅复制原始字节，未解包或解密")
             with p.open("rb") as f:
                 f.seek(offset)
-                out_len = _stream_copy(f, dst, need)
+                out_len = _stream_copy(f, dst, need, deadline)
             truncated |= out_len < need
-    except RuntimeError:
-        raise
     except Exception as e:
         try:
             dst.unlink()
@@ -1631,6 +1731,7 @@ MAX_DIFF_FILES = 120000
 MAX_DIFF_ITEMS = 400
 MAX_HASH_FILE = 64 * 1024 * 1024
 MAX_HASH_TOTAL = 512 * 1024 * 1024
+MAX_DIFF_META_BYTES = 32 * 1024 * 1024
 _DIFF_META_SKIP = {"_takeapart_meta.json", "_symlinks.json"}
 
 
@@ -1658,7 +1759,10 @@ def _sha1_file(path, budget):
 
 def _load_rootfs_meta(root):
     try:
-        doc = json.loads((root / "_takeapart_meta.json").read_text(encoding="utf-8"))
+        meta_path = root / "_takeapart_meta.json"
+        if meta_path.stat().st_size > MAX_DIFF_META_BYTES:
+            return {}
+        doc = json.loads(meta_path.read_bytes().decode("utf-8", "replace"))
         return doc if isinstance(doc, dict) else {}
     except Exception:
         return {}
@@ -1672,48 +1776,51 @@ def _collect_tree(root, budget, state):
     links_meta = meta.get("symlinks") if isinstance(meta.get("symlinks"), dict) else {}
 
     def walk(base, relbase, depth):
-        if state["truncated"] or depth > 48:
+        if depth > 48:
             return
         try:
-            names = sorted(os.scandir(base), key=lambda e: e.name)
+            iterator = os.scandir(base)
         except OSError:
             return
-        for ent in names:
-            rel = (relbase + "/" + ent.name).lstrip("/")
-            if len(entries) >= MAX_DIFF_FILES:
-                state["truncated"] = True
-                return
-            try:
-                if ent.is_symlink():
-                    try:
-                        target = os.readlink(ent.path)
-                    except OSError:
-                        target = ""
-                    entries[rel] = {"type": "link", "target": target}
+        try:
+            for ent in iterator:
+                rel = (relbase + "/" + ent.name).lstrip("/")
+                if len(entries) >= MAX_DIFF_FILES:
+                    state["truncated"] = True
+                    return
+                try:
+                    if ent.is_symlink():
+                        try:
+                            target = os.readlink(ent.path)
+                        except OSError:
+                            target = ""
+                        entries[rel] = {"type": "link", "target": target}
+                        continue
+                    if ent.is_dir(follow_symlinks=False):
+                        entries[rel] = {"type": "dir"}
+                        walk(ent.path, rel, depth + 1)
+                        continue
+                except OSError:
                     continue
-                if ent.is_dir(follow_symlinks=False):
-                    entries[rel] = {"type": "dir"}
-                    walk(ent.path, rel, depth + 1)
+                if rel in _DIFF_META_SKIP:
                     continue
-            except OSError:
-                continue
-            if rel in _DIFF_META_SKIP:
-                continue
-            try:
-                st = ent.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            item = {"type": "file", "size": st.st_size}
-            if st.st_size <= MAX_HASH_FILE:
-                digest = _sha1_file(ent.path, budget)
-                if digest:
-                    item["sha1"] = digest
-            m = files_meta.get(rel) if isinstance(files_meta.get(rel), dict) else {}
-            if isinstance(m.get("mode"), int):
-                item["mode"] = m["mode"] & 0o7777
-            if isinstance(m.get("uid"), int):
-                item["uid"] = m["uid"]
-            entries[rel] = item
+                try:
+                    st = ent.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                item = {"type": "file", "size": st.st_size}
+                if st.st_size <= MAX_HASH_FILE:
+                    digest = _sha1_file(ent.path, budget)
+                    if digest:
+                        item["sha1"] = digest
+                m = files_meta.get(rel) if isinstance(files_meta.get(rel), dict) else {}
+                if isinstance(m.get("mode"), int):
+                    item["mode"] = m["mode"] & 0o7777
+                if isinstance(m.get("uid"), int):
+                    item["uid"] = m["uid"]
+                entries[rel] = item
+        finally:
+            iterator.close()
 
     walk(root, "", 0)
     for rel, m in links_meta.items():

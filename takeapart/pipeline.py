@@ -21,14 +21,25 @@ from . import hardware
 from . import hwaudit
 from . import modelfmt
 from . import svd_dtb
+from . import evidence_graph
+from . import cfg_core
+from . import fwcontainers
 
 MAX_AUTO_MODELS = 12
 MAX_ROOTFS_SCAN_FILES = 1500
 MAX_ROOTFS_SCAN_SECONDS = 30
 MAX_BINARY_PROBE_BYTES = 2 * 1024 * 1024
 MAX_SCRIPT_PROBE_BYTES = 256 * 1024
+MAX_PIPELINE_MODEL_BYTES = 2 * 1024 ** 3
 MAX_CHAINS = 40
 MAX_FINDINGS = 80
+MAX_CFG_ANCHORS = 12
+MAX_CFG_BYTES = 4096
+MAX_CFG_INSTRUCTIONS = 512
+MAX_CFG_BLOCKS = 128
+MAX_CFG_EDGES = 256
+MAX_CFG_DATAFLOW_LINKS = 256
+MAX_FIRMWARE_PARTITIONS = 32
 
 _MODEL_EXTS = frozenset({
     ".rknn", ".rkllm", ".onnx", ".tflite", ".gguf", ".ggml", ".safetensors",
@@ -74,6 +85,216 @@ def _file_uri(path_str: str) -> str:
     if not s:
         return "takeapart://workspace"
     return Path(s).name
+
+
+def _cfg_address(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value < (1 << 64) else None
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return int(text, 0 if text.lower().startswith("0x") else 10)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _cfg_arch(meta):
+    """Map a Ghidra processor label to the independent CFG decoder family."""
+    meta = meta if isinstance(meta, dict) else {}
+    proc = str(meta.get("proc") or "").strip()
+    low = proc.lower()
+    try:
+        bits = int(meta.get("bits") or 0)
+    except (TypeError, ValueError, OverflowError):
+        bits = 0
+    if low in {"metapc", "x86", "x86-64", "x64", "amd64"}:
+        return "x86-64" if bits >= 64 or low in {"x86-64", "x64", "amd64"} else "x86"
+    if "aarch64" in low or "arm64" in low or ("arm" in low and (bits >= 64 or ":64:" in low)):
+        return "arm64"
+    if low.startswith("arm") or "cortex" in low:
+        return "arm"
+    if "riscv" in low or low.startswith("rv"):
+        return "riscv64" if bits >= 64 or "64" in low else "riscv32"
+    return proc or ("x86-64" if bits >= 64 else "x86")
+
+
+def _collect_cfg_anchors(static_engine, static_meta, static_mmio):
+    """Attach small, deterministic CFG summaries to MMIO function anchors.
+
+    The pipeline only asks for bytes at functions already observed by the
+    static MMIO analysis.  It never scans the whole image, and it retains
+    block/edge IDs rather than embedding the full instruction stream in the
+    four-layer report.
+    """
+    if static_engine is None or not isinstance(static_meta, dict):
+        return []
+    if not hasattr(static_engine, "call") or getattr(static_engine, "busy", lambda: True)():
+        return []
+    source = str(static_meta.get("path") or "")[:1024]
+    arch = _cfg_arch(static_meta)
+    rows = []
+    seen = set()
+    for item in ((static_mmio or {}).get("items") or [])[:120]:
+        if not isinstance(item, dict):
+            continue
+        register = str(item.get("register") or "MMIO")[:120]
+        mmio_hex = str(item.get("mmio_hex") or "")[:64]
+        for fn in (item.get("functions") or [])[:8]:
+            if not isinstance(fn, dict):
+                continue
+            ea = _cfg_address(fn.get("ea"))
+            if ea is None or ea in seen or len(rows) >= MAX_CFG_ANCHORS:
+                continue
+            seen.add(ea)
+            try:
+                payload = static_engine.call("hex", {"ea": ea, "size": MAX_CFG_BYTES})
+            except Exception:
+                continue
+            if not isinstance(payload, dict) or not isinstance(payload.get("hex"), str):
+                continue
+            raw_hex = payload.get("hex", "").strip()
+            if not raw_hex or len(raw_hex) % 2 or len(raw_hex) > MAX_CFG_BYTES * 2:
+                continue
+            try:
+                raw = bytes.fromhex(raw_hex)
+            except ValueError:
+                continue
+            graph = cfg_core.analyze_bytes(
+                raw, arch=arch, base=ea, entry=ea, source=source,
+                max_bytes=MAX_CFG_BYTES, max_instructions=MAX_CFG_INSTRUCTIONS,
+                max_blocks=MAX_CFG_BLOCKS, max_edges=MAX_CFG_EDGES,
+            )
+            rows.append({
+                "register": register,
+                "mmio_hex": mmio_hex,
+                "function_name": str(fn.get("name") or "subroutine")[:160],
+                "function_ea": ea,
+                "decoder_available": bool(graph.get("decoder_available")),
+                "reason": str(graph.get("reason") or "")[:240],
+                "truncated": bool(graph.get("truncated")),
+                "stats": dict(graph.get("stats") or {}),
+                "blocks": [
+                    {
+                        "evidence_id": str(block.get("evidence_id") or "")[:80],
+                        "start": block.get("start"),
+                        "end": block.get("end"),
+                        "instruction_count": block.get("instruction_count", 0),
+                        "confidence": block.get("confidence", 0),
+                        "instructions": [str(item)[:80] for item in (block.get("instructions") or [])[:128]],
+                    }
+                    for block in (graph.get("blocks") or [])[:MAX_CFG_BLOCKS]
+                    if isinstance(block, dict)
+                ],
+                "edges": [
+                    {
+                        "evidence_id": str(edge.get("evidence_id") or "")[:80],
+                        "source": str(edge.get("source") or "")[:80],
+                        "target": str(edge.get("target") or "")[:80],
+                        "kind": str(edge.get("kind") or "")[:40],
+                        "confidence": edge.get("confidence", 0),
+                    }
+                    for edge in (graph.get("edges") or [])[:MAX_CFG_EDGES]
+                    if isinstance(edge, dict)
+                ],
+                "unknown": [
+                    {key: row.get(key) for key in ("address", "target", "kind", "confidence") if key in row}
+                    for row in (graph.get("unknown") or [])[:32]
+                    if isinstance(row, dict)
+                ],
+                "dataflow": {
+                    "links": [
+                        {key: row.get(key) for key in (
+                            "evidence_id", "source", "target", "definition_address",
+                            "use_address", "register", "kind", "confidence",
+                        ) if key in row}
+                        for row in (graph.get("dataflow") or {}).get("links", [])[:MAX_CFG_DATAFLOW_LINKS]
+                        if isinstance(row, dict)
+                    ],
+                    "unknown": [
+                        {key: row.get(key) for key in ("evidence_id", "use", "address", "register", "kind", "confidence") if key in row}
+                        for row in (graph.get("dataflow") or {}).get("unknown", [])[:32]
+                        if isinstance(row, dict)
+                    ],
+                    "registers": list((graph.get("dataflow") or {}).get("registers") or [])[:128],
+                    "iterations": int((graph.get("dataflow") or {}).get("iterations") or 0),
+                    "truncated": bool((graph.get("dataflow") or {}).get("truncated")),
+                    "method": str((graph.get("dataflow") or {}).get("method") or "")[:80],
+                },
+            })
+    return rows
+
+
+def _collect_firmware_partitions(path):
+    """Read a bounded container header and return stable partition locators.
+
+    This parses only RKFW/RKAF/FIT metadata. It never extracts bytes or copies
+    a whole image, so a multi-gigabyte update package remains a read-only,
+    low-memory input to the four-layer evidence graph.
+    """
+    p = Path(str(path or "").strip().strip('"'))
+    if not p.is_file():
+        return {"format": "", "partitions": [], "truncated": False, "error": ""}
+    try:
+        total = p.stat().st_size
+        if total < 4:
+            return {"format": "", "partitions": [], "truncated": False, "error": "头部不完整"}
+        with p.open("rb") as stream:
+            magic = stream.read(4)
+            stream.seek(0)
+            view = fwcontainers.View(stream, 0, total)
+            if magic == b"RKFW":
+                kind = "rkfw"
+                rows = fwcontainers.rockchip(view, kind)
+            elif magic == b"RKAF":
+                kind = "rkaf"
+                rows = fwcontainers.rockchip(view, kind)
+            elif magic == b"\xd0\x0d\xfe\xed":
+                kind = "fit"
+                rows = fwcontainers.fit_parts(view)
+            elif magic == b"UBI#":
+                from . import ubi
+                kind = "ubi"
+                volumes = ubi.inspect(view)
+                rows = [
+                    (
+                        f"{int(item.get('volume') or 0)}-{str(item.get('label') or 'volume')[:127]}"
+                        + (".ubifs" if item.get("ubifs") else ".img"),
+                        item.get("offset", 0),
+                        item.get("size", 0),
+                    )
+                    for item in volumes
+                    if isinstance(item, dict)
+                ]
+            else:
+                return {"format": "", "partitions": [], "truncated": False, "error": "未识别容器"}
+        rows = list(rows or [])[:MAX_FIRMWARE_PARTITIONS]
+        partitions = []
+        for name, offset, size in rows:
+            try:
+                off = max(0, int(offset))
+                length = max(0, int(size))
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not name or off > total or length > total - off:
+                continue
+            partitions.append({
+                "name": str(name)[:160],
+                "offset": off,
+                "size": length,
+                "format": kind,
+            })
+        return {
+            "format": kind,
+            "partitions": partitions,
+            "truncated": len(rows) >= MAX_FIRMWARE_PARTITIONS,
+            "error": "",
+        }
+    except Exception as exc:
+        return {"format": "", "partitions": [], "truncated": False,
+                "error": str(exc)[:240]}
 
 
 def _bounded_files(root: Path, limit: int, skip_dirs=(), deadline=None, stats=None):
@@ -300,6 +521,8 @@ def _collect_model_paths(explicit_models: list[str], root_dir: Path | None, acti
             p = Path(str(cand).strip().strip('"')).expanduser()
             if not p.is_file():
                 return
+            if p.stat().st_size > MAX_PIPELINE_MODEL_BYTES:
+                return
             key = os.path.normcase(str(p.resolve()))
             if key not in seen and len(out) < MAX_AUTO_MODELS:
                 seen.add(key)
@@ -380,6 +603,9 @@ def run_full_pipeline(
         root_p = Path(str(rootfs_path or "").strip().strip('"')).expanduser() if str(rootfs_path or "").strip() else None
         if root_p and not root_p.is_dir():
             root_p = None
+        firmware_partitions = _collect_firmware_partitions(fw_p) if fw_p else {
+            "format": "", "partitions": [], "truncated": False, "error": ""
+        }
 
         # 先收集端侧模型路径（含显式传入、当前打开模型与 rootfs 内置模型），以便在 rootfs 扫描时同步匹配加载器引用
         all_model_files = _collect_model_paths(model_paths or [], root_p, active_model_path)
@@ -446,6 +672,7 @@ def run_full_pipeline(
                 static_mmio = static_engine.call("mmio", {"board_pins": bpins})
             except Exception:
                 static_mmio = None
+        cfg_anchors = _collect_cfg_anchors(static_engine, static_meta, static_mmio)
 
         # ---------------- Layer 4: 端侧 AI 模型静态解析与安全审计 ----------------
         analyzed_models: list[dict] = []
@@ -879,6 +1106,13 @@ def run_full_pipeline(
                 "components": len((hw_model or {}).get("components") or []),
                 "nets": len((hw_model or {}).get("nets") or []),
                 "audit_summary": (hw_audit or {}).get("summary") or {},
+                # Bounded raw anchors let the evidence graph retain a stable
+                # designator -> net hop without duplicating the complete board
+                # model in every report.
+                "pin_map": [
+                    {"peripheral": str(k), "nets": list(v or [])[:8]}
+                    for k, v in list((bpins or {}).items())[:80]
+                ],
             },
             "hwmap": {
                 "present": bool(hwmap_data),
@@ -892,6 +1126,29 @@ def run_full_pipeline(
                 "peripherals_enabled": ((hwmap_data or {}).get("stats") or {}).get("peripherals_enabled", 0),
                 "subdevices": ((hwmap_data or {}).get("stats") or {}).get("subdevices", 0),
                 "board_correlation": board_corr.get("summary") or {},
+                "peripherals": [
+                    {
+                        "name": p.get("name") or p.get("label") or "",
+                        "node": p.get("path") or p.get("node") or "",
+                        "base": p.get("base_hex") or p.get("base") or "",
+                        "status": p.get("status") or "",
+                        "compatible": list(p.get("compatible") or [])[:4],
+                    }
+                    for p in list((hwmap_data or {}).get("peripherals") or [])[:120]
+                    if isinstance(p, dict)
+                ],
+                "correlation_items": [
+                    {
+                        "kind": it.get("kind") or "",
+                        "verdict": it.get("verdict") or "",
+                        "dt_side": it.get("dt_side") or "",
+                        "board_side": it.get("board_side") or "",
+                        "components": list(it.get("components") or [])[:12],
+                        "nets": list(it.get("nets") or [])[:12],
+                    }
+                    for it in list(board_corr.get("items") or [])[:120]
+                    if isinstance(it, dict)
+                ],
             },
             "firmware": {
                 "present": bool(fw_p or root_p or static_meta),
@@ -902,6 +1159,34 @@ def run_full_pipeline(
                 "elf_total": ((rootfs_health or {}).get("elf_summary") or {}).get("count", 0),
                 "credentials": (rootfs_health or {}).get("credentials", 0),
                 "mmio_xrefs": len((static_mmio or {}).get("items") or []),
+                "mmio_items": [
+                    {
+                        "register": item.get("register") or "",
+                        "mmio_hex": item.get("mmio_hex") or "",
+                        "category": item.get("category") or "",
+                        "functions": [
+                            {"name": fn.get("name") or "", "ea": fn.get("ea")}
+                            for fn in list(item.get("functions") or [])[:8]
+                            if isinstance(fn, dict)
+                        ],
+                    }
+                    for item in list((static_mmio or {}).get("items") or [])[:120]
+                    if isinstance(item, dict)
+                ],
+                "cfg_anchors": cfg_anchors,
+                "container_format": firmware_partitions.get("format") or "",
+                "partitions": [
+                    {
+                        "name": str(part.get("name") or "")[:160],
+                        "offset": int(part.get("offset") or 0),
+                        "size": int(part.get("size") or 0),
+                        "format": str(part.get("format") or "")[:32],
+                    }
+                    for part in (firmware_partitions.get("partitions") or [])[:MAX_FIRMWARE_PARTITIONS]
+                    if isinstance(part, dict)
+                ],
+                "partitions_truncated": bool(firmware_partitions.get("truncated")),
+                "partitions_error": str(firmware_partitions.get("error") or "")[:240],
             },
             "models": {
                 "present": bool(analyzed_models),
@@ -923,7 +1208,7 @@ def run_full_pipeline(
             "low": sum(1 for f in findings if f["severity"] == "low"),
             "elapsed_ms": round((time.time() - t0) * 1000, 1),
         }
-        return {
+        report = {
             "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "summary": summary,
             "stages": stages,
@@ -932,6 +1217,7 @@ def run_full_pipeline(
             "binaries": rootfs_links["binaries"][:20],
             "rootfs_scan": rootfs_links.get("scan") or {},
         }
+        return evidence_graph.attach(report)
     finally:
         if temp_hw is not None:
             temp_hw.reset()
@@ -998,12 +1284,22 @@ def to_sarif(report: dict) -> dict:
 def to_markdown(report: dict) -> str:
     sm = report.get("summary") or {}
     st = report.get("stages") or {}
+    fw_stage = st.get("firmware") or {}
+    if fw_stage.get("rootfs_path"):
+        fw_label = (f"解包目录 `{os.path.basename(fw_stage['rootfs_path'])}`（ELF {fw_stage.get('elf_total', 0)} 个 · "
+                    f"关键交互进程 {fw_stage.get('binaries_linked', 0)} 个）")
+    else:
+        fw_label = os.path.basename(fw_stage.get("static_path") or fw_stage.get("firmware_path") or "") or "未加载"
+    partitions = fw_stage.get("partitions") or []
+    if partitions:
+        fw_label += f"（{fw_stage.get('container_format') or '容器'} 分区 {len(partitions)} 个，偏移可复核）"
     lines = [
         "# TakeApart 全链路安全审计报告（物理硬件 → 设备树/BSP → 固件/二进制 → 端侧模型）",
         "",
         f"- 生成时间：{report.get('generated_at') or ''}",
         f"- 覆盖层级：**{sm.get('stages_active', 0)} / 4 层** · 识别主控：**{sm.get('soc') or '未标注'}** · 最高跨层深度：**{sm.get('max_layers_spanned', 0)} 层**",
         f"- 因果链路：**{sm.get('chains_total', 0)} 条** · 安全发现：**高危 {sm.get('high', 0)} / 中危 {sm.get('medium', 0)} / 低危 {sm.get('low', 0)}**（其中跨层复合风险 **{sm.get('cross_layer_findings', 0)}** 项）",
+        f"- 证据图：**{len((report.get('evidence_graph') or {}).get('nodes') or [])} 个节点 / {len((report.get('evidence_graph') or {}).get('edges') or [])} 条边**，节点 ID 可用于复核原始路径、偏移和地址。",
         "",
         "## 一、四层资产概览",
         "",
@@ -1013,10 +1309,7 @@ def to_markdown(report: dict) -> str:
         + (f"（启用外设 {st['hwmap']['peripherals_enabled']} · 从设备 {st['hwmap']['subdevices']}"
            + (f" · NPU {', '.join(st['hwmap']['npu_nodes'])}" if st["hwmap"].get("npu_nodes") else "")
            + "）" if st.get("hwmap", {}).get("present") else ""),
-        f"3. **固件 / 二进制**："
-        + (f"解包目录 `{os.path.basename(st['firmware']['rootfs_path'])}`（ELF {st['firmware']['elf_total']} 个 · 关键交互进程 {st['firmware']['binaries_linked']} 个）"
-           if st.get("firmware", {}).get("rootfs_path")
-           else (os.path.basename(st.get("firmware", {}).get("static_path") or st.get("firmware", {}).get("firmware_path") or "") or "未加载")),
+        f"3. **固件 / 二进制**：{fw_label}",
         f"4. **端侧 AI 模型**：共 {st.get('models', {}).get('count', 0)} 个"
         + (f"（高危 {st['models']['high_risk']} 个）" if st.get("models", {}).get("present") else ""),
         "",
@@ -1026,7 +1319,8 @@ def to_markdown(report: dict) -> str:
     for idx, ch in enumerate(report.get("chains") or [], 1):
         lines.append(f"### {idx}. [{ch['severity'].upper()}] {ch['title']}（贯通 {ch['layers_spanned']} 层）")
         for hop in (ch.get("hops") or []):
-            lines.append(f"- **{hop['badge']}**：`{hop['label']}` — {hop.get('detail') or ''}")
+            eid = f" · evidence_id=`{hop['evidence_id']}`" if hop.get("evidence_id") else ""
+            lines.append(f"- **{hop['badge']}**：`{hop['label']}` — {hop.get('detail') or ''}{eid}")
         if ch.get("remediation"):
             lines.append(f"- *建议*：{ch['remediation']}")
         lines.append("")
@@ -1039,7 +1333,7 @@ def to_markdown(report: dict) -> str:
         lines.append(f"- **[{f['severity'].upper()} · {tag} · `{f['rule_id']}`] {f['title']}**")
         lines.append(f"  - 详情：{f['detail']}")
         if f.get("locations"):
-            loc_s = " → ".join(f"[{x['layer']}] `{x['label']}`" for x in f["locations"])
+            loc_s = " → ".join(f"[{x['layer']}] `{x['label']}`" + (f" (`{x['evidence_id']}`)" if x.get("evidence_id") else "") for x in f["locations"])
             lines.append(f"  - 证据链：{loc_s}")
         if f.get("remediation"):
             lines.append(f"  - 修复建议：{f['remediation']}")

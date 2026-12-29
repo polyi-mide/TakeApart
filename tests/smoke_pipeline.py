@@ -320,6 +320,16 @@ def main():
         assert sm["cross_layer_findings"] >= 4, sm
         assert isinstance(rep.get("rootfs_scan"), dict), rep.get("rootfs_scan")
         assert "truncated" in rep["rootfs_scan"], rep["rootfs_scan"]
+        graph = rep.get("evidence_graph") or {}
+        assert graph.get("version") == 1 and graph.get("nodes") and graph.get("edges"), graph
+        ids = [n.get("evidence_id") for n in graph["nodes"]]
+        assert len(ids) == len(set(ids)) and all(str(x).startswith("ev-") for x in ids), ids[:3]
+        assert all(h.get("evidence_id") for c in rep["chains"] for h in c.get("hops") or []), "hop evidence id missing"
+        cfg_anchors = rep["stages"]["firmware"].get("cfg_anchors") or []
+        assert cfg_anchors and any(a.get("blocks") for a in cfg_anchors), cfg_anchors
+        assert any(str(n.get("label") or "").startswith("CFG 基本块") for n in graph["nodes"]), graph
+        assert any(str(e.get("relation") or "").startswith("cfg_") for e in graph["edges"]), graph
+        print(f"    evidence graph: {len(graph['nodes'])} nodes, {len(graph['edges'])} edges, stable IDs verified")
         hint = next(item for item in rep["stages"]["models"]["items"] if item["name"] == rkllm_hint.name)
         assert hint["format"] == "rkllm" and hint["format_confidence"] == "extension", hint
         assert hint["extension_only"] is True, hint

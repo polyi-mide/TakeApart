@@ -5,6 +5,7 @@ command at a Linux/WSL gdb or use `target remote` for ELF/pwn work).
 """
 
 import ctypes
+import ipaddress
 import os
 import re
 import shlex
@@ -26,6 +27,46 @@ from .runtime_paths import directory_alias, runtime_dir
 
 _win_helpers = None
 _win_helpers_lock = threading.Lock()
+
+MAX_MEM_WRITE_BYTES = 1024 * 1024
+MAX_MI_LINE_CHARS = 64 * 1024
+MAX_MI_ARG_CHARS = 64 * 1024
+MAX_CONSOLE_LINE_CHARS = 8 * 1024
+MAX_MI_PARSE_DEPTH = 64
+MAX_ATTACH_OUTPUT_BYTES = 32 * 1024 * 1024
+MAX_ATTACH_READ_BYTES = 64 * 1024
+MAX_ATTACH_LINE_BYTES = 64 * 1024
+
+
+def validate_remote_target(value):
+    """Validate GDB's host:port target syntax before it reaches MI."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if len(text) > 256 or any(ch.isspace() for ch in text):
+        raise ValueError("远程目标必须是 host:port，不能包含空白或过长内容")
+    host = ""
+    port_text = ""
+    if text.startswith("["):
+        end = text.find("]")
+        if end <= 1 or end + 2 > len(text) or text[end + 1] != ":":
+            raise ValueError("远程目标必须是 [IPv6]:端口")
+        host, port_text = text[1:end], text[end + 2:]
+        try:
+            ipaddress.IPv6Address(host.split("%", 1)[0])
+        except ValueError as exc:
+            raise ValueError("IPv6 地址非法") from exc
+    else:
+        if text.count(":") != 1:
+            raise ValueError("远程目标必须是 host:port 或 [IPv6]:port")
+        host, port_text = text.rsplit(":", 1)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", host or ""):
+            raise ValueError("远程主机名或 IPv4 地址非法")
+        if host.startswith(".") or host.endswith(".") or ".." in host:
+            raise ValueError("远程主机名非法")
+    if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+        raise ValueError("远程端口必须在 1-65535 范围内")
+    return text
 
 
 def _win():
@@ -78,6 +119,53 @@ def _win():
     return _win_helpers
 
 
+def _pid_creation_token(pid):
+    """Return a process-creation token for PID-reuse protection."""
+    if os.name != "nt":
+        # Linux exposes a boot-stable start tick in /proc/<pid>/stat.  Keeping
+        # the boot id with it prevents a PID reused after reboot from matching.
+        try:
+            stat_path = f"/proc/{int(pid)}/stat"
+            with open(stat_path, "rb") as handle:
+                text = handle.read().decode("ascii", "replace")
+            _comm, rest = text.rsplit(") ", 1)
+            fields = rest.split()
+            if len(fields) <= 19:
+                return None
+            boot = ""
+            try:
+                with open("/proc/sys/kernel/random/boot_id", "rb") as handle:
+                    boot = handle.read().decode("ascii", "replace").strip()
+            except OSError:
+                pass
+            return (boot, fields[19])
+        except (OSError, ValueError, UnicodeError):
+            return None
+    try:
+        wh = _win()
+        if wh is None:
+            return None
+        k32 = wh[0]
+        from ctypes import wintypes
+        if not hasattr(k32, "GetProcessTimes"):
+            k32.GetProcessTimes.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
+                                            ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME),
+                                            ctypes.POINTER(wintypes.FILETIME)]
+            k32.GetProcessTimes.restype = wintypes.BOOL
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return None
+        try:
+            created = wintypes.FILETIME()
+            if not k32.GetProcessTimes(h, ctypes.byref(created), None, None, None):
+                return None
+            return (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return None
+
+
 # ----------------------------- MI parsing -----------------------------
 
 def _parse_cstr(s, i):
@@ -128,7 +216,9 @@ def _parse_key(s, i):
     return s[i:j].strip(), j
 
 
-def _parse_value(s, i):
+def _parse_value(s, i, depth=0):
+    if depth > MAX_MI_PARSE_DEPTH:
+        raise ValueError("GDB MI 嵌套层数超过上限")
     while i < len(s) and s[i] == " ":
         i += 1
     if i >= len(s):
@@ -147,7 +237,7 @@ def _parse_value(s, i):
             key, i = _parse_key(s, i)
             if i < len(s) and s[i] == "=":
                 i += 1
-                val, i = _parse_value(s, i)
+                val, i = _parse_value(s, i, depth + 1)
                 d[key] = val
             else:
                 d[key] = True
@@ -163,7 +253,7 @@ def _parse_value(s, i):
             if i >= len(s) or s[i] == "]":
                 break
             if s[i] == '"' or s[i] in "{[":
-                val, i = _parse_value(s, i)
+                val, i = _parse_value(s, i, depth + 1)
             else:
                 # elements may be bare tokens or name=value (e.g. frame={...})
                 j = i
@@ -171,7 +261,7 @@ def _parse_value(s, i):
                     j += 1
                 if j < len(s) and s[j] == "=":
                     key = s[i:j].strip()
-                    val, i = _parse_value(s, j + 1)
+                    val, i = _parse_value(s, j + 1, depth + 1)
                     val = {key: val}
                 else:
                     k = i
@@ -209,8 +299,34 @@ def _parse_results(s):
     return d
 
 
+def _safe_parse_results(s):
+    try:
+        return _parse_results(s)
+    except (ValueError, RecursionError):
+        return {}
+
+
 def _mi_cstr(s):
-    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    text = str(s or "")
+    if len(text) > MAX_MI_ARG_CHARS:
+        raise ValueError("GDB 参数过长")
+    if any(ord(ch) < 32 and ch not in ("\t",) for ch in text):
+        raise ValueError("GDB 参数不能包含换行或控制字符")
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _strict_scalar(value, label, pattern, limit=256):
+    raw = str(value or "")
+    if any(ord(ch) < 32 and ch not in ("\t",) for ch in raw):
+        raise ValueError(f"{label}不能包含控制字符")
+    text = raw.strip()
+    if not text or len(text) > limit or not re.fullmatch(pattern, text):
+        raise ValueError(f"{label}格式非法")
+    return text
+
+
+def _strict_address(value):
+    return _strict_scalar(value, "地址", r"(?:0[xX][0-9a-fA-F]+|[0-9]+)", 64)
 
 
 def _hexdump_text(data, base):
@@ -317,6 +433,8 @@ class GdbSession:
         self.exited = False
         self.active = False
         self.pid = None
+        self._owns_inferior = False
+        self._inferior_token = None
         self.stop_reason = ""
         self.stop_detail = {}
         self.stop_seq = 0
@@ -373,7 +491,7 @@ class GdbSession:
         low = stripped.lower()
         if low.endswith("gdb.exe: warning:") or low.endswith("gdb-multiarch.exe: warning:"):
             return
-        self.console.append(text)
+        self.console.append(text[:MAX_CONSOLE_LINE_CHARS])
         self.console_seq += 1
 
     def _ingest(self, line):
@@ -392,7 +510,7 @@ class GdbSession:
 
         if prefix == "^":
             klass, _, tail = rest.partition(",")
-            payload = _parse_results(tail) if tail else {}
+            payload = _safe_parse_results(tail) if tail else {}
             if token is not None:
                 try:
                     tok = int(token)
@@ -410,7 +528,7 @@ class GdbSession:
 
         if prefix == "*":
             klass, _, tail = rest.partition(",")
-            payload = _parse_results(tail) if tail else {}
+            payload = _safe_parse_results(tail) if tail else {}
             if klass == "running":
                 self.running = True
                 self.stopped = False
@@ -448,7 +566,7 @@ class GdbSession:
 
         if prefix == "=":
             klass, _, tail = rest.partition(",")
-            payload = _parse_results(tail) if tail else {}
+            payload = _safe_parse_results(tail) if tail else {}
             if klass in ("breakpoint-created", "breakpoint-modified"):
                 self._store_bkpt(payload.get("bkpt"))
             elif klass == "breakpoint-deleted":
@@ -460,6 +578,7 @@ class GdbSession:
             elif klass == "thread-group-started":
                 if payload.get("pid") and not self.remote:  # 远端 PID 不属于本机
                     self.pid = int(payload.get("pid"))
+                    self._inferior_token = _pid_creation_token(self.pid)
             elif klass == "thread-group-exited":
                 self.running = False
                 self.stopped = False
@@ -484,7 +603,19 @@ class GdbSession:
 
     def _reader_loop(self, proc):
         try:
-            for line in proc.stdout:
+            while True:
+                line = proc.stdout.readline(MAX_MI_LINE_CHARS)
+                if not line:
+                    break
+                if len(line) >= MAX_MI_LINE_CHARS and not line.endswith(("\n", "\r")):
+                    # 丢弃同一条超长 MI/console 行的剩余片段，避免把恶意输出
+                    # 拼成一个巨大字符串或把截断内容误当成 MI 响应。
+                    while True:
+                        tail = proc.stdout.readline(MAX_MI_LINE_CHARS)
+                        if not tail or tail.endswith(("\n", "\r")):
+                            break
+                    self._log("[gdb] 已丢弃超过 64 KiB 的单行输出")
+                    continue
                 if self.proc is not proc:
                     return
                 self._ingest(line.rstrip("\r\n"))
@@ -572,9 +703,11 @@ class GdbSession:
                     stderr=subprocess.STDOUT, text=True, bufsize=1,
                     encoding="utf-8", errors="replace",
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    start_new_session=(os.name != "nt"),
                 )
             except FileNotFoundError:
                 raise RuntimeError(f"找不到 GDB: {argv[0]}（请在设置里指定路径）")
+            lifecycle.track(self.proc)
             self.active = True
             self.exited = False
             self.running = False
@@ -619,12 +752,14 @@ class GdbSession:
     def _load_locked(self, path, remote, arch, probe):
         self._probe = probe
         self.file_path = "" if probe and not path else os.path.abspath(path)
-        self.remote = (remote or "").strip()
+        self.remote = validate_remote_target(remote)
         self.arch = arch or "x86-64"
         self.exited = False
         self.stopped = False
         self.running = False
         self.pid = None
+        self._owns_inferior = False
+        self._inferior_token = None
         self.stop_reason = ""
         self.breakpoints = {}
         self.modules = []
@@ -695,6 +830,7 @@ class GdbSession:
             if cwd:
                 self.send(f"-environment-cd {_mi_cstr(cwd)}", timeout=10)
             self.send(f"-exec-arguments {_mi_cstr(args or '')}", timeout=10)
+            self._owns_inferior = True
             self.exited = False
             self.entry_stopped = False
             has_main = False
@@ -725,9 +861,10 @@ class GdbSession:
             base = os.path.dirname(self._ascii_path)
             if base and os.path.isdir(base) and _is_ascii(base):
                 cwd = base
-        out_path = os.path.join(
-            tempfile.gettempdir(),
-            f"takeapart_out_{os.getpid()}_{int(time.time() * 1000)}.txt")
+        # Include a per-process marker so stale cleanup remains safe when the
+        # operating system reuses a PID before the next launch.
+        out_fd, out_path = tempfile.mkstemp(
+            prefix=lifecycle.temp_output_prefix(), suffix=".txt")
         argv = [self.file_path]
         if args:
             try:
@@ -735,9 +872,10 @@ class GdbSession:
             except ValueError:
                 argv += args.split()
         f_in = open(stdin_file, "rb")
-        f_out = open(out_path, "wb")
+        f_out = os.fdopen(out_fd, "wb")
         kw = dict(stdin=f_in, stdout=f_out, stderr=subprocess.STDOUT,
-                  creationflags=0x00000004 | getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                  creationflags=0x00000004 | getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                  start_new_session=(os.name != "nt"))
         if cwd and os.path.isdir(cwd):
             kw["cwd"] = cwd
         try:
@@ -745,39 +883,49 @@ class GdbSession:
         except OSError as e:
             f_in.close()
             f_out.close()
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
             raise RuntimeError(f"启动目标失败: {e}")
         self._attach = {"popen": popen, "f_in": f_in, "f_out": f_out,
                         "out": out_path, "tail_stop": False, "pos": 0, "buf": b""}
+        self._owns_inferior = True
         self._log(f"[takeapart] stdin 重定向启动 pid={popen.pid}: {self.file_path} < {stdin_file}")
         self._log("[takeapart] 程序 stdout 将转发到本控制台（目标为块缓冲，输出可能延迟到退出）")
-        self.send(f"-target-attach {popen.pid}", timeout=30)
-        self._resume_all_threads(popen.pid)
-        self.stop_reason = ""
-        self.stop_detail = {}
-        self.entry_stopped = False
-        if stop_at_main:
-            try:
-                self.send("-break-insert -t main", timeout=10)
-            except Exception:
-                base = self._image_base(popen.pid)
-                rva = self._entry_rva()
-                if base is not None and rva is not None:
-                    self.entry_stopped = True
-                    try:
-                        self.send(f"-break-insert -t *{base + rva:#x}", timeout=10)
-                        self._log(f"[takeapart] 无 main 符号，断在程序入口 {base + rva:#x}")
-                    except Exception:
-                        self._log("[takeapart] 入口断点设置失败，可手动设断点")
-                else:
-                    self._log("[takeapart] 无 main 符号，可手动设断点")
-        self.exited = False
-        self._attach_skip_loader = True
-        self.send("-exec-continue", timeout=15)
-        self.running = True
-        self.stopped = False
-        threading.Thread(target=self._tail_output, args=(self._attach,),
-                         name="attach-out", daemon=True).start()
-        return {"mode": "attach-stdin", "pid": popen.pid, "stdout": out_path}
+        try:
+            self.send(f"-target-attach {popen.pid}", timeout=30)
+            self._resume_all_threads(popen.pid)
+            self.stop_reason = ""
+            self.stop_detail = {}
+            self.entry_stopped = False
+            if stop_at_main:
+                try:
+                    self.send("-break-insert -t main", timeout=10)
+                except Exception:
+                    base = self._image_base(popen.pid)
+                    rva = self._entry_rva()
+                    if base is not None and rva is not None:
+                        self.entry_stopped = True
+                        try:
+                            self.send(f"-break-insert -t *{base + rva:#x}", timeout=10)
+                            self._log(f"[takeapart] 无 main 符号，断在程序入口 {base + rva:#x}")
+                        except Exception:
+                            self._log("[takeapart] 入口断点设置失败，可手动设断点")
+                    else:
+                        self._log("[takeapart] 无 main 符号，可手动设断点")
+            self.exited = False
+            self._attach_skip_loader = True
+            self.send("-exec-continue", timeout=15)
+            self.running = True
+            self.stopped = False
+            threading.Thread(target=self._tail_output, args=(self._attach,),
+                             name="attach-out", daemon=True).start()
+            return {"mode": "attach-stdin", "pid": popen.pid, "stdout": out_path}
+        except Exception:
+            self._cleanup_attach()
+            self._owns_inferior = False
+            raise
 
     def _image_base(self, pid=None):
         if os.name != "nt":
@@ -890,7 +1038,14 @@ class GdbSession:
             try:
                 with open(at["out"], "rb") as rf:
                     rf.seek(at["pos"])
-                    data = rf.read()
+                    size = os.fstat(rf.fileno()).st_size
+                    if size > MAX_ATTACH_OUTPUT_BYTES:
+                        at["output_limit"] = True
+                        lifecycle.kill_tree(at.get("popen"), timeout=2.0, wait=0.5)
+                        self._log("[takeapart] 目标 stdout 超过 32 MiB，已终止目标")
+                        return b""
+                    data = rf.read(min(MAX_ATTACH_READ_BYTES,
+                                       max(0, MAX_ATTACH_OUTPUT_BYTES - at["pos"])))
                     at["pos"] = rf.tell()
             except Exception:
                 return b""
@@ -906,6 +1061,9 @@ class GdbSession:
                     lines.append(b"")
             else:
                 at["buf"] = lines.pop()
+                if len(at["buf"]) > MAX_ATTACH_LINE_BYTES:
+                    at["buf"] = b""
+                    self._log("[takeapart] 目标 stdout 单行超过 64 KiB，已截断")
             for raw in lines:
                 raw = raw.rstrip(b"\r")
                 if not raw.strip():
@@ -1053,8 +1211,18 @@ class GdbSession:
         self._cleanup_attach()
         proc = self.proc
         inferior = None
-        if proc and proc.poll() is None and not self.remote and not self.exited:
-            inferior = self.pid
+        if proc and proc.poll() is None and not self.remote and not self.exited and self._owns_inferior:
+            current_token = _pid_creation_token(self.pid) if self.pid else None
+            if self.pid and self._inferior_token is not None and current_token == self._inferior_token:
+                inferior = self.pid
+            else:
+                self._log("[takeapart] 无法确认目标 PID 身份，跳过终止以避免误杀复用进程")
+        elif proc and proc.poll() is None and not self.remote and not self.exited and self.pid:
+            # 外部附加的目标由 GDB 负责 detach，绝不由 TakeApart 终止。
+            try:
+                self.send("-target-detach", timeout=8)
+            except Exception:
+                pass
         if proc and proc.poll() is None:
             try:
                 proc.stdin.write("-gdb-exit\n")
@@ -1066,6 +1234,8 @@ class GdbSession:
             except Exception:
                 lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
         self._close_proc_pipes(proc)
+        if proc is not None:
+            lifecycle.untrack(proc)
         # gdb 退出时 attach 上的目标会被 detach 继续存活，补一刀确保不残留
         if inferior and lifecycle.is_pid_alive(inferior):
             lifecycle.kill_pid_tree(inferior, timeout=2.0)
@@ -1085,6 +1255,8 @@ class GdbSession:
         self.stopped = False
         self.exited = False
         self.pid = None
+        self._owns_inferior = False
+        self._inferior_token = None
         with self._io_cv:
             self._results.clear()
             self._awaiting = None
@@ -1126,8 +1298,13 @@ class GdbSession:
         if proc is not None:
             lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
             self._close_proc_pipes(proc)
-        if pid and not self.exited:
-            lifecycle.kill_pid_tree(pid, timeout=2.0)
+            lifecycle.untrack(proc)
+        if pid and not self.exited and self._owns_inferior:
+            current_token = _pid_creation_token(pid)
+            if self._inferior_token is not None and self._inferior_token == current_token:
+                lifecycle.kill_pid_tree(pid, timeout=2.0)
+            else:
+                self._log("[takeapart] 强杀路径无法确认目标 PID 身份，跳过终止")
         tmp = getattr(self, "_ascii_temp", "")
         self._ascii_temp = ""
         self._remove_temp(tmp)
@@ -1171,12 +1348,14 @@ class GdbSession:
             spec = (spec or "").strip()
             if not spec:
                 raise RuntimeError("断点表达式为空")
+            if len(spec) > 512 or any(ord(ch) < 32 and ch not in ("\t",) for ch in spec):
+                raise RuntimeError("断点表达式过长或包含控制字符")
             arg = spec
             if re.match(r"^0x[0-9a-fA-F]+$", spec):
                 arg = "*" + spec
             elif spec.startswith("*"):
                 arg = spec
-            payload = self.send(f"-break-insert {arg}", timeout=15)
+            payload = self.send(f"-break-insert {_mi_cstr(arg)}", timeout=15)
             bp = payload.get("bkpt") or {}
             # MI 不保证为 -break-insert 发 =breakpoint-created 通知，直接把结果记进状态，
             # 否则界面要等到下一次 -break-list 才看得到新断点。
@@ -1195,6 +1374,8 @@ class GdbSession:
         with self._lock:
             self._require()
             cond = (cond or "").strip()
+            if len(cond) > 512:
+                raise RuntimeError("条件表达式过长")
             cmd = f"-break-condition {int(number)}"
             if cond:
                 cmd += " " + _mi_cstr(cond)
@@ -1230,6 +1411,8 @@ class GdbSession:
             expr = (expr or "").strip()
             if not expr:
                 raise RuntimeError("观察表达式为空")
+            if len(expr) > 512:
+                raise RuntimeError("观察表达式过长")
             flag = {"write": "", "read": " -r", "access": " -a"}.get(kind, "")
             if re.match(r"^0x[0-9a-fA-F]+$", expr):
                 expr = f"*(int*){expr}"
@@ -1274,9 +1457,7 @@ class GdbSession:
     def thread_select(self, tid):
         with self._lock:
             self._require()
-            tid = str(tid).strip().strip('"')
-            if not tid:
-                raise RuntimeError("线程 id 为空")
+            tid = _strict_scalar(tid, "线程 id", r"[0-9]+(?:\.[0-9]+)?", 32)
             self.send(f"-thread-select {tid}", timeout=10)
             self.thread_id = tid
             self.frame_level = 0
@@ -1312,11 +1493,12 @@ class GdbSession:
             if not getattr(self, "_ascii_path", ""):
                 raise RuntimeError("请先“加载”目标程序（用于符号与断点），再附加进程")
             pid = int(pid)
-            if pid <= 0:
+            if pid <= 0 or pid == os.getpid():
                 raise RuntimeError("进程 PID 非法")
             if self.stopped and not self.exited and self.pid:
                 raise RuntimeError("当前已有被调试进程，请先“结束”再附加")
             before = self.stop_seq
+            self._owns_inferior = False
             self._log(f"[takeapart] 附加进程 pid={pid}")
             self.send(f"-target-attach {pid}", timeout=30)
             deadline = time.time() + 8
@@ -1332,6 +1514,8 @@ class GdbSession:
     def evaluate(self, expr):
         with self._lock:
             self._require()
+            if len(str(expr or "")) > 8192:
+                raise RuntimeError("表达式过长")
             payload = self.send(f"-data-evaluate-expression {_mi_cstr(expr)}", timeout=10)
             return payload.get("value", "")
 
@@ -1339,7 +1523,7 @@ class GdbSession:
         with self._lock:
             self._require()
             length = max(1, min(int(length), 65536))
-            start = addr
+            start = _strict_address(addr)
             payload = self.send(f"-data-read-memory-bytes {start} {length}", timeout=15)
             blocks = payload.get("memory") or []
             if not blocks:
@@ -1370,21 +1554,26 @@ class GdbSession:
     def mem_write(self, addr, hexdata):
         with self._lock:
             self._require()
+            start = _strict_address(addr)
+            if any(ord(ch) < 32 for ch in str(hexdata or "")):
+                raise RuntimeError("写入数据包含控制字符")
             hexclean = re.sub(r"[^0-9a-fA-F]", "", hexdata or "")
             if len(hexclean) < 2 or len(hexclean) % 2:
                 raise RuntimeError("写入数据必须是偶数长度的十六进制")
-            self.send(f"-data-write-memory-bytes {addr} {hexclean}", timeout=10)
+            if len(hexclean) // 2 > MAX_MEM_WRITE_BYTES:
+                raise RuntimeError(f"单次内存写入不能超过 {MAX_MEM_WRITE_BYTES // 1024} KiB")
+            self.send(f"-data-write-memory-bytes {start} {hexclean}", timeout=10)
             self._snap = None
-            return {"addr": addr, "bytes": len(hexclean) // 2}
+            return {"addr": start, "bytes": len(hexclean) // 2}
 
     def reg_write(self, name, value):
         with self._lock:
             self._require()
-            if not re.match(r"^[A-Za-z0-9_]+$", name or ""):
-                raise RuntimeError("寄存器名非法")
-            self.send(f"-gdb-set ${name}={value}", timeout=10)
+            reg = _strict_scalar(name, "寄存器名", r"[A-Za-z_][A-Za-z0-9_]*", 64)
+            val = _strict_scalar(value, "寄存器值", r"(?:0[xX][0-9a-fA-F]+|[-+]?[0-9]+)", 128)
+            self.send(f"-gdb-set ${reg}={val}", timeout=10)
             self._snap = None
-            return {"reg": name, "value": value}
+            return {"reg": reg, "value": val}
 
     # ---------- snapshot ----------
     def _fetch_regs(self):
