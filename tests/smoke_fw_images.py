@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from takeapart import firmware, rootfs, flashfs, fwmagic
+from takeapart import firmware, rootfs, flashfs, fwmagic, server
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from smoke_rootfs import build_tiny_ext, build_tiny_squashfs
 
@@ -327,6 +327,18 @@ class Images(unittest.TestCase):
         self.assertEqual(header["format"], "Linux Image")
         self.assertEqual(header["arch"], "loongarch64")
         self.assertTrue(header["zboot"])
+
+    def test_arm64_efi_stub_static_open_is_rejected_before_ghidra(self):
+        image = bytearray(128)
+        image[:2] = b"MZ"
+        image[7] = 0x14
+        image[56:60] = b"ARM\x64"
+        src = self.folder / "arm64-efi-kernel.bin"
+        src.write_bytes(image)
+        with self.assertRaises(server.HTTPException) as ctx:
+            server.static_open(server.OpenReq(path=str(src)))
+        self.assertEqual(ctx.exception.status_code, 422)
+        self.assertIn("Linux EFI zImage", str(ctx.exception.detail))
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

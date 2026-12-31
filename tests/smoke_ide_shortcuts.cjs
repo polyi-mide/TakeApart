@@ -19,6 +19,9 @@ for (const needle of [
 ]) {
   if (!app.includes(needle)) throw new Error(`IDE interaction contract missing: ${needle}`);
 }
+if (!/if \(\$\$\("\.modal"\)\.some\(\(m\) => !m\.classList\.contains\("hidden"\)\)\) return;/.test(app)) {
+  throw new Error("global IDE shortcuts must pause while a modal is open");
+}
 if (!fs.readFileSync(path.join(root, "web/js/features.js"), "utf8").includes("model-floating")) {
   throw new Error("floating overlay escape contract missing");
 }

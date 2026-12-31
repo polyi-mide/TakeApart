@@ -109,6 +109,10 @@ def main():
     # Python smoke environment without WebView2 installed.
     old_system = sys.modules.get("System")
     old_webview = sys.modules.get("webview")
+    old_creation_token = desktop.lifecycle.process_creation_token
+    old_process_name = desktop.lifecycle.process_name
+    old_alive = desktop.lifecycle.is_pid_alive
+    old_kill_tree = desktop.lifecycle.kill_pid_tree
     system = types.ModuleType("System")
     system.Action = lambda fn: fn
     sys.modules["System"] = system
@@ -116,6 +120,30 @@ def main():
     fake_webview.create_window = lambda *args, **kwargs: _FakeWindow()
     sys.modules["webview"] = fake_webview
     try:
+        # PID cleanup must reject a recycled PID whose creation token differs.
+        cleanup_calls = []
+        desktop.lifecycle.process_creation_token = lambda pid: {
+            1234: "new-token", 5678: "child-token"
+        }.get(int(pid))
+        desktop.lifecycle.process_name = lambda pid: "msedgewebview2.exe"
+        desktop.lifecycle.is_pid_alive = lambda pid: True
+        desktop.lifecycle.kill_pid_tree = lambda pid, timeout=2.5: cleanup_calls.append(pid)
+        desktop._cleanup_webview_remnants({1234: "old-token", 5678: "child-token", 9012: None})
+        assert cleanup_calls == [5678], "recycled or unidentified BrowserProcessId must not be terminated"
+
+        pid_map = {}
+        for pid in range(3000, 3300):
+            native = types.SimpleNamespace(
+                InvokeRequired=False,
+                IsDisposed=False,
+                webview=types.SimpleNamespace(
+                    CoreWebView2=types.SimpleNamespace(BrowserProcessId=pid)
+                ),
+            )
+            desktop._capture_webview_pid(types.SimpleNamespace(native=native), pid_map)
+        assert len(pid_map) == 256 and 3000 not in pid_map and 3299 in pid_map, \
+            "BrowserProcessId identity map must remain bounded"
+
         for _ in range(5):
             win = _FakeWindow()
             started = time.monotonic()
@@ -192,6 +220,10 @@ def main():
             assert len(fallback_api._closed_ids) <= 256
         print("DESKTOP POPUP CLOSE SMOKE: PASS x5")
     finally:
+        desktop.lifecycle.process_creation_token = old_creation_token
+        desktop.lifecycle.process_name = old_process_name
+        desktop.lifecycle.is_pid_alive = old_alive
+        desktop.lifecycle.kill_pid_tree = old_kill_tree
         if old_system is None:
             sys.modules.pop("System", None)
         else:

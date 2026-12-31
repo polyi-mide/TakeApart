@@ -818,7 +818,11 @@ class GdbSession:
             self._require()
             if self.running:
                 raise RuntimeError("程序正在运行，请先暂停")
-            if os.name == "nt" and not self.remote and (self.exited or not self.stopped):
+            # MinGW GDB can load a Linux ELF for symbols, but Windows cannot
+            # create that ELF as a local inferior.  Reject it before GDB emits
+            # the opaque Win32 error 193, regardless of whether this session
+            # happens to be stopped from an earlier run.
+            if os.name == "nt" and not self.remote:
                 target = getattr(self, "_ascii_path", "")
                 if target and os.path.isfile(target):
                     with open(target, "rb") as stream:

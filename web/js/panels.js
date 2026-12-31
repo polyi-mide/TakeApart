@@ -376,6 +376,10 @@
   // especially easy to hit while a Ghidra job is changing task state.
   let taskRequestSeq = 0;
   window.taInvalidatePanelModal = (id) => {
+    if (id === "nativeModal") {
+      NATIVE_UI.requestSeq += 1;
+      setNativeBusy(false);
+    }
     if (id === "taskModal") taskRequestSeq += 1;
     if (id === "skillsModal") skillsRequestSeq += 1;
     if (id === "pipeDiffModal") {
@@ -687,6 +691,8 @@
     if (nativeModal) {
       nativeModal.addEventListener("click", async (e) => {
         if (e.target.id === "nativeModal" || e.target.dataset.close) {
+          NATIVE_UI.requestSeq += 1;
+          setNativeBusy(false);
           closeModal("nativeModal");
           return;
         }

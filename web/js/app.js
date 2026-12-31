@@ -2401,6 +2401,11 @@ function wireEvents() {
         return;
       }
     }
+    // Do not let global IDE shortcuts operate the hidden workspace behind a
+    // dialog.  F5/F9/F10 and Ctrl+1…6 are especially surprising while a
+    // settings, browse, attach, or project modal is open.  Modal-local
+    // handlers still run first during the event's target/bubble phase.
+    if ($$(".modal").some((m) => !m.classList.contains("hidden"))) return;
     if (e.ctrlKey && e.key.toLowerCase() === "g") {
       e.preventDefault(); $("#gotoAddr").focus(); $("#gotoAddr").select();
       return;
@@ -2510,18 +2515,21 @@ async function saveSettings() {
 let browseCurrent = "";
 let browseMode = "open";
 let browseInputSelector = "";
+let browseRequestSeq = 0;
 async function openBrowse(mode = "open", targetSelector = "") {
+  const requestSeq = ++browseRequestSeq;
   browseMode = mode;
   browseInputSelector = targetSelector || "";
   openModal("browseModal");
   let start = S.settings.last_path || "";
   if (start) start = start.replace(/[\\/][^\\/]*$/, "") || start;
   if (!start) start = "C:\\";
-  await browseTo(start);
+  await browseTo(start, requestSeq);
 }
-async function browseTo(path) {
+async function browseTo(path, requestSeq = ++browseRequestSeq) {
   try {
     const data = await api(`/api/fs?path=${encodeURIComponent(path || "")}`);
+    if (requestSeq !== browseRequestSeq || $("#browseModal").classList.contains("hidden")) return;
     browseCurrent = data.path || "";
     $("#browsePath").value = browseCurrent;
     const drives = data.drives || [];
@@ -2536,6 +2544,7 @@ async function browseTo(path) {
     }
     $("#browseList").innerHTML = parts.join("") || `<div class="panehint">空目录</div>`;
   } catch (e) {
+    if (requestSeq !== browseRequestSeq || $("#browseModal").classList.contains("hidden")) return;
     toast(e.message, "error");
   }
 }
@@ -5332,18 +5341,22 @@ async function fwRunDiff() {
 
 /* ============================ attach process ============================ */
 let procs = [];
+let procRequestSeq = 0;
 async function openAttach() {
+  const requestSeq = ++procRequestSeq;
   openModal("attachModal");
   $("#procFilter").value = "";
-  await loadProcs();
+  await loadProcs(requestSeq);
 }
-async function loadProcs() {
+async function loadProcs(requestSeq = ++procRequestSeq) {
   $("#procList").innerHTML = `<div class="panehint">读取进程列表…</div>`;
   try {
     const r = await api("/api/proc/list");
+    if (requestSeq !== procRequestSeq || $("#attachModal").classList.contains("hidden")) return;
     procs = r.processes || [];
     renderProcs();
   } catch (e) {
+    if (requestSeq !== procRequestSeq || $("#attachModal").classList.contains("hidden")) return;
     $("#procList").innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
   }
 }
@@ -6311,6 +6324,8 @@ function openModal(id) {
 }
 function closeModal(id) {
   const el = $("#" + id);
+  if (id === "attachModal") procRequestSeq += 1;
+  if (id === "browseModal") browseRequestSeq += 1;
   if (el) el.classList.add("hidden");
   if (!el) return;
   el.setAttribute("aria-hidden", "true");

@@ -1478,7 +1478,14 @@ def static_open(req: OpenReq):
         with target.open("rb") as fh:
             head = fh.read(128)
         zboot_header = native_core.native_header(head, max_bytes=128)
-        if zboot_header.get("zboot"):
+        # Both the classic ``MZ\0\0zimg`` form and the EFI-stub ARM64 Image
+        # form can begin with a valid-looking PE header.  The latter is
+        # identified by native_core as a Linux Image with ``efi_stub``.  Keep
+        # it out of the Ghidra PE route as well, otherwise a real kernel can
+        # spend minutes in the wrong loader before timing out.
+        if zboot_header.get("zboot") or (
+                zboot_header.get("format") == "Linux Image"
+                and zboot_header.get("efi_stub")):
             arch = zboot_header.get("arch") or "unknown"
             raise HTTPException(
                 status_code=422,

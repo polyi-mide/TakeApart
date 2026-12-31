@@ -62,6 +62,8 @@ assert.match(features, /window\.taLoadHwmap = async function[\s\S]*const request
   "hardware map loading must not render a superseded target");
 assert.match(features, /const runHwmapCorrelate = async[\s\S]*const requestSeq = \+\+HWMAP_UI\.requestSeq[\s\S]*if \(requestSeq !== HWMAP_UI\.requestSeq\) return;/,
   "SVD/DTB correlation must ignore a response after another map request");
+assert.match(features, /btnHwmapApply\.addEventListener\("click", async[\s\S]*const requestSeq = \+\+HWMAP_UI\.requestSeq[\s\S]*refreshStaticAfterHwmap\(requestSeq\)[\s\S]*if \(requestSeq === HWMAP_UI\.requestSeq\) btnHwmapApply\.disabled = false;/,
+  "hardware-map apply must ignore stale injection responses and button state");
 assert.match(features, /window\.taOnStaticClosed = function \(\) \{[\s\S]*HWMAP_UI\.requestSeq \+= 1;/,
   "closing a static target must invalidate a pending hardware map load");
 assert.match(features, /async function refreshStaticAfterHwmap\(requestSeq = HWMAP_UI\.requestSeq\)[\s\S]*return requestSeq === HWMAP_UI\.requestSeq;/,
@@ -74,6 +76,8 @@ assert.match(features, /const requestSeq = \+\+HWMAP_UI\.requestSeq;[\s\S]*api\(
   "closing the hardware map must ignore a late close response");
 assert.match(panels, /requestSeq: 0[\s\S]*if \(requestSeq !== NATIVE_UI\.requestSeq\) return;/,
   "native triage must ignore stale results after the target path changes");
+assert.match(panels, /id === "nativeModal"[\s\S]*NATIVE_UI\.requestSeq \+= 1[\s\S]*setNativeBusy\(false\)/,
+  "closing native triage must invalidate an in-flight result");
 assert.match(panels, /nativePath\.addEventListener\("input"[\s\S]{0,420}NATIVE_UI\.requestSeq \+= 1/,
   "native triage must invalidate old results while editing its target path");
 assert.match(panels, /let pipeOptionsSeq = 0[\s\S]*if \(requestSeq !== pipeOptionsSeq\) return;/,
@@ -102,6 +106,10 @@ assert.match(app, /el\.setAttribute\("role", "dialog"\)[\s\S]*el\.setAttribute\(
   "modal opening must expose a dialog role and visible accessibility state");
 assert.match(app, /function closeModal\(id\)[\s\S]*el\.setAttribute\("aria-hidden", "true"\)[\s\S]*previous\.focus\(\)/,
   "modal closing must hide the dialog and restore keyboard focus");
+assert.match(app, /let procRequestSeq = 0[\s\S]*async function loadProcs\(requestSeq = \+\+procRequestSeq\)[\s\S]*requestSeq !== procRequestSeq[\s\S]*attachModal/,
+  "attach process list must discard a response after close or refresh");
+assert.match(app, /let browseRequestSeq = 0[\s\S]*async function browseTo\(path, requestSeq = \+\+browseRequestSeq\)[\s\S]*requestSeq !== browseRequestSeq[\s\S]*browseModal/,
+  "file browser must discard a response after navigation or close");
 assert.match(panels, /document\.addEventListener\("keydown", \(e\) => \{[\s\S]*e\.key !== "Escape" \|\| e\.defaultPrevented\) return;/,
   "panel Escape handling must not close a second stacked modal after the global handler");
 assert.match(app, /String\(h\.kind \|\| ""\)\.toLowerCase\(\) === "ubifs"/,

@@ -329,6 +329,63 @@ def is_pid_alive(pid):
         return False
 
 
+def process_creation_token(pid):
+    """Return a process creation token suitable for PID-reuse checks.
+
+    Windows recycles numeric PIDs.  Callers that remember a PID for later
+    cleanup should capture this token at discovery time and compare it again
+    immediately before terminating the process.  The token deliberately has
+    no path or command-line data.  ``None`` means the operating system denied
+    the query and callers must fail closed when identity matters.
+    """
+    try:
+        target = int(pid)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if target <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = _kernel32()
+            if k32 is None:
+                return None
+            handle = k32.OpenProcess(0x1000, False, target)
+            if not handle:
+                return None
+            try:
+                class FILETIME(ctypes.Structure):
+                    _fields_ = [("dwLowDateTime", wintypes.DWORD),
+                                ("dwHighDateTime", wintypes.DWORD)]
+                created = FILETIME()
+                exited = FILETIME()
+                kernel = FILETIME()
+                user = FILETIME()
+                k32.GetProcessTimes.argtypes = [
+                    wintypes.HANDLE, ctypes.POINTER(FILETIME),
+                    ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME),
+                    ctypes.POINTER(FILETIME)]
+                k32.GetProcessTimes.restype = wintypes.BOOL
+                if not k32.GetProcessTimes(handle, ctypes.byref(created),
+                                          ctypes.byref(exited), ctypes.byref(kernel),
+                                          ctypes.byref(user)):
+                    return None
+                return (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return None
+    try:
+        with open(f"/proc/{target}/stat", "r", encoding="ascii", errors="ignore") as fh:
+            fields = fh.read().rsplit(")", 1)[-1].split()
+        # The post-comm fields start at Linux stat field 3.  Field 22
+        # (starttime) therefore has zero-based index 19 in this suffix.
+        return fields[19] if len(fields) > 19 else None
+    except Exception:
+        return None
+
+
 def kill_pid_tree(pid, timeout=4.0):
     """按 pid 结束整棵进程树（gdb 这类非 Popen 管理的已知 pid 也用这个）。"""
     try:

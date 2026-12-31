@@ -303,7 +303,18 @@ def _capture_webview_pid(win, pid_set):
                 if core is not None:
                     pid = int(core.BrowserProcessId)
                     if pid > 0:
-                        pid_set.add(pid)
+                        token = lifecycle.process_creation_token(pid)
+                        if isinstance(pid_set, dict):
+                            # A popup can be opened repeatedly during a long
+                            # desktop session.  Keep the identity map bounded
+                            # so exited browser PIDs cannot accumulate forever.
+                            if pid not in pid_set and len(pid_set) >= 256:
+                                pid_set.pop(next(iter(pid_set)), None)
+                            pid_set[pid] = token
+                        else:
+                            # Keep compatibility with callers/tests that pass
+                            # the historical set[int] container.
+                            pid_set.add(pid)
             except Exception:
                 pass
 
@@ -384,13 +395,43 @@ def _cleanup_webview_remnants(browser_pids):
     except Exception:
         cache_dir = None
     # 合并 UI 线程捕获到的 BrowserProcessId 与当前进程直接派生的 msedgewebview2.exe 子进程（覆盖半初始化即关窗场景）
-    all_pids = set(browser_pids or ())
+    legacy_pid_set = not isinstance(browser_pids, dict)
+    if isinstance(browser_pids, dict):
+        known = {}
+        for raw_pid, token in list(browser_pids.items())[-256:]:
+            try:
+                known[int(raw_pid)] = token
+            except (TypeError, ValueError, OverflowError):
+                continue
+    else:
+        known = {}
+        for raw_pid in list(browser_pids or ())[-256:]:
+            try:
+                known[int(raw_pid)] = None
+            except (TypeError, ValueError, OverflowError):
+                continue
     try:
-        all_pids.update(lifecycle.child_pids(os.getpid(), ("msedgewebview2.exe",)))
+        for pid in lifecycle.child_pids(os.getpid(), ("msedgewebview2.exe",)):
+            try:
+                pid = int(pid)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            known.setdefault(pid, lifecycle.process_creation_token(pid))
     except Exception:
         pass
-    for pid in all_pids:
+    for pid, expected_token in known.items():
         try:
+            if lifecycle.process_name(pid).lower() != "msedgewebview2.exe":
+                continue
+            current_token = lifecycle.process_creation_token(pid)
+            if expected_token is not None:
+                if current_token is None or current_token != expected_token:
+                    continue
+            elif not legacy_pid_set:
+                # The new mapping always carries an identity token.  If the
+                # OS denied that query, refusing to kill is safer than falling
+                # back to a name-only check against a recycled PID.
+                continue
             if lifecycle.is_pid_alive(pid):
                 lifecycle.kill_pid_tree(pid, timeout=2.5)
         except Exception:
@@ -612,7 +653,10 @@ def main():
     token = session_auth.get_token()
     base = f"http://127.0.0.1:{port}"
     url = f"{base}/?token={token}"
-    browser_pids = set()
+    # Keep PID plus creation token so a recycled PID cannot make shutdown kill
+    # an unrelated process.  _capture_webview_pid still accepts set[int] for
+    # compatibility with tests and older embedders.
+    browser_pids = {}
     fallback_proc = None
     server, th = start_server(port)
     try:

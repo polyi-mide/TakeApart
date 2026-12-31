@@ -234,6 +234,18 @@ def main():
         assert modern["counts"]["layers"] == 1 and modern["counts"]["blobs"] == 1, modern
         assert modern["layers"][0]["name"] == "modern_conv"
         assert modern["layers"][0]["type"] == "Convolution"
+
+        # A tiny safetensors header must not be able to force giant Python
+        # integer multiplication or return unbounded shape metadata.
+        huge_shape = Path(tmp) / "huge-shape.safetensors"
+        header = json.dumps({
+            "evil": {"dtype": "F32", "shape": [int("1" + "0" * 1000)],
+                     "data_offsets": [0, 0]},
+        }, separators=(",", ":")).encode("utf-8")
+        huge_shape.write_bytes(struct.pack("<Q", len(header)) + header)
+        report = modelfmt.analyze(huge_shape)
+        assert report["tensors"][0]["shape"] == []
+        assert report["tensors"][0]["params"] == 1
     print("MODEL CONTAINERS: PASS")
 
 

@@ -24,5 +24,7 @@ assertMatch(/async function mdlRun\(\)[\s\S]*const requestSeq = MDL\.requestSeq[
   "model runner results must not update a different model");
 assertMatch(/async function mdlOpen\(path\)[\s\S]*if \(MDL\.closePromise\) await MDL\.closePromise;/,
   "model open must wait for the page's initial close cleanup");
+assertMatch(/mdlStringsInfo[\s\S]*const stringsBtn = \$\("#btnMdlStrings"\)[\s\S]*stringsBtn\.disabled = false;/,
+  "model close/open must re-enable string scanning after a stale request");
 
 console.log("MODEL UI SMOKE: PASS");

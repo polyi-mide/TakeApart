@@ -45,6 +45,8 @@ async function mdlOpen(path) {
     MDL.path = d.path || path;
     MDL.data = d;
     MDL.stringsLoaded = false;
+    const stringsBtn = $("#btnMdlStrings");
+    if (stringsBtn) stringsBtn.disabled = false;
     $("#mdlPath").value = MDL.path;
     $("#mdlTensorFilter").value = "";
     $("#mdlMetaFilter").value = "";
@@ -102,6 +104,8 @@ async function _mdlCloseImpl() {
   $("#mdlStorages").innerHTML = "";
   $("#mdlStringList").innerHTML = "";
   $("#mdlStringsInfo").textContent = "按需扫描，默认读取前 8MB";
+  const stringsBtn = $("#btnMdlStrings");
+  if (stringsBtn) stringsBtn.disabled = false;
   $("#mdlHex").innerHTML = "";
   $("#mdlHexInfo").textContent = "";
   $("#mdlRunOut").textContent = "";

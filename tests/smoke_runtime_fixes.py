@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest.mock import patch
 
@@ -20,6 +21,26 @@ from takeapart.static_engine import StaticEngine
 
 
 class WorkerTests(unittest.TestCase):
+    def test_windows_local_elf_run_is_rejected_before_gdb_error_193(self):
+        if os.name != "nt":
+            self.skipTest("Windows-only local inferior guard")
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "linux-elf"
+            target.write_bytes(b"\x7fELF" + bytes(128))
+            session = gdb_engine.GdbSession()
+            session.active = True
+            session.remote = ""
+            session.exited = False
+            session.stopped = True
+            session.running = False
+            session._ascii_path = str(target)
+            session.proc = types.SimpleNamespace(poll=lambda: None)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "Windows 无法直接运行 ELF"):
+                    session.run(stop_at_main=False)
+            finally:
+                session.proc = None
+
     def test_configured_job_memory_limit_is_bounded(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(lifecycle.configured_job_memory_limit(), 0)

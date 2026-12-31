@@ -1135,18 +1135,25 @@
     const btnHwmapApply = $("#btnHwmapApply");
     if (btnHwmapApply) {
       btnHwmapApply.addEventListener("click", async () => {
+        const requestSeq = ++HWMAP_UI.requestSeq;
         try {
           btnHwmapApply.disabled = true;
           const st = await api("/api/hwmap/apply", { method: "POST" });
+          if (requestSeq !== HWMAP_UI.requestSeq) return;
           HWMAP_UI.state = st;
-          if (S.meta) HWMAP_UI.mmio = await api("/api/static/mmio");
-          await refreshStaticAfterHwmap();
+          if (S.meta) {
+            HWMAP_UI.mmio = await api("/api/static/mmio");
+            if (requestSeq !== HWMAP_UI.requestSeq) return;
+          }
+          if (!await refreshStaticAfterHwmap(requestSeq)) return;
+          if (requestSeq !== HWMAP_UI.requestSeq) return;
           renderHwmapTab();
           toast("已将外设结构体与寄存器符号注入当前反编译目标", "ok", 3200);
         } catch (e) {
+          if (requestSeq !== HWMAP_UI.requestSeq) return;
           toast(e.message, "error", 5000);
         } finally {
-          btnHwmapApply.disabled = false;
+          if (requestSeq === HWMAP_UI.requestSeq) btnHwmapApply.disabled = false;
         }
       });
     }

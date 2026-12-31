@@ -33,6 +33,11 @@ MAX_EXT_OPS = 50
 MAX_GGUF_HEADERS = 20_000
 MAX_GGUF_ARRAY_ITEMS = 200_000
 MAX_SAFETENSORS_HEADER_BYTES = 32 * 1024 * 1024
+# Shape metadata is untrusted.  Saturating parameter counts prevents a small
+# header containing enormous dimensions from forcing huge Python integers or
+# expensive decimal formatting.
+MAX_PARAM_COUNT = (1 << 63) - 1
+MAX_SHAPE_DIM = 1 << 32
 MAX_PICKLE_ARG_BYTES = 16 * 1024 * 1024
 MAX_PICKLE_FILE_BYTES = 64 * 1024 * 1024
 MAX_PADDLE_VARS = 30_000
@@ -188,8 +193,34 @@ def _clip(s, n=400):
 def _prod(seq):
     n = 1
     for x in seq:
-        n *= max(0, int(x))
+        try:
+            value = int(x)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if value <= 0:
+            return 0
+        if isinstance(value, int) and value.bit_length() > 63:
+            return MAX_PARAM_COUNT
+        if n > MAX_PARAM_COUNT // value:
+            return MAX_PARAM_COUNT
+        n *= value
     return n
+
+
+def _bounded_shape(values, limit=12):
+    """Return a small, sane shape summary for untrusted model metadata."""
+    out = []
+    try:
+        for raw in values or ():
+            if len(out) >= limit:
+                break
+            value = int(raw)
+            if value < 0 or value > MAX_SHAPE_DIM:
+                return []
+            out.append(value)
+    except (TypeError, ValueError, OverflowError):
+        return []
+    return out
 
 
 def _align(n, a):
@@ -657,10 +688,7 @@ def _analyze_safetensors(p: Path):
             bad += 1
             continue
         dtype = str(info.get("dtype") or "?")
-        try:
-            shape = [int(x) for x in (info.get("shape") or [])][:12]
-        except Exception:
-            shape = []
+        shape = _bounded_shape(info.get("shape") or [], limit=12)
         offs = info.get("data_offsets") or [0, 0]
         try:
             s, e = int(offs[0]), int(offs[1])
@@ -1693,7 +1721,7 @@ def _analyze_rknn(p: Path, size: int):
             seen_tnames.add(tname)
             dt = str(td.get("dtype") or td.get("type") or td.get("data_type") or "INT8").strip().upper()
             raw_dims = td.get("dims") or td.get("shape") or td.get("size") or []
-            shape = [int(x) for x in raw_dims if isinstance(x, (int, float)) and int(x) >= 0][:8]
+            shape = _bounded_shape(raw_dims, limit=8)
             params = _prod(shape) if shape else 0
             b_sz = int(td.get("bytes") or td.get("n_bytes") or (params * _DTYPE_ITEMSZ.get(dt, 1)))
             t_off = int(td.get("offset") or (48 if w_sz else 0))
@@ -1833,7 +1861,7 @@ def _analyze_npy(p: Path, size: int):
     except Exception as e:
         raise ValueError(f"npy 头解析失败: {e}")
     descr = str(d.get("descr", "?"))
-    shape = [int(x) for x in d.get("shape", [])]
+    shape = _bounded_shape(d.get("shape", []), limit=16)
     m = re.match(r"[<>|=]?([a-zA-Z])(\d+)", descr)
     itemsize = int(m.group(2)) if m else 1
     if descr in ("|O", "|S") or "V" in descr:
@@ -1888,7 +1916,7 @@ def _analyze_npz(p: Path, size: int):
             if isinstance(h, dict):
                 descr = str(h.get("descr", "?"))
                 try:
-                    shape = [int(x) for x in h.get("shape", [])]
+                    shape = _bounded_shape(h.get("shape", []), limit=16)
                 except Exception:
                     shape = []
             rows.append({"name": i.filename, "dtype": descr, "shape": shape,
