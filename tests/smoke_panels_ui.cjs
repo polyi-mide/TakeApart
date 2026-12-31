@@ -123,6 +123,10 @@ assert.match(app, /const detailSig = \[[\s\S]*Array\.isArray\(st\.regs\) \? st\.
   "debug detail rendering must notice register/frame data becoming ready");
 assert.match(app, /if \(st\.stopped && !st\.exited && \(!Array\.isArray\(st\.regs\) \|\| st\.regs\.length === 0\)\)[\s\S]*refreshDebug\(true\)/,
   "debug polling must retry a transient empty register snapshot");
+assert.match(app, /function hwPipelineSourceSignature\(body\)[\s\S]*static: String\(S\.meta && S\.meta\.path/,
+  "cross-layer results must bind to the current asset and static target signature");
+assert.match(app, /const sourceSig = hwPipelineSourceSignature\(pbody\)[\s\S]*sourceSig === hwPipelineSourceSignature\(hwBuildPipelineBody\(\)\)/,
+  "cross-layer completion must discard results when an input asset changed while running");
 assert.match(app, /let openRequestSeq = 0[\s\S]*const requestSeq = \+\+openRequestSeq[\s\S]*pollOpenJob\(requestSeq\)/,
   "static opening must bind the Ghidra job to one request generation");
 assert.match(app, /async function pollOpenJob\(requestSeq = openRequestSeq\)[\s\S]*if \(requestSeq !== openRequestSeq\) return false;/,

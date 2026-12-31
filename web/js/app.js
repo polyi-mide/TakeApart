@@ -3970,6 +3970,17 @@ function hwBuildPipelineBody() {
   const mdl = ($("#hwCrossModel") && $("#hwCrossModel").value.trim()) || "";
   return { board, hwmap, firmware, rootfs, models: mdl ? [mdl] : [] };
 }
+function hwPipelineSourceSignature(body) {
+  const b = body && typeof body === "object" ? body : {};
+  return JSON.stringify({
+    board: String(b.board || ""),
+    hwmap: String(b.hwmap || ""),
+    firmware: String(b.firmware || ""),
+    rootfs: String(b.rootfs || ""),
+    models: Array.isArray(b.models) ? b.models.map((x) => String(x || "")) : [],
+    static: String(S.meta && S.meta.path || ""),
+  });
+}
 
 function hwToolsBox() {
   return $("#hwCrossTools");
@@ -4081,6 +4092,7 @@ async function hwCrossRun() {
   const runSeq = (S.hw.crossRunSeq || 0) + 1;
   S.hw.crossRunSeq = runSeq;
   const boardPath = pbody.board;
+  const sourceSig = hwPipelineSourceSignature(pbody);
   // Clear previous results before starting a new request so a failed or
   // partial rerun can never leave stale cross-layer evidence on screen.
   S.hw.pipeline = null;
@@ -4093,7 +4105,13 @@ async function hwCrossRun() {
     }
     const [pipeRes, crossRes] = await Promise.all(tasks);
     const boardStillCurrent = !boardPath || (!!S.hw.state && S.hw.state.path === boardPath);
-    if (runSeq !== S.hw.crossRunSeq || !boardStillCurrent) return;
+    const sourceStillCurrent = sourceSig === hwPipelineSourceSignature(hwBuildPipelineBody());
+    if (runSeq !== S.hw.crossRunSeq || !boardStillCurrent || !sourceStillCurrent) {
+      if (runSeq === S.hw.crossRunSeq && !sourceStillCurrent) {
+        box.innerHTML = `<div class="panehint">分析期间输入资产发生变化，已丢弃旧结果。请重新运行全链路分析。</div>`;
+      }
+      return;
+    }
     S.hw.pipeline = pipeRes;
     if (crossRes && S.hw.state) S.hw.cross = crossRes;
     hwRenderCross();
