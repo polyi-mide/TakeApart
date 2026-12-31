@@ -1096,6 +1096,25 @@
         clearInterval(browserPopupWatch);
         browserPopupWatch = 0;
       }
+      // A browser popup can disappear without going through the in-page
+      // close button.  Use a keepalive request so a running assistant or
+      // model runner is stopped before its window is gone.  The backend
+      // model-close route also performs its own ownership-checked stop.
+      if (POPUP_MODE === "agent" && S.agent && S.agent.running) {
+        try {
+          fetch("/api/agent/stop", {
+            method: "POST", keepalive: true,
+            headers: API_TOKEN ? { "X-TakeApart-Token": API_TOKEN } : {},
+          }).catch(() => {});
+        } catch (_) { /* pagehide cleanup is best effort */ }
+      } else if (POPUP_MODE === "model") {
+        try {
+          fetch("/api/model/close", {
+            method: "POST", keepalive: true,
+            headers: API_TOKEN ? { "X-TakeApart-Token": API_TOKEN } : {},
+          }).catch(() => {});
+        } catch (_) { /* pagehide cleanup is best effort */ }
+      }
     });
 
     // 顶部与面板小窗按钮
