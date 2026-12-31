@@ -1035,7 +1035,7 @@
     if (POPUP_MODE === "agent" || POPUP_MODE === "model") {
       document.body.dataset.popup = POPUP_MODE;
       document.title = POPUP_MODE === "agent" ? "TakeApart · 分析助手小窗" : "TakeApart · 模型分析小窗";
-      if (POPUP_MODE === "agent") {
+      if (POPUP_MODE === "agent" && window.__taPopupAgentOwnsTask) {
         const head = $("#wsAgent .aghead");
         if (head) {
           const bar = document.createElement("div");

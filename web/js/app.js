@@ -5892,6 +5892,7 @@ async function agSendText(text) {
     agentOpenSettings();
     return;
   }
+  if (document.body?.dataset?.popup === "agent") window.__taPopupAgentOwnsTask = true;
   try {
     const ctxPayload = window.taBuildChatContext ? window.taBuildChatContext() : {
       addr: S.curEA ? hx(S.curEA) : "",
@@ -5968,6 +5969,7 @@ async function agQuickOverview() {
   S.agent.quickBusy = true;
   btn.disabled = true;
   btn.textContent = "剖析中…";
+  if (document.body?.dataset?.popup === "agent") window.__taPopupAgentOwnsTask = true;
   try {
     const r = await api("/api/agent/quick", {
       method: "POST", body: {

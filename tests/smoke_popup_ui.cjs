@@ -6,8 +6,13 @@ const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
 const source = fs.readFileSync(path.join(root, "web", "js", "features.js"), "utf8");
-assert.match(source, /if \(POPUP_MODE === "agent"\)[\s\S]*\/api\/agent\/stop[\s\S]*keepalive:\s*true/,
-  "closing an agent popup must always best-effort stop its backend task");
+const appSource = fs.readFileSync(path.join(root, "web", "js", "app.js"), "utf8");
+assert.match(source, /POPUP_MODE === "agent" && window\.__taPopupAgentOwnsTask[\s\S]*\/api\/agent\/stop[\s\S]*keepalive:\s*true/,
+  "closing an agent popup must stop only a task owned by that popup");
+assert.match(appSource, /async function agSendText[\s\S]*__taPopupAgentOwnsTask = true/,
+  "agent popup chat must register task ownership before sending");
+assert.match(appSource, /async function agQuickOverview[\s\S]*__taPopupAgentOwnsTask = true/,
+  "agent popup quick analysis must register task ownership before sending");
 assert.match(source, /POPUP_MODE === "model"[\s\S]*\/api\/model\/close[\s\S]*keepalive:\s*true/,
   "closing a model popup must best-effort clear the backend model context");
 const start = source.indexOf("  const browserPopups =");
