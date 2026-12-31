@@ -982,10 +982,14 @@ async function toggleXrefs() {
 /* ============================ rename / comment ============================ */
 async function doRename() {
   if (!S.curEA) return;
+  const epoch = staticViewEpoch;
+  const path = S.meta && S.meta.path;
+  const ea = S.curEA;
   const name = $("#renameInput").value.trim();
   if (!name) { toast("请输入新名称", "error"); return; }
   try {
-    const r = await api("/api/static/rename", { method: "POST", body: { ea: S.curEA, name } });
+    const r = await api("/api/static/rename", { method: "POST", body: { ea, name } });
+    if (epoch !== staticViewEpoch || !S.meta || S.meta.path !== path || S.curEA !== ea) return;
     toast(`已重命名为 ${r.name}`, "ok");
     if (S.curFuncEA && r.ea === S.curFuncEA) S.curFuncName = r.name;
     await loadFunctions();
@@ -999,11 +1003,15 @@ async function doRename() {
 
 async function doComment() {
   if (!S.curEA) return;
+  const epoch = staticViewEpoch;
+  const path = S.meta && S.meta.path;
+  const ea = S.curEA;
   const text = $("#commentInput").value;
   try {
-    await api("/api/static/comment", { method: "POST", body: { ea: S.curEA, text } });
+    await api("/api/static/comment", { method: "POST", body: { ea, text } });
+    if (epoch !== staticViewEpoch || !S.meta || S.meta.path !== path || S.curEA !== ea) return;
     toast("注释已写入", "ok", 1800);
-    if (S.disasmCtx) await loadDisasmCtx(S.disasmCtx, { select: S.curEA, scroll: false });
+    if (S.disasmCtx) await loadDisasmCtx(S.disasmCtx, { select: ea, scroll: false });
   } catch (e) {
     toast(e.message, "error");
   }

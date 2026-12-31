@@ -41,6 +41,10 @@ assertMatch(/let disasmRequestSeq = 0[\s\S]*async function loadDisasmCtx\(ctx, o
   "late disassembly responses must not replace a newer function or address");
 assertMatch(/const loaded = await loadDisasmCtx[\s\S]*if \(!loaded\) return;/,
   "function/address navigation must stop when its disassembly response is stale");
+assertMatch(/async function doRename\(\)[\s\S]*const epoch = staticViewEpoch[\s\S]*const ea = S\.curEA[\s\S]*if \(epoch !== staticViewEpoch \|\| !S\.meta \|\| S\.meta\.path !== path \|\| S\.curEA !== ea\) return;/,
+  "late rename responses must not refresh a replaced static target");
+assertMatch(/async function doComment\(\)[\s\S]*const epoch = staticViewEpoch[\s\S]*const ea = S\.curEA[\s\S]*if \(epoch !== staticViewEpoch \|\| !S\.meta \|\| S\.meta\.path !== path \|\| S\.curEA !== ea\) return;/,
+  "late comment responses must not refresh a replaced static target");
 assertMatch(/openSeq:\s*0[\s\S]*async function openHardware\(path\)[\s\S]*const openSeq = \+\+S\.hw\.openSeq/,
   "hardware open must keep a request sequence");
 assertMatch(/async function hwClose\(\)[\s\S]*S\.hw\.openSeq = \(S\.hw\.openSeq \|\| 0\) \+ 1/,
