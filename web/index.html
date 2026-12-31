@@ -154,6 +154,7 @@
             <button id="btnXrefs" class="ghost small" title="查看选中地址的交叉引用">引用</button>
             <button id="btnRel" class="ghost small" title="调用者 / 被调用函数">调用关系</button>
             <button id="btnMmio" class="ghost small" title="加载设备树 (.dtb/.dts/.dtsi) 或 CMSIS-SVD (.svd)，自动把外设寄存器结构体注入反编译，并与原理图核对">设备树 / MMIO</button>
+            <button id="btnNativeTriage" class="ghost small" title="无需等待 Ghidra，直接用自研原生解析器做快速初筛，并可与 Ghidra 函数表交叉核对">原生初筛</button>
           </div>
           <span class="sep" aria-hidden="true"></span>
           <div class="actgroup">
@@ -478,6 +479,12 @@
         <button id="btnFwHealth" class="ghost" title="体检解包后的根文件系统目录：ELF 加固、硬编码凭据、/etc/shadow、启动脚本、组件版本与 CVE 提示">固件体检</button>
         <button id="btnFwDiff" class="ghost" title="对比两个已解包的根文件系统目录：新增/删除/修改/重命名与权限变化">版本对比</button>
       </div>
+      <div class="row fwkeybar" title="仅用于解锁 fscrypt v2 UBIFS，浏览器只发送本地路径，不读取或保存密钥内容">
+        <span class="dim small">UBIFS 主密钥（可选）</span>
+        <input id="fwKeyPath" spellcheck="false" class="grow" placeholder="选择 64 字节 fscrypt 主密钥文件，仅在提取 UBIFS 时使用">
+        <button id="btnFwKeyBrowse" class="ghost small">选择密钥</button>
+        <button id="btnFwKeyClear" class="ghost small" title="清除已选择的密钥路径">清除</button>
+      </div>
       <div id="fwDiffBar" class="row fwdiffbar hidden">
         <input id="fwDiffA" spellcheck="false" class="grow" placeholder="旧版本根文件系统目录（解包后的根目录）">
         <input id="fwDiffB" spellcheck="false" class="grow" placeholder="新版本根文件系统目录">
@@ -585,6 +592,7 @@
             </div>
             <div class="row hwtools wraprow">
               <button id="btnHwSessions" class="ghost small" title="查看最近保存的分析会话并在输入未变化时恢复">分析会话</button>
+              <button id="btnHwPipeDiff" class="ghost small" title="对比两份全链路分析报告（含各层差异与证据图变化）">报告对比</button>
               <button id="btnHwExtensions" class="ghost small" title="查看当前可用的只读扩展，并对当前硬件文件运行扩展">只读扩展</button>
             </div>
             <div id="hwCross" class="list"></div>
@@ -774,6 +782,7 @@
           <option value="project">范围：项目邻近文件（有限同级）</option>
         </select>
         <button id="btnAgContext" class="ghost small" title="预览助手将纳入的文件，不会递归读取整个磁盘">预览范围</button>
+        <button id="btnAgSkills" class="ghost small" title="浏览离线逆向工作流目录，或按任务描述生成工具步骤计划">离线工作流</button>
         <button id="btnAgQuick" class="ghost small" title="不调用大模型，直接跑内置剖析流程">快速剖析</button>
         <button id="btnAgExport" class="ghost small" title="把当前对话导出为 Markdown 到 data/reports">导出</button>
         <button id="btnAgClearSessions" class="ghost small" title="删除 data/agent_sessions 下自动保存的历史对话记录（含工具结果，可能带样本敏感字符串）">清历史</button>
@@ -1052,11 +1061,22 @@
         <button id="btnHwmapApply" class="ghost small hidden" type="button" title="将当前设备树/SVD 外设结构体与符号重新注入已打开的 Ghidra 静态目标">注入反编译</button>
         <button id="btnHwmapClose" class="ghost small danger hidden" type="button">卸载</button>
       </div>
+      <div id="hwmapSlots" class="hwmap-slots"></div>
+      <details class="hwmap-corrbox" id="hwmapCorrBox">
+        <summary>直接双文件核对（只读 SVD ↔ 设备树物理基址与芯片标识）</summary>
+        <div class="row">
+          <input id="hwmapCorrA" class="grow" spellcheck="false" placeholder="文件 A（如 .svd）">
+          <button id="btnHwmapCorrBrowseA" class="ghost small" type="button">浏览</button>
+          <input id="hwmapCorrB" class="grow" spellcheck="false" placeholder="文件 B（如 .dtb / .dts / .dtsi）">
+          <button id="btnHwmapCorrBrowseB" class="ghost small" type="button">浏览</button>
+          <button id="btnHwmapCorrRun" class="primary small" type="button">双文件核对</button>
+        </div>
+      </details>
       <div id="mmioSummary" class="dim small" style="margin:6px 0"></div>
       <div class="row" style="margin-bottom:6px">
         <div class="tabs small" id="hwmapTabs" style="border-bottom:none">
           <button data-hmtab="xrefs" class="active" type="button">代码 MMIO 引用</button>
-          <button data-hmtab="board" type="button">设备树 ↔ 原理图核对</button>
+          <button data-hmtab="board" type="button">设备树 ↔ 原理图 / SVD 核对</button>
           <button data-hmtab="periphs" type="button">外设与寄存器表</button>
           <button data-hmtab="subbus" type="button">I2C/SPI 从设备与分区</button>
         </div>
@@ -1068,9 +1088,112 @@
   </div>
 </div>
 
+<div id="nativeModal" class="modal hidden">
+  <div class="modalbox mdlbox hwmapbox">
+    <div class="modalhead">
+      <span>原生静态初筛与 Ghidra 交叉比对</span>
+      <span id="nativeChip" class="chip gray" style="margin-left:8px">未分析</span>
+      <span class="grow"></span>
+      <button class="ghost close" data-close="nativeModal">×</button>
+    </div>
+    <div class="modalbody mdlmodalbody">
+      <div class="row">
+        <input id="nativePath" class="grow" spellcheck="false" placeholder="可执行文件或裸固件路径（ELF / PE / .bin，留空默认使用当前静态目标）">
+        <button id="btnNativeBrowse" class="ghost small" type="button">浏览</button>
+        <button id="btnNativeHeader" class="ghost small" type="button" title="仅读前 64KB 头部识别格式/架构/入口（零延迟，不启 Ghidra）">快读头部</button>
+        <button id="btnNativeAnalyze" class="primary small" type="button" title="运行 TakeApart 自研原生加载器与有界 CFG 函数发现（不依赖 Ghidra）">原生分析</button>
+        <button id="btnNativeCompare" class="ghost small" type="button" title="将原生函数发现结果与当前已打开的 Ghidra 函数表做交叉一致性比对">与 Ghidra 比对</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <input id="nativeArch" spellcheck="false" style="max-width:160px" placeholder="架构（裸镜像可选，如 arm）">
+        <input id="nativeBase" spellcheck="false" style="max-width:150px" placeholder="基址 0x…（可选）">
+        <input id="nativeEntry" spellcheck="false" style="max-width:150px" placeholder="入口 0x…（可选）">
+        <span id="nativeSummary" class="dim small grow"></span>
+      </div>
+      <div class="row" style="margin:8px 0 6px">
+        <div class="tabs small" id="nativeTabs" style="border-bottom:none">
+          <button data-ntab="overview" class="active" type="button">概览与覆盖度</button>
+          <button data-ntab="functions" type="button">函数发现</button>
+          <button data-ntab="segments" type="button">段表与符号</button>
+          <button data-ntab="hints" type="button">硬件/设备线索</button>
+          <button data-ntab="compare" type="button">Ghidra 一致性</button>
+        </div>
+        <span class="grow"></span>
+        <input id="nativeFilter" class="filter" style="max-width:210px" spellcheck="false" placeholder="过滤函数 / 地址 / 路径…">
+      </div>
+      <div id="nativeBody" class="browse-list hwmap-list"></div>
+    </div>
+  </div>
+</div>
+
+<div id="taskModal" class="modal hidden">
+  <div class="modalbox wide">
+    <div class="modalhead">
+      <span>分析任务与子系统生命周期</span>
+      <span id="taskModalCount" class="chip gray" style="margin-left:8px">-</span>
+      <span class="grow"></span>
+      <button id="btnTaskRefresh" class="ghost small" type="button">刷新</button>
+      <button class="ghost close" data-close="taskModal">×</button>
+    </div>
+    <div class="modalbody">
+      <div class="panehint">实时汇总静态分析引擎、GDB 调试器、SWD 探针、MCP 服务与流水线任务的运行状态与错误原因（不记录路径、密钥或样本正文）。</div>
+      <div id="taskModalList" class="browse-list"></div>
+    </div>
+  </div>
+</div>
+
+<div id="pipeDiffModal" class="modal hidden">
+  <div class="modalbox mdlbox hwmapbox">
+    <div class="modalhead">
+      <span>全链路报告版本对比（含证据图差异）</span>
+      <span id="pipeDiffChip" class="chip gray" style="margin-left:8px">待对比</span>
+      <span class="grow"></span>
+      <button class="ghost close" data-close="pipeDiffModal">×</button>
+    </div>
+    <div class="modalbody mdlmodalbody">
+      <div class="row" style="flex-wrap:wrap">
+        <label class="small dim">基线报告
+          <select id="pipeDiffLeft" style="min-width:220px"></select>
+        </label>
+        <label class="small dim">目标报告
+          <select id="pipeDiffRight" style="min-width:220px"></select>
+        </label>
+        <button id="btnPipeDiffSnap" class="ghost small" type="button" title="把当前全链路报告保存为一条本地快照，方便与下一次分析对比">记录当前快照</button>
+        <button id="btnPipeDiffExportJson" class="ghost small" type="button" title="把当前全链路报告导出为 JSON，供日后跨版本离线对比">导出 JSON</button>
+        <button id="btnPipeDiffImportJson" class="ghost small" type="button" title="导入之前导出的全链路报告 JSON 作为对比样本">导入 JSON</button>
+        <input id="pipeDiffFileInput" type="file" accept=".json,application/json" class="hidden">
+        <button id="btnPipeDiffRun" class="primary small" type="button">开始对比</button>
+      </div>
+      <div id="pipeDiffSummary" class="dim small" style="margin:6px 0"></div>
+      <div id="pipeDiffBody" class="browse-list hwmap-list"></div>
+    </div>
+  </div>
+</div>
+
+<div id="skillsModal" class="modal hidden">
+  <div class="modalbox wide">
+    <div class="modalhead">
+      <span>离线逆向工作流与技能规划</span>
+      <span class="chip ok" style="margin-left:8px">纯离线</span>
+      <span class="grow"></span>
+      <button class="ghost close" data-close="skillsModal">×</button>
+    </div>
+    <div class="modalbody">
+      <div class="row">
+        <input id="skillsQuery" class="grow" spellcheck="false" placeholder="输入逆向任务描述（如：找校验与加密常量、分析固件 rootfs 与设备树、动态断点验证…）">
+        <button id="btnSkillsPlan" class="primary small" type="button">规划步骤</button>
+        <button id="btnSkillsAll" class="ghost small" type="button">全部目录</button>
+      </div>
+      <div id="skillsHint" class="dim small" style="margin:6px 0"></div>
+      <div id="skillsList" class="browse-list"></div>
+    </div>
+  </div>
+</div>
+
 <script src="/static/js/app.js"></script>
 <script src="/static/js/probe.js"></script>
 <script src="/static/js/model.js"></script>
 <script src="/static/js/features.js"></script>
+<script src="/static/js/panels.js"></script>
 </body>
 </html>

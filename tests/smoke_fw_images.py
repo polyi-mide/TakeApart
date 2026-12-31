@@ -256,6 +256,55 @@ class Images(unittest.TestCase):
         image[7] = 0
         self.assertFalse(firmware._candidate_ok("kernel", image, 0))
 
+    def test_macho_headers_are_scanned_and_parsed(self):
+        from takeapart import native_core
+        macho = bytearray(32)
+        macho[:4] = b"\xcf\xfa\xed\xfe"  # MH_MAGIC_64, little endian
+        put("<IIIII", macho, 4, 0x01000007, 3, 2, 1, 0)
+        src = self.folder / "tiny.macho"
+        src.write_bytes(macho)
+        hits = firmware.scan_firmware(str(src))["hits"]
+        self.assertTrue(any(h["kind"] == "macho" and h["offset"] == 0 for h in hits), hits)
+        header = native_core.native_header(macho)
+        self.assertEqual(header["format"], "Mach-O64")
+        self.assertTrue(header["valid"])
+        self.assertEqual(header["arch"], "x86-64")
+
+    def test_android_boot_v0_is_split_into_payloads(self):
+        page = 4096
+        kernel = b"KERNEL-PAYLOAD"
+        ramdisk = b"RAMDISK"
+        image = bytearray(page * 2 + len(ramdisk))
+        image[:8] = b"ANDROID!"
+        put("<9I", image, 8, len(kernel), 0x10008000, len(ramdisk),
+            0x11000000, 0, 0, 0x10000100, page, 0)
+        image[page:page + len(kernel)] = kernel
+        image[page * 2:page * 2 + len(ramdisk)] = ramdisk
+        src = self.folder / "boot.img"
+        src.write_bytes(image)
+        result = firmware.extract_firmware(str(src), 0, "android_boot")
+        self.assertTrue(result["dir"])
+        self.assertEqual(result["header_version"], 0)
+        self.assertEqual((Path(result["path"]) / "kernel").read_bytes(), kernel)
+        self.assertEqual((Path(result["path"]) / "ramdisk").read_bytes(), ramdisk)
+        self.assertEqual([part["name"] for part in result["parts"]], ["kernel", "ramdisk"])
+
+    def test_loongarch_zboot_is_not_a_pe(self):
+        from takeapart import native_core
+        zboot = bytearray(128)
+        zboot[:8] = b"MZ\x00\x00zimg"
+        zboot[0x40:0x44] = b"PE\0\0"
+        put("<H", zboot, 0x44, 0x6264)
+        src = self.folder / "loongarch.bin"
+        src.write_bytes(zboot)
+        hits = firmware.scan_firmware(str(src))["hits"]
+        self.assertTrue(any(h["kind"] == "kernel" and h["offset"] == 0 for h in hits), hits)
+        self.assertFalse(any(h["kind"] == "pe" and h["offset"] == 0 for h in hits), hits)
+        header = native_core.native_header(zboot)
+        self.assertEqual(header["format"], "Linux Image")
+        self.assertEqual(header["arch"], "loongarch64")
+        self.assertTrue(header["zboot"])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

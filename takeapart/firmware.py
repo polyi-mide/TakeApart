@@ -32,12 +32,12 @@ MAX_BUFFERED_ROOTFS = 512 * 1024 * 1024
 MAX_HITS = 300
 PER_SIGNATURE_HITS = 80
 _STRUCTURAL_KINDS = frozenset({
-    "mbr", "gpt", "fip",
+    "mbr", "gpt", "fip", "macho",
     "rkfw", "rkaf", "fit", "ubi", "android_sparse", "ext", "squashfs",
     "cramfs", "romfs", "jffs2", "ubifs", "fat", "uimage", "tar", "zip", "cpio", "ar",
 })
 _STRUCTURAL_PRIORITY = {
-    "mbr": 0, "gpt": 0, "fip": 0,
+    "mbr": 0, "gpt": 0, "fip": 0, "macho": 2,
     "rkfw": 0, "rkaf": 1, "fit": 2, "ubi": 3, "android_sparse": 4,
     "uimage": 5, "ext": 6, "squashfs": 7, "cramfs": 8, "romfs": 8, "jffs2": 9,
     "ubifs": 10, "fat": 11, "tar": 12, "zip": 13, "cpio": 14, "ar": 15,
@@ -232,7 +232,14 @@ SIGNATURES = [
     ("arcadyan", "Arcadyan", b"\x00\xd5\x08\x00", 0x68, None),
     ("yaffs2", "YAFFS object", b"\0\0\0\1\0\0\0\xff\xff", 1, None),
     ("kernel", "Linux ARM64 Image", b"ARM\x64", 56, None),
+    ("kernel", "Linux EFI zImage (LoongArch)", b"MZ\x00\x00zimg", 0, None),
     ("elf", "ELF", b"\x7fELF", 0, None),
+    ("macho", "Mach-O", b"\xcf\xfa\xed\xfe", 0, None),
+    ("macho", "Mach-O", b"\xce\xfa\xed\xfe", 0, None),
+    ("macho", "Mach-O", b"\xfe\xed\xfa\xcf", 0, None),
+    ("macho", "Mach-O", b"\xfe\xed\xfa\xce", 0, None),
+    ("macho", "Mach-O universal", b"\xca\xfe\xba\xbe", 0, None),
+    ("macho", "Mach-O universal", b"\xbe\xba\xfe\xca", 0, None),
     ("pe", "PE", b"MZ", 0, None),
     ("gzip", "gzip", b"\x1f\x8b\x08", 0, None),
     ("xz", "xz", b"\xfd7zXZ\x00", 0, None),
@@ -271,6 +278,7 @@ EXT = {
     "romfs": "romfs.img", "jffs2": "jffs2.img", "ubifs": "ubifs.img", "ubi": "ubi.img",
     "ext": "ext.img", "fat": "fat.img", "cpio": "cpio", "tar": "tar", "ar": "ar",
     "uimage": "uimage.bin", "dtb": "dtb", "android_boot": "boot.img", "trx": "trx.bin",
+    "macho": "macho",
     "png": "png", "zip": "zip", "7z": "7z", "rar": "rar", "pdf": "pdf",
 }
 
@@ -303,6 +311,64 @@ def _pe_ok(data, pos, read_abs=None):
     if off + 4 <= len(data):
         return data[off:off + 4] == b"PE\x00\x00"
     return read_abs is not None and read_abs(off, 4) == b"PE\x00\x00"
+
+
+_MACHO_MAGIC = {
+    b"\xce\xfa\xed\xfe": ("little", 32),
+    b"\xfe\xed\xfa\xce": ("big", 32),
+    b"\xcf\xfa\xed\xfe": ("little", 64),
+    b"\xfe\xed\xfa\xcf": ("big", 64),
+}
+_MACHO_CPU = {
+    7: "x86",
+    0x01000007: "x86-64",
+    12: "arm",
+    0x0100000C: "arm64",
+    0x100000: "ppc",
+    0x01000012: "arm64_32",
+}
+
+
+def _macho_header_ok(data, pos, read_abs=None):
+    """Validate a Mach-O or fat/universal header without trusting offsets."""
+    head = data[pos:pos + 32]
+    if len(head) < 8 and read_abs is not None:
+        head = read_abs(pos, 32)
+    if len(head) < 8:
+        return False
+    magic = bytes(head[:4])
+    if magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        order = ">" if magic == b"\xca\xfe\xba\xbe" else "<"
+        nfat = struct.unpack_from(order + "I", head, 4)[0]
+        return 0 < nfat <= 32 and (len(head) >= 8 or read_abs is not None)
+    spec = _MACHO_MAGIC.get(magic)
+    if spec is None or len(head) < (32 if spec[1] == 64 else 28):
+        return False
+    order, bits = spec
+    endian = "<" if order == "little" else ">"
+    cputype, _subtype, _filetype, ncmds, sizeofcmds = struct.unpack_from(
+        endian + "IIIII", head, 4)
+    if cputype not in _MACHO_CPU or not 0 < ncmds <= 4096 or sizeofcmds > 64 * 1024 * 1024:
+        return False
+    if read_abs is not None:
+        commands = read_abs(pos + (32 if bits == 64 else 28), sizeofcmds)
+        return len(commands) == sizeofcmds
+    return len(data) - pos >= (32 if bits == 64 else 28) + sizeofcmds
+
+
+def _macho_label(data, pos, read_abs=None):
+    head = data[pos:pos + 16]
+    if len(head) < 16 and read_abs is not None:
+        head = read_abs(pos, 16)
+    if len(head) < 8:
+        return "Mach-O"
+    spec = _MACHO_MAGIC.get(bytes(head[:4]))
+    if spec is None:
+        return "Mach-O universal"
+    order, bits = spec
+    endian = "<" if order == "little" else ">"
+    cpu = struct.unpack_from(endian + "I", head, 4)[0]
+    return f"Mach-O{bits} {_MACHO_CPU.get(cpu, hex(cpu))}"
 
 
 def _jffs2_ok(data, pos, little):
@@ -508,9 +574,14 @@ def _candidate_ok(kind, buf, off, read_abs=None):
         n = min(512, int.from_bytes(buf[off+8:off+12], "big"))
         return (32 <= n <= left and n % 4 == 0 and
                 sum(struct.unpack_from(">%dI" % (n//4), buf, off)) % 2**32 == 0)
+    if kind == "macho":
+        return _macho_header_ok(buf, off, read_abs)
     if kind in ("kernel", "pe"):
         from .cfg_core import is_arm64_image
-        return is_arm64_image(buf[off:off+64]) == (kind == "kernel")
+        zboot = buf[off:off+8] == b"MZ\x00\x00zimg"
+        if kind == "kernel":
+            return zboot or is_arm64_image(buf[off:off+64])
+        return not zboot and is_arm64_image(buf[off:off+64]) is False and _pe_ok(buf, off, read_abs)
     if kind == "ext":
         sb = off + 1024
         if left < 2048 or buf[sb+56:sb+58] != b"\x53\xef":
@@ -589,7 +660,7 @@ def _candidate_ok(kind, buf, off, read_abs=None):
 def _scan_notice(result, length, offset):
     # An embedded stream or a magic-only match cannot explain the whole
     # window. Only trust a checked header/decoder at the window start.
-    checked = {"fip", "mbr", "gpt", "gzip", "bzip2", "uimage", "elf", "ext", "lz4"}
+    checked = {"fip", "mbr", "gpt", "gzip", "bzip2", "uimage", "elf", "ext", "lz4", "macho"}
     if "engine" in result:
         checked.update(("zlib", "xz", "lzma"))
     else:
@@ -823,6 +894,10 @@ def scan_firmware(path: str, offset: int = 0):
                             continue
                         if kind == "elf":
                             label = _elf_label(buf, pos)
+                        elif kind == "macho":
+                            label = _macho_label(buf, pos, read_abs)
+                        elif kind == "kernel" and buf[pos:pos + 8] == b"MZ\x00\x00zimg":
+                            label = "Linux EFI zImage (LoongArch)"
                         actual, title = kind, label
                         if kind == "dtb" and _fit_header(buf[pos:pos + 4096]):
                             actual, title = "fit", "U-Boot FIT (.itb)"
@@ -1819,6 +1894,87 @@ def _extract(path, offset, kind, size, *, fscrypt_key=None):
     return result
 
 
+def _android_align(value, page_size):
+    return (int(value) + page_size - 1) // page_size * page_size
+
+
+def _android_boot_layout(head, available):
+    """Return bounded AOSP boot image payload ranges for header v0-v2."""
+    if len(head) < 44 or head[:8] != b"ANDROID!":
+        raise RuntimeError("Android boot.img 头部无效")
+    (kernel_size, _kernel_addr, ramdisk_size, _ramdisk_addr,
+     second_size, _second_addr, _tags_addr, page_size, _unused) = struct.unpack_from(
+        "<9I", head, 8)
+    if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
+        raise RuntimeError("Android boot.img page_size 无效")
+    if kernel_size <= 0:
+        raise RuntimeError("Android boot.img kernel_size 为空")
+    version = 0
+    recovery_size = recovery_offset = dtb_size = 0
+    # v1/v2 append fields after the 1632-byte v0 header. A v0 kernel starts
+    # at page_size, so random payload bytes at these offsets must not be
+    # accepted unless header_size is a plausible structural value.
+    if len(head) >= 1648:
+        header_size = struct.unpack_from("<I", head, 1644)[0]
+        if 1632 <= header_size <= 4096:
+            version = 1
+            recovery_size = struct.unpack_from("<I", head, 1632)[0]
+            recovery_offset = struct.unpack_from("<Q", head, 1636)[0]
+            if header_size >= 1660 and len(head) >= 1660:
+                version = 2
+                dtb_size = struct.unpack_from("<I", head, 1648)[0]
+    parts = []
+
+    def add(name, start, size):
+        start, size = int(start), int(size)
+        if size <= 0:
+            return
+        if size > MAX_UNPACK or start < 0 or start > available or size > available - start:
+            raise RuntimeError(f"Android boot.img {name} 分区越界或超过大小上限")
+        parts.append((name, start, size))
+
+    kernel_start = page_size
+    add("kernel", kernel_start, kernel_size)
+    ramdisk_start = _android_align(kernel_start + kernel_size, page_size)
+    add("ramdisk", ramdisk_start, ramdisk_size)
+    second_start = _android_align(ramdisk_start + ramdisk_size, page_size)
+    add("second", second_start, second_size)
+    if version >= 2 and dtb_size:
+        dtb_start = _android_align(second_start + second_size, page_size)
+        add("dtb", dtb_start, dtb_size)
+    if version >= 1 and recovery_size and recovery_offset:
+        add("recovery_dtbo", recovery_offset, recovery_size)
+    if not parts:
+        raise RuntimeError("Android boot.img 未找到有效分区")
+    return version, page_size, parts
+
+
+def _unpack_android_boot(path, p, offset, available, head, base):
+    version, page_size, parts = _android_boot_layout(head, available)
+    writer = rootfs._SafeWriter.image(base)
+
+    def chunks(start, size):
+        with p.open("rb") as stream:
+            stream.seek(offset + start)
+            remaining = size
+            while remaining:
+                data = stream.read(min(1024 * 1024, remaining))
+                if not data:
+                    raise RuntimeError("Android boot.img 分区读取提前结束")
+                remaining -= len(data)
+                yield data
+
+    for name, start, size in parts:
+        writer.stream_file("", name, chunks(start, size), size,
+                           {"format": "android_boot", "offset": start})
+    result = writer.finish("android_boot")
+    result.update({"path": str(base), "dir": True, "kind": "android_boot", "header_version": version,
+                   "page_size": page_size,
+                   "parts": [{"name": n, "offset": s, "size": z}
+                             for n, s, z in parts]})
+    return result
+
+
 def _extract_selected(path, p, offset, kind, declared, available, limit, head, fscrypt_key):
     if kind in ("tar", "zip", "cpio", "ar"):
         want = min(limit, available)
@@ -1841,6 +1997,16 @@ def _extract_selected(path, p, offset, kind, declared, available, limit, head, f
     stem = p.stem.replace(" ", "_")[:40] or "firmware"
     note = ""
     image_need = _declared_size(head, kind, 0)
+    if kind == "android_boot":
+        base = _unique_dir(out_dir, stem, offset, kind)
+        try:
+            result = _unpack_android_boot(path, p, offset, available, head, base)
+            result["source"] = str(path)
+            result["offset"] = offset
+            return result
+        except Exception:
+            shutil.rmtree(base, ignore_errors=True)
+            raise
     if kind in fwcontainers.KINDS:
         base = _unique_dir(out_dir, stem, offset, kind)
         try:

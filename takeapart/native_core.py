@@ -113,7 +113,74 @@ def _pe_arch(machine):
         0xAA64: "arm64",
         0x5032: "riscv32",
         0x5064: "riscv64",
+        0x6264: "loongarch64",
     }.get(machine, "unknown")
+
+
+_MACHO_MAGIC = {
+    b"\xce\xfa\xed\xfe": ("little", 32),
+    b"\xfe\xed\xfa\xce": ("big", 32),
+    b"\xcf\xfa\xed\xfe": ("little", 64),
+    b"\xfe\xed\xfa\xcf": ("big", 64),
+}
+_MACHO_CPU = {
+    7: "x86", 0x01000007: "x86-64", 12: "arm",
+    0x0100000C: "arm64", 0x01000012: "arm64_32",
+}
+
+
+def _parse_macho_header(raw, base=0):
+    if len(raw) < 8:
+        return None
+    magic = bytes(raw[:4])
+    if magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        nfat = _u(raw, 4, 4, "big" if magic == b"\xca\xfe\xba\xbe" else "little") or 0
+        if not 0 < nfat <= 32:
+            return {"format": "Mach-O universal", "valid": False, "reason": "fat 片段数量无效"}
+        return {"format": "Mach-O universal", "valid": True, "reason": "",
+                "arch": "universal", "bits": 0,
+                "endianness": "big" if magic == b"\xca\xfe\xba\xbe" else "little",
+                "machine": None, "nfat_arch": nfat, "entry": 0,
+                "runtime_entry": _safe_int(base)}
+    spec = _MACHO_MAGIC.get(magic)
+    if spec is None:
+        return None
+    order, bits = spec
+    prefix = "<" if order == "little" else ">"
+    need = 32 if bits == 64 else 28
+    if len(raw) < need:
+        return {"format": f"Mach-O{bits}", "valid": False, "reason": "Mach-O 头部不完整"}
+    cpu = _u(raw, 4, 4, order) or 0
+    ncmds = _u(raw, 16, 4, order) or 0
+    sizeofcmds = _u(raw, 20, 4, order) or 0
+    if cpu not in _MACHO_CPU:
+        arch = f"cpu-{cpu:#x}"
+    else:
+        arch = _MACHO_CPU[cpu]
+    valid = 0 < ncmds <= 4096 and sizeofcmds <= 64 * 1024 * 1024
+    if valid and len(raw) < need + sizeofcmds:
+        valid = False
+    return {"format": f"Mach-O{bits}", "valid": valid,
+            "reason": "" if valid else "Mach-O load commands 不完整或越界",
+            "arch": arch, "bits": bits, "endianness": "little" if prefix == "<" else "big",
+            "machine": cpu, "ncmds": ncmds, "sizeofcmds": sizeofcmds,
+            "entry": 0, "runtime_entry": _safe_int(base)}
+
+
+def _parse_zboot_header(raw, base=0):
+    """Recognize Linux EFI zImage/LoongArch zboot before the embedded PE stub."""
+    if len(raw) < 8 or bytes(raw[:8]) != b"MZ\x00\x00zimg":
+        return None
+    machine = (_u(raw, 0x44, 2, "little") or 0) if len(raw) >= 0x46 else 0
+    arch = _pe_arch(machine)
+    if arch == "unknown":
+        arch = "loongarch64" if machine == 0x6264 else "unknown"
+    gzip_offset = bytes(raw).find(b"\x1f\x8b\x08", 0x40)
+    return {"format": "Linux Image", "valid": True, "reason": "",
+            "arch": arch, "bits": 64, "endianness": "little", "machine": machine,
+            "type": "kernel", "entry": 0, "runtime_entry": _safe_int(base),
+            "efi_stub": True, "zboot": True,
+            "compressed_offset": gzip_offset if gzip_offset >= 0 else None}
 
 
 def _segment(vaddr, data, file_offset, flags, mem_size=None, name=""):
@@ -475,7 +542,13 @@ def native_header(raw, *, base=0, max_bytes=65536):
     result = cfg_core.discover_entry_points(raw, base=base, max_bytes=cap)
     if isinstance(raw, (bytes, bytearray, memoryview)):
         prefix = bytes(memoryview(raw)[:cap])
-        if cfg_core.is_arm64_image(prefix):
+        zboot = _parse_zboot_header(prefix, base=base)
+        macho = _parse_macho_header(prefix, base=base)
+        if zboot:
+            result.update(zboot)
+        elif macho:
+            result.update(macho)
+        elif cfg_core.is_arm64_image(prefix):
             result.update(format="Linux Image", arch="arm64", bits=64, valid=True,
                           reason="", entry=0, runtime_entry=_safe_int(base),
                           endianness="big" if prefix[24] & 1 else "little",
@@ -489,8 +562,10 @@ def native_header(raw, *, base=0, max_bytes=65536):
 def load_image(data, *, name="blob", arch="", base=0, entry=None):
     """Parse bounded bytes into a JSON-safe native image record."""
     raw, truncated = _bounded_bytes(data)
-    kernel = cfg_core.is_arm64_image(raw)
-    image = None if kernel else (_parse_elf(raw, name, base) or _parse_pe(raw, name, base))
+    zboot = _parse_zboot_header(raw, base=base)
+    macho = _parse_macho_header(raw, base=base)
+    kernel = bool(zboot or cfg_core.is_arm64_image(raw))
+    image = zboot or macho or (None if kernel else (_parse_elf(raw, name, base) or _parse_pe(raw, name, base)))
     if image is None:
         base_value = _safe_int(base)
         if _is_thumb_arch(arch):

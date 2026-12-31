@@ -80,6 +80,7 @@ jobs:
           python tests/smoke_static_engine.py
           node tests/smoke_ide_shortcuts.cjs
           node tests/smoke_popup_ui.cjs
+          node tests/smoke_panels_ui.cjs
 
       - name: README and license documentation gate
         run: python scripts/check_docs_consistency.py
@@ -186,7 +187,9 @@ jobs:
           "$PWD\vendor\python" >> $env:GITHUB_PATH
 
       - name: Firmware images and offline fscrypt
-        run: python tests/smoke_fw_images.py
+        run: |
+          python tests/smoke_fw_images.py
+          python tests/smoke_fw_key.py
 
       - name: KiCad and PDF import
         run: python tests/smoke_hw_import.py

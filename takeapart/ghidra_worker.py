@@ -451,6 +451,18 @@ class Worker:
             raise RuntimeError(f"文件不存在: {path}")
         if path.lower().endswith((".gzf", ".gpr", ".rep")):
             raise RuntimeError("Ghidra 工程包不能直接当作输入；请打开原始二进制文件")
+        from takeapart.native_core import native_header
+        try:
+            with open(path, "rb") as stream:
+                early_header = stream.read(128)
+            zboot = native_header(early_header, max_bytes=128)
+        except OSError as exc:
+            raise RuntimeError(f"无法读取静态分析文件: {exc}")
+        if zboot.get("zboot"):
+            raise RuntimeError(
+                f"检测到 Linux EFI zImage（{zboot.get('arch') or 'unknown'}），"
+                "Ghidra 当前无对应加载器；请使用原生分析查看内核入口"
+            )
         self._ensure_jvm(str(args.get("xmx") or ""))
         from java.io import File
         from ghidra.base.project import GhidraProject
@@ -460,7 +472,7 @@ class Worker:
         src = os.path.abspath(path)
         from takeapart.cfg_core import is_arm64_image
         with open(src, "rb") as stream:
-            header = stream.read(64)
+            header = stream.read(128)
         kernel = is_arm64_image(header)
         raw = self._is_raw(src)
         proc = str(args.get("proc") or "").strip()

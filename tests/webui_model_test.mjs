@@ -27,10 +27,17 @@ function resolveBrowser() {
   return "msedge.exe";
 }
 const EDGE = resolveBrowser();
-const PORT = 9233;
+function configuredPort(name, fallback) {
+  const value = Number.parseInt(process.env[name] || "", 10);
+  return Number.isInteger(value) && value >= 1024 && value <= 65535 ? value : fallback;
+}
+// Parallel UI suites can provide their own CDP and service ports. Keep the
+// historic defaults for the documented single-run command.
+const PORT = configuredPort("TAKEAPART_MODEL_CDP_PORT", 9233);
+const PORT_SRV = configuredPort("TAKEAPART_PORT", 8721);
 const TOKEN = (() => { try { return fs.readFileSync(path.join(ROOT, "data", "session.token"), "utf8").trim(); } catch { return ""; } })();
-const URL = "http://127.0.0.1:8721/?v=" + Date.now() + "&token=" + encodeURIComponent(TOKEN);
-const BASE = "http://127.0.0.1:8721";
+const URL = `http://127.0.0.1:${PORT_SRV}/?v=${Date.now()}&token=${encodeURIComponent(TOKEN)}`;
+const BASE = `http://127.0.0.1:${PORT_SRV}`;
 const DEFAULT_CFG = { enabled: false, command: "", threads: 4, ctx: 512, max_tokens: 64, timeout: 120 };
 const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), "takeapart_model_edge_"));
 const FIX = fs.mkdtempSync(path.join(os.tmpdir(), "takeapart_model_fix_"));

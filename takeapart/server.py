@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import string
 import subprocess
 import tempfile
@@ -731,6 +732,10 @@ class FwExtractReq(BaseModel):
     offset: int = Field(..., ge=0, le=9223372036854775807)
     kind: str = ""
     size: int = Field(0, ge=0, le=9223372036854775807)
+    # The key is deliberately passed by path.  The 64-byte secret never travels
+    # through JSON, logs, or the browser state.  It is read just before the
+    # read-only UBIFS extraction and released with the request.
+    key_path: str = ""
 
 
 class FwDeepReq(BaseModel):
@@ -1102,6 +1107,43 @@ def _file_request(fn, value, *args):
         raise HTTPException(status, message) from exc
 
 
+def _read_fscrypt_key(key_path: str) -> bytes | None:
+    """Read one caller-selected fscrypt key without accepting key material over HTTP.
+
+    The GUI sends only a local path.  A key must be a regular, non-link file of
+    exactly 64 bytes, matching the fscrypt v2 master-key contract.  Reading one
+    extra byte catches a file that changes while it is being opened.
+    """
+    raw = str(key_path or "").strip().strip('"')
+    if not raw:
+        return None
+    if len(raw) > 4096 or any(ord(ch) < 32 for ch in raw):
+        raise HTTPException(status_code=400, detail="fscrypt 主密钥路径无效")
+    if os.path.islink(raw):
+        raise HTTPException(status_code=400, detail="fscrypt 主密钥必须是普通文件，不能是符号链接")
+    path = _canonical_path(raw)
+    if not path:
+        raise HTTPException(status_code=400, detail="fscrypt 主密钥路径无效")
+    try:
+        info = os.stat(path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="fscrypt 主密钥文件不存在") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="fscrypt 主密钥文件访问被拒绝") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise HTTPException(status_code=400, detail="fscrypt 主密钥必须是普通文件")
+    if info.st_size != 64:
+        raise HTTPException(status_code=422, detail="fscrypt 主密钥必须恰好 64 字节")
+    try:
+        with open(path, "rb") as stream:
+            key = stream.read(65)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="fscrypt 主密钥文件访问被拒绝") from exc
+    if len(key) != 64:
+        raise HTTPException(status_code=422, detail="fscrypt 主密钥必须恰好 64 字节")
+    return key
+
+
 def _static_ea(value):
     """Validate an address before passing it across the Ghidra boundary."""
     ea = reverse_core.parse_address(value)
@@ -1409,7 +1451,15 @@ def static_open(req: OpenReq):
         if target.stat().st_size > MAX_STATIC_OPEN_BYTES:
             raise HTTPException(status_code=413, detail="静态分析文件超过 2 GiB 上限，为避免 Ghidra 挤压系统内存已拒绝")
         with target.open("rb") as fh:
-            head = fh.read(64)
+            head = fh.read(128)
+        zboot_header = native_core.native_header(head, max_bytes=128)
+        if zboot_header.get("zboot"):
+            arch = zboot_header.get("arch") or "unknown"
+            raise HTTPException(
+                status_code=422,
+                detail=(f"检测到 Linux EFI zImage（{arch}），已避免误按 PE 交给 Ghidra；"
+                        "请使用原生分析查看内核入口，当前 Ghidra 不提供该架构的加载器"),
+            )
         # Container formats carry their own architecture.  A raw .bin/.img
         # does not, so accepting the UI's default processor would silently load
         # it as x86 and produce plausible-looking false evidence.  An explicit
@@ -1552,7 +1602,13 @@ def fw_deep(req: FwDeepReq):
 @app.post("/api/fw/extract")
 @_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件分析任务正在运行，请稍候")
 def fw_extract(req: FwExtractReq):
-    return _file_request(extract_firmware, req.path, req.offset, req.kind, req.size)
+    kind = str(req.kind or "").strip().lower()
+    if req.key_path and kind not in ("", "ubifs"):
+        raise HTTPException(status_code=400, detail="fscrypt 主密钥只适用于 UBIFS 提取")
+    key = _read_fscrypt_key(req.key_path)
+    def extract(path, offset, selected_kind, size):
+        return extract_firmware(path, offset, selected_kind, size, fscrypt_key=key)
+    return _file_request(extract, req.path, req.offset, req.kind, req.size)
 
 
 @app.post("/api/fw/uimage")

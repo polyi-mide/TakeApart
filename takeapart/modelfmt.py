@@ -35,6 +35,8 @@ MAX_GGUF_ARRAY_ITEMS = 200_000
 MAX_SAFETENSORS_HEADER_BYTES = 32 * 1024 * 1024
 MAX_PICKLE_ARG_BYTES = 16 * 1024 * 1024
 MAX_PICKLE_FILE_BYTES = 64 * 1024 * 1024
+MAX_PADDLE_VARS = 30_000
+MAX_PADDLE_OPS = 30_000
 
 _FORMAT_LABELS = {
     "gguf": "GGUF 模型（llama.cpp）",
@@ -55,6 +57,7 @@ _FORMAT_LABELS = {
     "npy": "NumPy 数组",
     "npz": "NumPy 压缩包",
     "paddle_proto": "PaddlePaddle 模型（protobuf）",
+    "paddle_params": "PaddlePaddle 推理权重（pdiparams）",
     "protobuf": "Protobuf 容器",
     "zip": "ZIP 容器",
     "unknown": "未识别二进制",
@@ -331,6 +334,8 @@ def _detect(p: Path, size: int):
     if _onnx_probe(p, size):
         return "onnx", _FORMAT_LABELS["onnx"], True
     suffix = p.suffix.lower()
+    if suffix == ".pdiparams":
+        return "paddle_params", _FORMAT_LABELS["paddle_params"], True
     if suffix in (".pdmodel", ".mlmodel", ".caffemodel"):
         label = {"paddle_proto": _FORMAT_LABELS["paddle_proto"],
                  "protobuf": _FORMAT_LABELS["protobuf"]}[
@@ -1966,6 +1971,227 @@ def _analyze_protobuf(p: Path, size: int):
             "findings": [], "notes": notes, "counts": {}}
 
 
+_PADDLE_DTYPE_NAMES = {
+    0: "BOOL", 1: "INT8", 2: "INT32", 3: "INT64", 4: "FP16",
+    5: "FP32", 6: "FP64", 7: "LOD_TENSOR", 8: "SELECTED_ROWS",
+    9: "FEED_MINIBATCH", 10: "FETCH_LIST", 11: "STEP_SCOPES",
+    12: "LOD_RANK_TABLE", 13: "LOD_TENSOR_ARRAY", 14: "PLACE_LIST",
+    15: "READER", 16: "RAW", 17: "TENSOR", 18: "STRING",
+    19: "STRINGS", 20: "UINT8", 21: "UINT16", 22: "UINT32",
+    23: "UINT64", 24: "COMPLEX64", 25: "COMPLEX128",
+}
+
+
+def _paddle_decode_text(mm, span, cap=1000):
+    """Decode a bounded protobuf string without retaining a mmap view."""
+    return _pb_text(mm, span, cap)
+
+
+def _paddle_tensor_desc(mm, span):
+    dtype = None
+    dims = []
+    try:
+        for fn, wt, val, _ in _pb_fields(mm, span[0], span[1]):
+            if fn == 1 and wt == 0:
+                dtype = int(val)
+            elif fn == 2 and wt == 0 and len(dims) < 16:
+                # TensorDesc.dim is a repeated int64 field.  Paddle's
+                # protobuf is emitted unpacked by the exporter in older
+                # releases and packed in newer ones, so handle both forms.
+                dims.append(int(val))
+            elif fn == 2 and wt == 2:
+                pos = val[0]
+                while pos < val[1] and len(dims) < 16:
+                    item, pos = _pb_varint(mm, pos, val[1])
+                    dims.append(int(item))
+    except _PBError:
+        pass
+    return dtype, dims
+
+
+def _paddle_var_desc(mm, span):
+    name = ""
+    dtype = None
+    dims = []
+    persistable = False
+    try:
+        for fn, wt, val, _ in _pb_fields(mm, span[0], span[1]):
+            if fn == 1 and wt == 2:
+                name = _paddle_decode_text(mm, val, 500)
+            elif fn == 2 and wt == 2:
+                # VarDesc.type -> VarType.  For LOD_TENSOR, field 3 contains
+                # a LodTensorDesc whose field 1 is the TensorDesc.
+                for f2, w2, v2, _ in _pb_fields(mm, val[0], val[1]):
+                    if f2 == 1 and w2 == 0:
+                        dtype = int(v2)
+                    elif f2 == 3 and w2 == 2:
+                        for f3, w3, v3, _ in _pb_fields(mm, v2[0], v2[1]):
+                            if f3 == 1 and w3 == 2:
+                                tdtype, tdims = _paddle_tensor_desc(mm, v3)
+                                if tdtype is not None:
+                                    dtype = tdtype
+                                if tdims:
+                                    dims = tdims
+            elif fn == 3 and wt == 0:
+                persistable = bool(val)
+    except _PBError:
+        pass
+    dtype_name = _PADDLE_DTYPE_NAMES.get(dtype, f"TYPE_{dtype}" if dtype is not None else "?")
+    return {"name": name, "dtype": dtype_name, "shape": dims[:16],
+            "persistable": persistable}
+
+
+def _paddle_op_desc(mm, span, index):
+    op_type = ""
+    inputs = []
+    outputs = []
+    try:
+        for fn, wt, val, _ in _pb_fields(mm, span[0], span[1]):
+            # OpDesc.input/output are field 1/2.  Each Var message has the
+            # parameter name in field 1 and one or more argument names in
+            # field 2.  ``type`` is field 3 in Paddle's ProgramDesc schema.
+            if fn in (1, 2) and wt == 2:
+                parameter = ""
+                args = []
+                for f2, w2, v2, _ in _pb_fields(mm, val[0], val[1]):
+                    if f2 == 1 and w2 == 2:
+                        parameter = _paddle_decode_text(mm, v2, 500)
+                    elif f2 == 2 and w2 == 2:
+                        args.append(_paddle_decode_text(mm, v2, 500))
+                target = inputs if fn == 1 else outputs
+                target.extend(args or ([parameter] if parameter else []))
+            elif fn == 3 and wt == 2:
+                op_type = _paddle_decode_text(mm, val, 300)
+    except _PBError:
+        pass
+    return {"name": f"{op_type or 'op'}_{index}",
+            "op_type": op_type or "?", "bottoms": inputs[:64], "tops": outputs[:64],
+            "params": None, "bytes": 0, "offset": 0}
+
+
+def _paddle_pair_notes(p: Path, size: int):
+    notes = []
+    sibling = p.with_name(p.stem + ".pdiparams")
+    if sibling.is_file():
+        notes.append(f"配套权重: {sibling.name}（{_fmt_bytes(sibling.stat().st_size)}）")
+        info = sibling.with_name(sibling.name + ".info")
+        if info.is_file():
+            # The .info sidecar is a pickle metadata file.  Read only its
+            # opcode stream and count bounded Unicode names.  Never call
+            # pickle.loads or import a module from untrusted model data.
+            names = []
+            try:
+                with open(info, "rb") as fp:
+                    for op, arg, _ in pickletools.genops(_PickleGuardedReader(fp)):
+                        if op.name in ("BINUNICODE", "SHORT_BINUNICODE", "BINUNICODE8", "UNICODE"):
+                            text = str(arg)
+                            if text and text not in names and len(names) < 2000:
+                                names.append(text)
+                if names:
+                    notes.append(f"权重元数据: {info.name}，识别 {len(names)} 个名称")
+            except Exception as exc:
+                notes.append(f"权重元数据只读扫描失败: {type(exc).__name__}")
+    else:
+        notes.append("未找到同目录配套 .pdiparams 权重文件")
+    return notes
+
+
+def _analyze_paddle(p: Path, size: int):
+    """Parse Paddle ProgramDesc without executing a model or importing Paddle.
+
+    Paddle's inference ``.pdmodel`` is a protobuf ProgramDesc.  We expose
+    bounded variable and operator summaries and leave the separate
+    ``.pdiparams`` file as a read-only pairing note.  The latter is a binary
+    tensor container whose layout varies by Paddle release, so guessing its
+    tensor table would be less reliable than reporting the verified sibling.
+    """
+    vars_out = []
+    layers = []
+    block_count = 0
+    try:
+        with open(p, "rb") as fp:
+            mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+            try:
+                for fn, wt, val, _ in _pb_fields(mm, 0, size):
+                    if fn != 1 or wt != 2:
+                        continue
+                    block_count += 1
+                    block_vars = 0
+                    block_ops = 0
+                    for f2, w2, v2, _ in _pb_fields(mm, val[0], val[1]):
+                        if f2 == 3 and w2 == 2:
+                            block_vars += 1
+                            if len(vars_out) < MAX_PADDLE_VARS:
+                                item = _paddle_var_desc(mm, v2)
+                                if item["name"]:
+                                    vars_out.append(item)
+                        elif f2 == 4 and w2 == 2:
+                            block_ops += 1
+                            if len(layers) < MAX_PADDLE_OPS:
+                                layers.append(_paddle_op_desc(mm, v2, len(layers)))
+                    if block_count >= 128:
+                        break
+            finally:
+                mm.close()
+    except (_PBError, OSError, ValueError) as exc:
+        raise ValueError(f"Paddle ProgramDesc 解析失败: {exc}") from exc
+
+    if not block_count:
+        raise ValueError("Paddle ProgramDesc 没有 block")
+    type_hist = Counter(row["op_type"] for row in layers)
+    persistable = sum(1 for row in vars_out if row["persistable"])
+    summary = [["格式", "PaddlePaddle ProgramDesc"], ["文件大小", _fmt_bytes(size)],
+               ["Block 数", block_count], ["变量 / 持久化变量", f"{len(vars_out)} / {persistable}"],
+               ["算子层数", len(layers)], ["配对权重", "检查同目录 .pdiparams"]]
+    notes = _paddle_pair_notes(p, size)
+    if len(vars_out) >= MAX_PADDLE_VARS:
+        notes.append(f"变量超过上限，仅列出前 {MAX_PADDLE_VARS} 个")
+    if len(layers) >= MAX_PADDLE_OPS:
+        notes.append(f"算子超过上限，仅列出前 {MAX_PADDLE_OPS} 个")
+    return {"summary": summary, "metadata": [], "tensors": vars_out, "layers": layers,
+            "tensor_types": [[k, f"{v} 层"] for k, v in type_hist.most_common(40)],
+            "findings": [], "notes": notes,
+            "counts": {"tensors": len(vars_out), "layers": len(layers), "blocks": block_count}}
+
+
+def _analyze_paddle_params(p: Path, size: int):
+    """Describe a Paddle inference weight sidecar without deserializing it.
+
+    ``pdiparams`` has changed its record layout across Paddle releases.  The
+    sibling ProgramDesc and optional ``.info`` sidecar are stable enough to
+    establish pairing, while guessing a tensor table from raw float bytes
+    would produce false shapes.  Keep this handler bounded and explicit.
+    """
+    notes = []
+    model = p.with_name(p.stem + ".pdmodel")
+    if model.is_file():
+        notes.append(f"配套模型: {model.name}（{_fmt_bytes(model.stat().st_size)}）")
+    else:
+        notes.append("未找到同目录配套 .pdmodel 模型结构")
+    info = p.with_name(p.name + ".info")
+    name_count = 0
+    if info.is_file():
+        try:
+            names = set()
+            with open(info, "rb") as fp:
+                for op, arg, _ in pickletools.genops(_PickleGuardedReader(fp)):
+                    if op.name in ("BINUNICODE", "SHORT_BINUNICODE", "BINUNICODE8", "UNICODE"):
+                        text = str(arg)
+                        if text and len(names) < 2000:
+                            names.add(text)
+            name_count = len(names)
+            notes.append(f"权重元数据: {info.name}，识别 {name_count} 个名称")
+        except Exception as exc:
+            notes.append(f"权重元数据只读扫描失败: {type(exc).__name__}")
+    notes.append("pdiparams 二进制记录布局随 Paddle 版本变化，未猜测张量形状；请从配套 pdmodel 查看结构")
+    summary = [["格式", "PaddlePaddle 推理权重"], ["文件大小", _fmt_bytes(size)],
+               ["配对模型", model.name if model.is_file() else "未找到"],
+               ["元数据名称", name_count]]
+    return {"summary": summary, "metadata": [], "tensors": [], "layers": [],
+            "tensor_types": [], "findings": [], "notes": notes,
+            "counts": {"metadata_names": name_count}}
+
+
 def _analyze_rkllm(p: Path, size: int):
     """Provide a bounded container-level view without guessing RKLLM layout.
 
@@ -2554,7 +2780,8 @@ def analyze(path):
         "npz": lambda: _analyze_npz(p, size),
         "ncnn_param": lambda: _analyze_ncnn_param(p, size),
         "ncnn_bin": lambda: _analyze_ncnn_bin(p, size),
-        "paddle_proto": lambda: _analyze_protobuf(p, size),
+        "paddle_proto": lambda: _analyze_paddle(p, size),
+        "paddle_params": lambda: _analyze_paddle_params(p, size),
         "protobuf": lambda: _analyze_protobuf(p, size),
         "unknown": lambda: _analyze_unknown(p, size),
     }

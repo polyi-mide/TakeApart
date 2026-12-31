@@ -159,6 +159,51 @@ def main():
             zf.writestr("readme.txt", "hello")
         zip_probe = modelfmt.probe(plain_zip)
         assert zip_probe["format"] == "zip" and zip_probe["model"] is False, zip_probe
+
+        # Paddle ProgramDesc is parsed as protobuf metadata only.  The fixture
+        # below exercises variable shapes, persistable weights, operator
+        # inputs/outputs, and the sibling .pdiparams pairing without importing
+        # Paddle or executing any model bytes.
+        def vi(value):
+            value = int(value)
+            out = bytearray()
+            while value > 0x7f:
+                out.append((value & 0x7f) | 0x80)
+                value >>= 7
+            out.append(value)
+            return bytes(out)
+
+        def fld(number, wire, payload):
+            return vi((number << 3) | wire) + payload
+
+        def txt(number, value):
+            raw = value.encode()
+            return fld(number, 2, vi(len(raw)) + raw)
+
+        def msg(number, body):
+            return fld(number, 2, vi(len(body)) + body)
+
+        tensor_desc = fld(1, 0, vi(5)) + fld(2, 0, vi(2)) + fld(2, 0, vi(3))
+        lod_desc = msg(1, tensor_desc)
+        var_type = fld(1, 0, vi(7)) + msg(3, lod_desc)
+        var_desc = txt(1, "weight") + msg(2, var_type) + fld(3, 0, vi(1))
+        op_in = txt(1, "X") + txt(2, "weight")
+        op_out = txt(1, "Out") + txt(2, "output")
+        op_desc = msg(1, op_in) + msg(2, op_out) + txt(3, "conv2d")
+        block = fld(1, 0, vi(0)) + fld(2, 0, vi((1 << 64) - 1))
+        block += msg(3, var_desc) + msg(4, op_desc)
+        paddle_path = Path(tmp) / "inference.pdmodel"
+        paddle_path.write_bytes(msg(1, block))
+        (Path(tmp) / "inference.pdiparams").write_bytes(b"\x00" * 32)
+        paddle = modelfmt.analyze(paddle_path)
+        assert paddle["format"] == "paddle_proto"
+        assert paddle["counts"]["tensors"] == 1 and paddle["counts"]["layers"] == 1, paddle
+        assert paddle["tensors"][0]["shape"] == [2, 3]
+        assert paddle["tensors"][0]["persistable"] is True
+        assert paddle["layers"][0]["op_type"] == "conv2d"
+        assert any("pdiparams" in note for note in paddle["notes"])
+        params = modelfmt.analyze(Path(tmp) / "inference.pdiparams")
+        assert params["format"] == "paddle_params" and params["counts"]["metadata_names"] == 0
     print("MODEL CONTAINERS: PASS")
 
 

@@ -25,10 +25,16 @@ function resolveBrowser() {
   return "msedge.exe";
 }
 const EDGE = resolveBrowser();
-const PORT = 9231;
-const PORT_SRV = 8721;
+function configuredPort(name, fallback) {
+  const value = Number.parseInt(process.env[name] || "", 10);
+  return Number.isInteger(value) && value >= 1024 && value <= 65535 ? value : fallback;
+}
+// Allow parallel agents/CI jobs to isolate both the browser CDP endpoint and
+// the TakeApart service. Defaults preserve the documented single-run command.
+const PORT = configuredPort("TAKEAPART_CDP_PORT", 9231);
+const PORT_SRV = configuredPort("TAKEAPART_PORT", 8721);
 const TOKEN = (() => { try { return fs.readFileSync(path.join(ROOT, "data", "session.token"), "utf8").trim(); } catch { return ""; } })();
-const URL = "http://127.0.0.1:8721/?v=" + Date.now() + "&token=" + encodeURIComponent(TOKEN);
+const URL = `http://127.0.0.1:${PORT_SRV}/?v=${Date.now()}&token=${encodeURIComponent(TOKEN)}`;
 const SAMPLE = path.join(ROOT, "samples", "keygenme.exe");
 const FW_PKG = path.join(ROOT, "data", "fw_test_pkg.bin");
 // 每次运行用独立 profile：固定 profile 会让 Edge 复用旧实例，截到陈旧合成帧

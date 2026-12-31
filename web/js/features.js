@@ -382,7 +382,63 @@
   };
 
   /* -------------------- 3. 设备树 (.dtb/.dts) · SVD 外设映射与软硬联动工作台 -------------------- */
-  const HWMAP_UI = { tab: "xrefs", state: null, mmio: null, filter: "" };
+  const HWMAP_UI = { tab: "xrefs", state: null, mmio: null, filter: "", correlateOverride: null };
+
+  function renderHwmapSlots() {
+    const box = $("#hwmapSlots");
+    if (!box) return;
+    const st = HWMAP_UI.state || {};
+    const slots = st.hwmap_slots || {};
+    const svd = slots.svd || (st.open && st.kind === "svd" ? st : null);
+    const dt = slots.dt || (st.open && st.kind && st.kind !== "svd" ? st : null);
+    const svdChip = svd
+      ? `<span class="hwmap-slot" title="${esc(svd.path || svd.name || "")}"><span class="chip ok">SVD</span><span class="sname">${esc(svd.name || basename(svd.path || ""))}</span><span class="dim">(${(svd.peripherals || []).length || ((st.kind === "svd" && st.stats) ? st.stats.peripherals_total : 0)})</span></span>`
+      : `<span class="hwmap-slot"><span class="chip gray">SVD</span><span class="dim">未载入</span></span>`;
+    const dtChip = dt
+      ? `<span class="hwmap-slot" title="${esc(dt.path || dt.name || "")}"><span class="chip ok">设备树</span><span class="sname">${esc(dt.name || basename(dt.path || ""))}</span><span class="dim">(${(dt.peripherals || []).length || ((st.kind !== "svd" && st.stats) ? st.stats.peripherals_total : 0)})</span></span>`
+      : `<span class="hwmap-slot"><span class="chip gray">设备树</span><span class="dim">未载入</span></span>`;
+    const corrBtn = (svd && dt)
+      ? `<button id="btnHwmapCorrelate" class="ghost small" type="button" title="对当前已载入的 SVD 与设备树执行只读基址与芯片标识核对">刷新 SVD ↔ 设备树核对</button>`
+      : `<span class="dim small">同时载入 SVD 与设备树后自动核对同板芯片与外设基址</span>`;
+    box.innerHTML = `${svdChip}<span class="sep" aria-hidden="true"></span>${dtChip}<span class="grow"></span>${corrBtn}`;
+  }
+
+  function renderSvdDtPair(pair, flt) {
+    if (!pair) return "";
+    const statusMap = {
+      match: ["ok", "芯片标识一致"],
+      family_match: ["warn", "同家族不同具体型号"],
+      mismatch: ["err", "芯片标识不一致"],
+      unknown: ["gray", "芯片标识不足"],
+    };
+    const [cls, label] = statusMap[pair.chip_status] || ["gray", pair.chip_status || "未知"];
+    const items = (pair.items || []).filter((it) => !flt ||
+      [it.dt, ...(it.svd || []), "0x" + Number(it.base || 0).toString(16)].join(" ").toLowerCase().includes(flt));
+    const unmatchedDt = (pair.unmatched_dt || []).filter((it) => !flt ||
+      `${it.name || ""} 0x${Number(it.base || 0).toString(16)}`.toLowerCase().includes(flt));
+    const unmatchedSvd = (pair.unmatched_svd || []).filter((it) => !flt ||
+      `${it.name || ""} ${it.base_hex || ""}`.toLowerCase().includes(flt));
+    const tokLine = ((pair.svd_tokens || []).length || (pair.dt_tokens || []).length)
+      ? `<div class="dim small" style="margin-top:3px">标识证据 · SVD: <code>${esc((pair.svd_tokens || []).join(", ") || "-")}</code> · 设备树: <code>${esc((pair.dt_tokens || []).join(", ") || "-")}</code></div>`
+      : "";
+    const unmatchedDtHtml = unmatchedDt.length
+      ? `<details class="hwmap-regs"><summary class="small dim">展开设备树未命中 SVD 基址项（${unmatchedDt.length}）</summary><div class="hwmap-reggrid">${
+          unmatchedDt.slice(0, 60).map((it) => `<div><span class="mono">${esc("0x" + Number(it.base || 0).toString(16))}</span> <b>${esc(it.name || "")}</b></div>`).join("")
+        }</div></details>` : "";
+    const unmatchedSvdHtml = unmatchedSvd.length
+      ? `<details class="hwmap-regs"><summary class="small dim">展开 SVD 未在设备树出现的外设（${unmatchedSvd.length}）</summary><div class="hwmap-reggrid">${
+          unmatchedSvd.slice(0, 60).map((it) => `<div><span class="mono">${esc(it.base_hex || ("0x" + Number(it.base || 0).toString(16)))}</span> <b>${esc(it.name || "")}</b></div>`).join("")
+        }</div></details>` : "";
+    return `<div class="hwcrossblock">
+      <div class="hwname"><b>${esc(pair.dt || "设备树")} × ${esc(pair.svd || "SVD")}</b> <span class="chip ${cls}">${esc(label)}</span></div>
+      <div class="small" style="margin-top:3px">${esc(pair.chip_message || "")} · 物理基址匹配 <b>${pair.matched || 0}/${pair.dt_total || 0}</b>（SVD 共 ${pair.svd_total || 0} 个外设）</div>
+      ${tokLine}
+      <div style="margin-top:6px">${items.map((it) => `<div>${esc(it.dt)} · <span class="mono">0x${Number(it.base || 0).toString(16)}</span> ↔ ${esc((it.svd || []).join(" / "))}
+        ${it.aliases > 8 ? "…" : ""} <span class="chip ${it.status === "okay" ? "ok" : "gray"}">${it.status === "okay" ? "启用" : "禁用"}</span></div>`).join("") || `<div class="dim small">无匹配基址项</div>`}</div>
+      ${unmatchedDtHtml}${unmatchedSvdHtml}
+      ${(pair.notes || []).map((note) => `<div class="dim small">${esc(note)}</div>`).join("")}
+    </div>`;
+  }
 
   window.taOnStaticClosed = function () {
     HWMAP_UI.mmio = null;
@@ -453,6 +509,7 @@
     if (!box) return;
     $$("#hwmapTabs button").forEach((b) => b.classList.toggle("active", b.dataset.hmtab === HWMAP_UI.tab));
     updateHwmapHeader();
+    renderHwmapSlots();
     renderHwmapSummary();
     const flt = (HWMAP_UI.filter || "").trim().toLowerCase();
     const st = HWMAP_UI.state;
@@ -498,25 +555,20 @@
     }
 
     if (!st || !st.open) {
-      box.innerHTML = `<div class="panehint">请先在上方加载 <b>.dtb / .dts / .dtsi / .svd</b>（或内嵌 FDT 的固件镜像），以查看原理图核对、外设物理基址与子总线拓扑。</div>`;
+      if (HWMAP_UI.tab === "board" && HWMAP_UI.correlateOverride) {
+        box.innerHTML = renderSvdDtPair(HWMAP_UI.correlateOverride, flt);
+        return;
+      }
+      box.innerHTML = `<div class="panehint">请先在上方加载 <b>.dtb / .dts / .dtsi / .svd</b>（或内嵌 FDT 的固件镜像），也可直接展开上方“双文件核对”对比任意 SVD 与设备树。</div>`;
       return;
     }
 
     if (HWMAP_UI.tab === "board") {
-      const pair = st.svd_dt;
-      let comparison = "";
-      if (pair) {
-        const items = pair.items.filter(it => !flt ||
-          [it.dt, ...it.svd, "0x" + it.base.toString(16)].join(" ").toLowerCase().includes(flt));
-        comparison = `<div class="hwcrossblock"><b>${esc(pair.dt)} × ${esc(pair.svd)}</b>
-          <div>设备树中 ${pair.matched}/${pair.dt_total} 个节点与 SVD 基址相同。仅供核对，不能据此确认芯片型号。</div>
-          ${items.map(it => `<div>${esc(it.dt)} · 0x${it.base.toString(16)} ↔ ${esc(it.svd.join(" / "))}
-            ${it.aliases > 8 ? "…" : ""} <span class="chip ${it.status === "okay" ? "ok" : "gray"}">${it.status === "okay" ? "启用" : "禁用"}</span></div>`).join("")}
-          ${pair.notes.map(note => `<div class="dim small">${esc(note)}</div>`).join("")}</div>`;
-      }
+      const pair = HWMAP_UI.correlateOverride || st.svd_dt;
+      const comparison = renderSvdDtPair(pair, flt);
       const corr = st.board_correlation || {};
       if (!corr.available) {
-        box.innerHTML = comparison || `<div class="panehint">${esc(corr.note || "请先在“硬件分析”页打开 Altium 原理图 (.SchDoc / .PrjPcb) 或 PCB (.PcbDoc)，即可与当前设备树做逐项软硬核对。")}</div>`;
+        box.innerHTML = comparison || `<div class="panehint">${esc(corr.note || "请先在“硬件分析”页打开 Altium / KiCad 原理图或 PCB，即可与当前设备树做逐项软硬核对。")}</div>`;
         return;
       }
       const sm = corr.summary || {};
@@ -647,6 +699,7 @@
     try {
       const st = await api("/api/hwmap/load", { method: "POST", body: { path, offset: Number(offset) || 0, apply_static: true } });
       HWMAP_UI.state = st;
+      HWMAP_UI.correlateOverride = null;
       if (S.meta) {
         try { HWMAP_UI.mmio = await api("/api/static/mmio"); } catch (e) { HWMAP_UI.mmio = null; }
         await refreshStaticAfterHwmap();
@@ -1065,6 +1118,7 @@
         try {
           await api("/api/hwmap/close", { method: "POST" });
           HWMAP_UI.state = { open: false };
+          HWMAP_UI.correlateOverride = null;
           if ($("#hwmapPath")) $("#hwmapPath").value = "";
           if (S.meta) {
             try { HWMAP_UI.mmio = await api("/api/static/mmio"); } catch (e) { HWMAP_UI.mmio = null; }
@@ -1074,6 +1128,39 @@
         } catch (e) {
           toast(e.message, "error");
         }
+      });
+    }
+    const runHwmapCorrelate = async (pathA = "", pathB = "") => {
+      try {
+        const pair = await api("/api/hwmap/correlate", {
+          method: "POST",
+          body: { path_a: pathA, path_b: pathB },
+        });
+        HWMAP_UI.correlateOverride = pair;
+        HWMAP_UI.tab = "board";
+        renderHwmapTab();
+        toast(`核对完成：${pair.chip_message || ""}（匹配 ${pair.matched || 0}/${pair.dt_total || 0}）`,
+          pair.chip_status === "mismatch" ? "error" : "ok", 4200);
+      } catch (e) {
+        toast(e.message, "error", 5500);
+      }
+    };
+    const btnCorrBrowseA = $("#btnHwmapCorrBrowseA");
+    const btnCorrBrowseB = $("#btnHwmapCorrBrowseB");
+    const btnCorrRun = $("#btnHwmapCorrRun");
+    if (btnCorrBrowseA) btnCorrBrowseA.addEventListener("click", () => openBrowse("input", "#hwmapCorrA"));
+    if (btnCorrBrowseB) btnCorrBrowseB.addEventListener("click", () => openBrowse("input", "#hwmapCorrB"));
+    if (btnCorrRun) {
+      btnCorrRun.addEventListener("click", () => {
+        const a = ($("#hwmapCorrA") && $("#hwmapCorrA").value || "").trim().replace(/^"|"$/g, "");
+        const b = ($("#hwmapCorrB") && $("#hwmapCorrB").value || "").trim().replace(/^"|"$/g, "");
+        runHwmapCorrelate(a, b);
+      });
+    }
+    const hwmapSlots = $("#hwmapSlots");
+    if (hwmapSlots) {
+      hwmapSlots.addEventListener("click", (e) => {
+        if (e.target.closest("#btnHwmapCorrelate")) runHwmapCorrelate("", "");
       });
     }
     const hwmapTabs = $("#hwmapTabs");

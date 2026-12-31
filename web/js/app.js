@@ -1665,10 +1665,21 @@ function renderBreakpoints(st) {
     if (box.classList.contains("hidden")) return;
     const number = String(box.dataset.editbox || "");
     if (!number) return;
+    const condEl = box.querySelector("[data-cond]");
+    const ignoreEl = box.querySelector("[data-ignore]");
+    const active = document.activeElement;
+    const focusField = active === ignoreEl ? "ignore" : (active === condEl ? "cond" : "");
+    let selStart = null, selEnd = null;
+    if (focusField && active && typeof active.selectionStart === "number") {
+      selStart = active.selectionStart;
+      selEnd = active.selectionEnd;
+    }
     pendingEdits.set(number, {
-      cond: box.querySelector("[data-cond]")?.value || "",
-      ignore: box.querySelector("[data-ignore]")?.value || "",
-      focus: document.activeElement && box.contains(document.activeElement),
+      cond: condEl ? condEl.value : "",
+      ignore: ignoreEl ? ignoreEl.value : "",
+      focusField,
+      selStart,
+      selEnd,
     });
   });
   list.innerHTML = bps.map((b) => {
@@ -1702,7 +1713,13 @@ function renderBreakpoints(st) {
     const ignore = box.querySelector("[data-ignore]");
     if (cond) cond.value = edit.cond;
     if (ignore) ignore.value = edit.ignore;
-    if (edit.focus && cond) cond.focus();
+    const focusTarget = edit.focusField === "ignore" ? ignore : (edit.focusField === "cond" ? cond : null);
+    if (focusTarget) {
+      focusTarget.focus();
+      if (typeof edit.selStart === "number" && typeof focusTarget.setSelectionRange === "function") {
+        try { focusTarget.setSelectionRange(edit.selStart, edit.selEnd); } catch (_) {}
+      }
+    }
   });
 }
 
@@ -2006,6 +2023,8 @@ function wireEvents() {
   $("#fwPath").addEventListener("keydown", (e) => { if (e.key === "Enter") runFwScan(); });
   $("#btnFwDeep").addEventListener("click", runFwDeep);
   $("#btnFwBrowse").addEventListener("click", () => openBrowse("fw"));
+  $("#btnFwKeyBrowse").addEventListener("click", () => openBrowse("fw-key"));
+  $("#btnFwKeyClear").addEventListener("click", () => { $("#fwKeyPath").value = ""; });
   $("#btnFwStrings").addEventListener("click", fwShowStrings);
   $("#btnFwHealth").addEventListener("click", () => fwRunHealth());
   $("#btnFwDiff").addEventListener("click", fwToggleDiff);
@@ -2387,8 +2406,10 @@ async function saveSettings() {
 /* ============================ file browser ============================ */
 let browseCurrent = "";
 let browseMode = "open";
-async function openBrowse(mode = "open") {
+let browseInputSelector = "";
+async function openBrowse(mode = "open", targetSelector = "") {
   browseMode = mode;
+  browseInputSelector = targetSelector || "";
   openModal("browseModal");
   let start = S.settings.last_path || "";
   if (start) start = start.replace(/[\\/][^\\/]*$/, "") || start;
@@ -2448,6 +2469,10 @@ function wireBrowse() {
         $("#fwPath").value = file.dataset.file;
         return;
       }
+      if (browseMode === "fw-key") {
+        $("#fwKeyPath").value = file.dataset.file;
+        return;
+      }
       if (browseMode === "hw") {
         $("#hwPath").value = file.dataset.file;
         openHardware(file.dataset.file);
@@ -2460,6 +2485,11 @@ function wireBrowse() {
       }
       if (browseMode === "mdlout") {
         $("#mdlEditOut").value = file.dataset.file;
+        return;
+      }
+      if (browseMode === "input" && browseInputSelector) {
+        const inp = $(browseInputSelector);
+        if (inp) inp.value = file.dataset.file;
         return;
       }
       if (browseMode === "hwmap") {
@@ -2487,6 +2517,10 @@ function wireBrowse() {
       $("#fwPath").value = p;
       return;
     }
+    if (browseMode === "fw-key") {
+      $("#fwKeyPath").value = p;
+      return;
+    }
     if (browseMode === "hw") {
       $("#hwPath").value = p;
       openHardware(p);
@@ -2499,6 +2533,11 @@ function wireBrowse() {
     }
     if (browseMode === "mdlout") {
       $("#mdlEditOut").value = p;
+      return;
+    }
+    if (browseMode === "input" && browseInputSelector) {
+      const inp = $(browseInputSelector);
+      if (inp) inp.value = p;
       return;
     }
     if (browseMode === "hwmap") {
@@ -4967,9 +5006,14 @@ async function fwExtract(h, source = S.fwPath) {
   let checking = false;
   fwSetBusy("extract");
   try {
+    const keyPath = h && String(h.kind || "").toLowerCase() === "ubifs"
+      ? (($("#fwKeyPath") && $("#fwKeyPath").value.trim()) || "")
+      : "";
+    const body = { path: source, offset: h.offset, kind: h.kind, size: h.size || 0 };
+    if (keyPath) body.key_path = keyPath;
     const r = await api("/api/fw/extract", {
       method: "POST",
-      body: { path: source, offset: h.offset, kind: h.kind, size: h.size || 0 },
+      body,
     });
     const what = r.dir
       ? `已解包 ${r.files} 个文件，共 ${fmtSize(r.size)}`
