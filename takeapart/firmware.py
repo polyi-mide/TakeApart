@@ -153,14 +153,17 @@ def _remove_tree_no_follow(path):
     return removed + 1, total
 
 
-def purge_firmware_outputs(*, keep=False):
+def purge_firmware_outputs(*, keep=False, target_path=None):
     """Remove extracted firmware artifacts owned by this process.
 
     Firmware extraction can materialize plaintext files, including decrypted
     UBIFS entries.  The desktop/server lifecycle calls this on shutdown so a
     normal exit does not leave sensitive output behind.  ``keep=True`` is an
-    explicit opt-out for controlled export workflows.  Only direct children
-    of the application-owned ``fw`` directory are removed.  Symlinks and
+    explicit opt-out for controlled export workflows.  When ``target_path``
+    is supplied, only that direct child of the application-owned ``fw``
+    directory is removed.  This keeps a one-shot CLI cleanup from deleting a
+    concurrent GUI session's extraction.  Without a target, all direct
+    children are removed for the application shutdown lifecycle.  Symlinks and
     reparse points are unlinked without following them.
     """
     if keep or str(os.environ.get("TAKEAPART_KEEP_FW_OUTPUTS") or "").strip().lower() in {
@@ -168,6 +171,21 @@ def purge_firmware_outputs(*, keep=False):
     }:
         return {"removed": 0, "bytes": 0, "kept": True}
     root = firmware_output_dir()
+    target = None
+    if target_path is not None:
+        try:
+            root_abs = os.path.normcase(os.path.abspath(os.fspath(root)))
+            target_abs = os.path.normcase(os.path.abspath(os.fspath(target_path)))
+            # Extraction allocates every result as a direct child.  Requiring
+            # that shape prevents a caller from turning this helper into a
+            # recursive arbitrary-path deleter, even when the path is below fw.
+            if target_abs == root_abs or os.path.dirname(target_abs) != root_abs:
+                return {"removed": 0, "bytes": 0, "kept": False,
+                        "skipped": "目标不在 fw 直接子项范围内"}
+            target = Path(target_abs)
+        except (TypeError, ValueError, OSError):
+            return {"removed": 0, "bytes": 0, "kept": False,
+                    "skipped": "目标路径无效"}
     try:
         root.parent.mkdir(parents=True, exist_ok=True)
         if os.path.lexists(root):
@@ -179,6 +197,10 @@ def purge_firmware_outputs(*, keep=False):
             root.mkdir()
     except OSError:
         return {"removed": 0, "bytes": 0, "kept": False}
+    if target is not None:
+        removed, total = _remove_tree_no_follow(target)
+        return {"removed": removed, "bytes": total, "kept": False,
+                "target": str(target)}
     removed = total = 0
     try:
         with os.scandir(root) as it:

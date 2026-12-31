@@ -70,6 +70,17 @@ jobs:
           python tests/agent_eval.py --selftest
           python tests/smoke_agent_tool_surface.py
 
+      - name: Lightweight regression smokes (offline)
+        run: |
+          python tests/smoke_desktop_popup.py
+          python tests/smoke_fw_output_cleanup.py
+          python tests/smoke_hardware_cache_key.py
+          python tests/smoke_hwmap_slots.py
+          python tests/smoke_reverse_skills.py
+          python tests/smoke_static_engine.py
+          node tests/smoke_ide_shortcuts.cjs
+          node tests/smoke_popup_ui.cjs
+
       - name: README and license documentation gate
         run: python scripts/check_docs_consistency.py
 

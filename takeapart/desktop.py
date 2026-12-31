@@ -26,6 +26,7 @@ APP_TITLE = "TakeApart · 逆向工作台"
 _SINGLE_MUTEX = "Local\\TakeApart.Desktop.SingleInstance"
 _APP_DATA = app_data_dir(ROOT)
 _WINDOW_CFG = _APP_DATA / "window.json"
+_WINDOW_CFG_LOCK = threading.Lock()
 _mutex_handle = None
 _log_file = None
 
@@ -138,19 +139,56 @@ def _virtual_screen():
         return None
 
 
+def _read_window_config():
+    """Read the small persisted desktop state without trusting its contents."""
+    try:
+        raw = json.loads(_WINDOW_CFG.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_window_config(patch):
+    """Atomically merge a bounded desktop-state patch into window.json."""
+    if not isinstance(patch, dict):
+        return
+    data = {}
+    with _WINDOW_CFG_LOCK:
+        data.update(_read_window_config())
+        data.update(patch)
+        _WINDOW_CFG.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _WINDOW_CFG.with_name(_WINDOW_CFG.name + ".tmp")
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, _WINDOW_CFG)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+
+def _window_theme():
+    return "dark" if _read_window_config().get("theme") == "dark" else "light"
+
+
+def _window_background_color():
+    return "#111215" if _window_theme() == "dark" else "#f3f4f6"
+
+
 def _window_geometry():
     """读取上次窗口位置/大小，按当前屏幕夹取；首次启动或记录无效时用默认尺寸。"""
     w, h = _window_size()
     geo = {"width": w, "height": h}
+    raw = _read_window_config()
     try:
-        raw = json.loads(_WINDOW_CFG.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            rw, rh = int(raw.get("width") or 0), int(raw.get("height") or 0)
-            if rw >= 1200 and rh >= 760:
-                geo["width"], geo["height"] = rw, rh
-            rx, ry = raw.get("x"), raw.get("y")
-            if isinstance(rx, (int, float)) and isinstance(ry, (int, float)):
-                geo["x"], geo["y"] = int(rx), int(ry)
+        rw, rh = int(raw.get("width") or 0), int(raw.get("height") or 0)
+        if rw >= 1200 and rh >= 760:
+            geo["width"], geo["height"] = rw, rh
+        rx, ry = raw.get("x"), raw.get("y")
+        if isinstance(rx, (int, float)) and isinstance(ry, (int, float)):
+            geo["x"], geo["y"] = int(rx), int(ry)
     except Exception:
         pass
     wa = _work_area()
@@ -178,18 +216,7 @@ def _save_window_geometry(win):
             aw, ah = wa[2] - wa[0], wa[3] - wa[1]
             if w >= aw - 8 and h >= ah - 8:
                 return
-        data = {"width": w, "height": h, "x": x, "y": y}
-        _WINDOW_CFG.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _WINDOW_CFG.with_name(_WINDOW_CFG.name + ".tmp")
-        try:
-            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, _WINDOW_CFG)
-        finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
+        _write_window_config({"width": w, "height": h, "x": x, "y": y})
     except Exception:
         pass
 
@@ -395,6 +422,18 @@ class DesktopApi:
         self._closed_ids = set()
         self._closed_id_order = deque()
 
+    def get_theme(self):
+        """Return the last theme chosen in the desktop shell."""
+        return {"ok": True, "theme": _window_theme()}
+
+    def set_theme(self, theme):
+        """Persist a validated theme so the next native window starts without a white flash."""
+        value = str(theme or "").strip().lower()
+        if value not in ("light", "dark"):
+            return {"ok": False, "error": "unsupported theme"}
+        _write_window_config({"theme": value})
+        return {"ok": True, "theme": value}
+
     def _claim_closed(self, child):
         """Return True only for the first close notification for a child window."""
         with self._children_lock:
@@ -460,7 +499,7 @@ class DesktopApi:
             title, w, h, min_sz = "TakeApart · 模型分析小窗", 960, 720, (680, 500)
         child = webview.create_window(
             title, url, width=w, height=h, min_size=min_sz,
-            text_select=True, zoomable=False, background_color="#f3f4f6",
+            text_select=True, zoomable=False, background_color=_window_background_color(),
             js_api=self,
         )
         with self._children_lock:
@@ -529,7 +568,7 @@ def run_window(url, base_url="", token="", browser_pids=None):
             x=geo.get("x"), y=geo.get("y"),
             min_size=(1200, 760),
             text_select=True, zoomable=False,
-            background_color="#f3f4f6",
+            background_color=_window_background_color(),
             js_api=api_bridge,
         )
 

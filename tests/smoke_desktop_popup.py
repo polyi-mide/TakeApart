@@ -8,8 +8,10 @@ to make sure popup cleanup only queues UI work and returns promptly.
 
 import sys
 import threading
+import tempfile
 import time
 import types
+import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,6 +84,26 @@ class _Signal:
 
 
 def main():
+    # Theme persistence must be shared with the native window background and
+    # survive geometry writes without accepting arbitrary values.
+    old_window_cfg = desktop._WINDOW_CFG
+    old_work_area = desktop._work_area
+    with tempfile.TemporaryDirectory(prefix="takeapart_window_cfg_") as td:
+        desktop._WINDOW_CFG = Path(td) / "window.json"
+        desktop._work_area = lambda: None
+        assert desktop._window_theme() == "light"
+        theme_api = desktop.DesktopApi("http://127.0.0.1:1", "test", set())
+        assert theme_api.set_theme("dark")["ok"]
+        assert desktop._window_theme() == "dark"
+        assert desktop._window_background_color() == "#111215"
+        assert not theme_api.set_theme("neon")["ok"]
+        assert desktop._window_theme() == "dark"
+        desktop._save_window_geometry(types.SimpleNamespace(width=1200, height=760, x=10, y=20))
+        state = json.loads(desktop._WINDOW_CFG.read_text(encoding="utf-8"))
+        assert state["theme"] == "dark" and state["width"] == 1200
+    desktop._WINDOW_CFG = old_window_cfg
+    desktop._work_area = old_work_area
+
     # desktop.py imports pythonnet's System only on Windows with pywebview.
     # Supply the tiny Action adapter so this test also runs in the bundled
     # Python smoke environment without WebView2 installed.

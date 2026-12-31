@@ -1,7 +1,7 @@
 """进程与临时资源生命周期：退出时自动释放占用，不靠手动清理。
 
 - Windows 上给主进程挂一个 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 的 Job Object，
-  之后派生的所有子进程（Ghidra worker/JVM、gdb 与被调试程序、llama-server、
+  之后派生的所有子进程（Ghidra worker/JVM、gdb 与被调试程序、受控模型 CLI、
   MCP 服务树、WebView2/Edge 窗口等）默认都归这个 Job 管。主进程正常退出、
   崩溃或被任务管理器强杀时，系统都会把整棵进程树结束掉。
 - 提供统一的进程树终止、临时文件清理与有超时上限的收尾执行器。

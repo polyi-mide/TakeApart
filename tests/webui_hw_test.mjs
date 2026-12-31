@@ -317,15 +317,16 @@ async function main() {
   await waitFor(`(document.querySelector('#hwCrossSummary').textContent || '').includes('高危')`, 20000, "cross summary");
   const cross = await evaluate(`({
     summary: document.querySelector('#hwCrossSummary').textContent.trim(),
-    text: document.querySelector('#hwCross').textContent.replace(/\\s+/g, ' ').trim().slice(0, 400),
+    textFull: document.querySelector('#hwCross').textContent.replace(/\\s+/g, ' ').trim(),
     hasThreat: (document.querySelector('#hwCross').textContent || '').includes('硬件威胁假设（含看门狗）'),
     hasExport: !!document.querySelector('#btnHwCrossExport'),
     hasRun: !!document.querySelector('#btnHwCrossRun')
   })`);
+  cross.text = cross.textFull.slice(0, 400);
   console.log("    cross:", JSON.stringify(cross));
   if (!cross.hasExport || !cross.hasRun) throw new Error("cross controls missing");
-  if (!cross.text.includes("STM32F1")) throw new Error("cross result missing firmware chip hint: " + cross.text.slice(0, 200));
-  if (!cross.text.includes("U-Boot")) throw new Error("cross result missing firmware marker: " + cross.text.slice(0, 200));
+  if (!cross.textFull.includes("STM32F1")) throw new Error("cross result missing firmware chip hint: " + cross.text.slice(0, 200));
+  if (!cross.textFull.includes("U-Boot")) throw new Error("cross result missing firmware marker: " + cross.text.slice(0, 200));
   if (!cross.hasThreat) throw new Error("cross result missing watchdog threat section");
   const crossApi = await fetch("http://127.0.0.1:8721/api/hw/cross", {
     method: "POST",

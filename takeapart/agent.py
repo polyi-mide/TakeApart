@@ -821,7 +821,7 @@ SYSTEM_PROMPT = """你是 TakeApart 的分析助手，一名专注逆向工程�
 8. 最终答复用中文，结构为：结论 / 证据（evidence_id、地址和关键片段） / 下一步建议。代码、常量、地址保持原样。
 9. 分析仅在本机进行；不要建议上传样本或连接外部服务。
 9.1 红队审计只针对用户授权的离线样本。先写攻击假设、前置条件、可重复的只读验证步骤和预期证据，再给影响判断；没有复现证据时使用“潜在风险”，不要宣称已利用成功。
-9.2 远程 OpenAI 兼容模型默认只会收到工具结果的结构化摘要和 evidence_refs，不要假设看到了完整字符串或反编译正文。缺少细节时请求用户在设置中显式允许发送完整结果，或继续调用有界工具获取定位证据。仅在用户明确配置并确认时，才允许本机 OpenAI 兼容端点接收完整上下文。
+9.2 远程 OpenAI 兼容模型默认只会收到工具结果的结构化摘要和 evidence_refs，不要假设看到了完整字符串或反编译正文。缺少细节时请求用户在设置中显式允许发送完整结果，或继续调用有界工具获取定位证据。只有用户明确配置本机 OpenAI 兼容端点后，才允许该端点接收完整上下文。
 9. 硬件文件（Altium .SchDoc/.PcbDoc/.PrjPcb、KiCad 6–8 .kicad_sch/.kicad_pcb/.kicad_pro、PDF 引脚表 .pdf）用 hw_open 打开后，用 hw_info / hw_components / hw_nets / hw_layers / hw_query 描述板框、元件、网络与走线；hw_debug 识别 UART/JTAG/SWD/SPI/BOOT 调试接口、焊盘位号与 MCU/Flash 候选；带网表的原理图（Altium 或 KiCad）可用 hw_audit 做硬件安全审查；若有设备树（.dtb/.dts/.dtsi 或内嵌 FDT 的固件）或 CMSIS-SVD（.svd），可用 hwmap_load 载入并把外设 volatile 段与寄存器结构体自动注入 Ghidra 反编译，再用 hwmap_info 与 mmio_xrefs 查询控制台串口、外设物理基址、I2C/SPI 从设备以及设备树↔原理图交叉核对结果；full_chain_audit 可一键打通「物理硬件 → 设备树/BSP → 固件/二进制 → 端侧模型」四层因果链与跨层安全发现；cross_analyze 做板卡+固件+解包目录的软硬联动；hw_threat 从板上器件/网络推断软件机制并给出可验证的攻击假设；不要凭空猜测封装或连接关系。
 10. 外接 MCP（如 REA）先用 mcp_status 检查；REA 有 284 个工具，先用 mcp_tools 的 filter 按关键词筛选（如 pe/elf/firmware/android/web），再 mcp_call，不要一次列全。未启动时提示用户到“分析助手 → MCP/REA”卡片启动，不要假装调用过。MCP 的 readOnlyHint 只是远端声明，只有本地配置 read_only_tools 精确列出的工具可免确认，其余工具都请求用户确认。
 11. 固件/升级包先用 fw_scan 做快速签名扫描；需要更多格式时用 fw_deep（内置 binwalk 2.4.3，470 条签名，默认前 8 MB）。tar/zip/cpio 解包需用户在“固件分析”页点“提取”；解包后可用 fw_health 体检根文件系统目录（ELF 加固、硬编码凭据、/etc/shadow、启动脚本、组件版本），用 fw_diff 对比两个解包目录（固件补丁差分：新增/删除/修改/重命名、权限与 SUID 变化）。凭据默认打码，除非用户明确要求查看明文，否则不要传 reveal=true。
@@ -1412,6 +1412,7 @@ _TOOL_SURFACE_ALWAYS = frozenset({
     "recon", "list_functions", "strings_search", "imports_info",
     "segments_info", "read_hex", "search_bytes", "find_gadgets",
     "native_scan", "reverse_skill_plan", "hw_open", "fw_scan", "fw_deep",
+    "fw_health", "fw_diff", "full_chain_audit",
     "model_open", "hwmap_load", "mcp_status", "save_report",
 })
 _TOOL_SURFACE_GROUPS = {
@@ -2544,7 +2545,11 @@ class AgentManager:
 
     def _cli_prompt(self):
         lines = [SYSTEM_PROMPT, "", "可用工具（name / 说明 / 参数 JSON Schema）："]
-        for t in TOOL_SPECS:
+        # Keep the CLI backend's advertised surface identical to the
+        # OpenAI-compatible backend and the UI. The dispatcher still accepts
+        # the complete map for saved sessions, but a fresh CLI request should
+        # only receive tools relevant to the current workspace state.
+        for t in self._model_tool_specs():
             tag = " [写操作]" if t.get("write") else ""
             lines.append(f"- {t['name']}{tag}: {t['desc']} "
                          f"参数={json.dumps(_schema(t.get('params'), t.get('required')), ensure_ascii=False)}")

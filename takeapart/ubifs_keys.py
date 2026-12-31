@@ -115,7 +115,11 @@ def main():
         cli.error(str(exc))
     finally:
         if result is not None:
-            purge_firmware_outputs(keep=args.keep)
+            # Only remove the tree allocated by this invocation.  A GUI or a
+            # second CLI may be using another sibling under data/fw.
+            output_path = result.get("path") if isinstance(result, dict) else None
+            if output_path:
+                purge_firmware_outputs(keep=args.keep, target_path=output_path)
 
 
 if __name__ == "__main__":

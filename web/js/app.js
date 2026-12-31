@@ -5222,9 +5222,9 @@ const AG_MAX_NODES = 300;  // 对话区最多保留的事件节点数，长时�
 const AG_EMPTY_HTML = `<div class="agempty">
   <h2>分析助手</h2>
   <p>这是 TakeApart 自带的逆向 / pwn 助手：像人一样<b>分步调用工具</b>——反汇编、反编译、交叉引用、gadget 扫描、GDB 调试、补丁——每条结论都要求给出地址或数据证据。</p>
-  <p>要接入自己的大模型：点下面的按钮（或右上角 <b>大脑设置</b>）→ 选云端服务商预设 → 粘贴 API Key → <b>测试连接</b> → 保存。Key 用 Windows DPAPI 加密后只保存在本机 <code>data/config.json</code>，不会上传。</p>
+  <p>要接入自己的大模型：点下面的按钮（或右上角 <b>大脑设置</b>）→ 选择云端或本机 OpenAI 兼容服务 → 粘贴 API Key（本机服务可留空）→ <b>测试连接</b> → 保存。Key 用 Windows DPAPI 加密后只保存在本机 <code>data/config.json</code>，不会上传。</p>
   <div class="agcta"><button class="small" data-agsettings>填写 API Key / 选择模型</button>
-  <span class="dim small">支持 DeepSeek / 通义 / Kimi / 智谱 / OpenAI 等云端 OpenAI 兼容服务</span></div>
+  <span class="dim small">支持 DeepSeek / 通义 / Kimi / 智谱 / OpenAI，以及用户自建 Ollama / LM Studio 兼容服务</span></div>
   <p>不配置大模型也能用：点右上角 <b>快速剖析</b>，直接跑内置的确定性流程，生成保护属性 / 候选函数 / 危险导入报告。</p>
   <p>写操作（补丁、内存写、断点、运行、重命名）默认需要你在右侧确认。</p>
 </div>`;

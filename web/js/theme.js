@@ -14,12 +14,24 @@
     return "light";
   }
 
+  function syncDesktopTheme(theme) {
+    // Browser mode has no pywebview bridge. In native mode this keeps the
+    // persisted WebView theme and native window background in lockstep.
+    try {
+      const bridge = window.pywebview && window.pywebview.api;
+      if (bridge && typeof bridge.set_theme === "function") {
+        Promise.resolve(bridge.set_theme(theme)).catch(() => {});
+      }
+    } catch (_) {}
+  }
+
   function applyTheme(theme, persist) {
     const next = normalize(theme);
     document.documentElement.dataset.theme = next;
     document.documentElement.style.colorScheme = next;
     if (persist) {
       try { localStorage.setItem(KEY, next); } catch (_) {}
+      syncDesktopTheme(next);
     }
     syncControls(next);
     return next;
@@ -46,7 +58,9 @@
   window.taToggleTheme = () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
 
   document.addEventListener("DOMContentLoaded", () => {
-    syncControls(document.documentElement.dataset.theme || "light");
+    const current = document.documentElement.dataset.theme || "light";
+    syncControls(current);
+    syncDesktopTheme(current);
 
     const btn = document.getElementById("btnTheme");
     if (btn) {
@@ -86,6 +100,11 @@
       syncStage();
       new MutationObserver(syncStage).observe(viewport, { attributes: true, attributeFilter: ["class"] });
     }
+  });
+
+  // pywebview injects its bridge after the document script in some runtimes.
+  window.addEventListener("pywebviewready", () => {
+    syncDesktopTheme(document.documentElement.dataset.theme || "light");
   });
 
   // Sync theme live across main window and popped-out Model / Agent child windows.
