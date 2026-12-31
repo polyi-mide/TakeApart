@@ -102,16 +102,18 @@ async function shot(name) {
 }
 
 async function main() {
+  const isUsablePage = (t) => t && t.type === "page" &&
+    !/^(?:edge|chrome|devtools):/i.test(String(t.url || ""));
   let list;
   for (let i = 0; i < 50; i++) {
     try {
       const res = await fetch(`http://127.0.0.1:${PORT}/json/list`);
       list = await res.json();
-      if (list.some((t) => t.type === "page")) break;
+      if (list.some(isUsablePage)) break;
     } catch { /* not up */ }
     await sleep(300);
   }
-  const target = list.find((t) => t.type === "page");
+  const target = (list || []).find(isUsablePage);
   if (!target) throw new Error("edge CDP target not found");
 
   ws = new WebSocket(target.webSocketDebuggerUrl);

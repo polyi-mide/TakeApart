@@ -1107,12 +1107,15 @@ def _file_request(fn, value, *args):
         raise HTTPException(status, message) from exc
 
 
-def _read_fscrypt_key(key_path: str) -> bytes | None:
+def _read_fscrypt_key(key_path: str, source_path: str = "") -> bytes | None:
     """Read one caller-selected fscrypt key without accepting key material over HTTP.
 
     The GUI sends only a local path.  A key must be a regular, non-link file of
-    exactly 64 bytes, matching the fscrypt v2 master-key contract.  Reading one
-    extra byte catches a file that changes while it is being opened.
+    exactly 64 bytes, matching the fscrypt v2 master-key contract.  When an
+    image path is supplied, keep the key inside the project/data tree or the
+    image's own directory.  This prevents a token holder from using an
+    arbitrary host file as a key source.  Reading one extra byte catches a file
+    that changes while it is being opened.
     """
     raw = str(key_path or "").strip().strip('"')
     if not raw:
@@ -1124,6 +1127,15 @@ def _read_fscrypt_key(key_path: str) -> bytes | None:
     path = _canonical_path(raw)
     if not path:
         raise HTTPException(status_code=400, detail="fscrypt 主密钥路径无效")
+    if source_path:
+        source = _canonical_path(source_path)
+        if not source or not os.path.isfile(source):
+            raise HTTPException(status_code=404, detail="固件文件不存在")
+        roots = [BASE.resolve(), DATA.resolve(), Path(source).resolve().parent]
+        real = os.path.normcase(path)
+        if not any(_dir_within(real, os.path.normcase(str(root))) for root in roots):
+            raise HTTPException(status_code=403,
+                                detail="fscrypt 主密钥必须位于项目目录、应用数据目录或固件同目录")
     try:
         info = os.stat(path)
     except FileNotFoundError as exc:
@@ -1465,8 +1477,17 @@ def static_open(req: OpenReq):
         # it as x86 and produce plausible-looking false evidence.  An explicit
         # processor is enough to proceed.  A missing base remains 0 for legacy
         # raw images whose addresses are relative to the beginning of the file.
+        # Treat every Mach-O byte order and fat/universal header as a native
+        # container.  The previous check only covered little-endian thin
+        # images, so a valid universal binary was rejected as an untyped raw
+        # image before Ghidra could inspect its slices.
         known_container = (head[:4] == b"\x7fELF" or head[:2] == b"MZ"
-                           or head[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe")
+                           or head[:4] in (
+                               b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe",
+                               b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce",
+                               b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+                               b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
+                           )
                            or cfg_core.is_arm64_image(head))
         if not known_container and not req.proc.strip():
             raise HTTPException(status_code=400,
@@ -1605,10 +1626,11 @@ def fw_extract(req: FwExtractReq):
     kind = str(req.kind or "").strip().lower()
     if req.key_path and kind not in ("", "ubifs"):
         raise HTTPException(status_code=400, detail="fscrypt 主密钥只适用于 UBIFS 提取")
-    key = _read_fscrypt_key(req.key_path)
+    source = _require_file(req.path)
+    key = _read_fscrypt_key(req.key_path, source)
     def extract(path, offset, selected_kind, size):
         return extract_firmware(path, offset, selected_kind, size, fscrypt_key=key)
-    return _file_request(extract, req.path, req.offset, req.kind, req.size)
+    return _file_request(extract, source, req.offset, req.kind, req.size)
 
 
 @app.post("/api/fw/uimage")
@@ -2107,8 +2129,11 @@ def model_patch(req: ModelPatchReq):
 def model_selftest(req: ModelSelfTestReq):
     src = _require_file(req.path)
     ref = (req.ref or "").strip()
-    if ref and not os.path.isfile(ref):
-        raise HTTPException(status_code=404, detail=f"参考文件不存在: {ref}")
+    # Apply the same canonical path and regular-file checks to the optional
+    # reference model as to the primary model.  The previous raw
+    # ``os.path.isfile`` check made quoted/``~`` paths fail inconsistently.
+    if ref:
+        ref = _require_file(ref)
     try:
         return modelfmt.selftest(src, ref or None)
     except Exception as e:
@@ -2122,14 +2147,32 @@ _MODEL_TEST_DEFAULTS = {"enabled": False, "command": "", "threads": 4,
                         "ctx": 512, "max_tokens": 64, "timeout": 120}
 
 
+def _bounded_model_test_int(value, default, minimum, maximum):
+    """Normalize hand-edited model runner integers before they reach a worker."""
+    # ``bool`` is an ``int`` subclass, but accepting true/false here makes a
+    # malformed JSON file silently turn a timeout into five seconds.
+    if type(value) is not int:
+        return int(default)
+    return max(int(minimum), min(int(value), int(maximum)))
+
+
 def _load_model_test():
     cfg = dict(_MODEL_TEST_DEFAULTS)
     try:
         raw = json.loads(MODEL_TEST_PATH.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
-            for k in cfg:
-                if k in raw and isinstance(raw[k], type(cfg[k])):
-                    cfg[k] = raw[k]
+            enabled = raw.get("enabled")
+            if type(enabled) is bool:
+                cfg["enabled"] = enabled
+            command = raw.get("command")
+            if isinstance(command, str):
+                # Keep /api/model/runtimes and command parsing bounded even if
+                # a user or a crashed editor left an oversized JSON value.
+                cfg["command"] = command.strip()[:4000]
+            cfg["threads"] = _bounded_model_test_int(raw.get("threads"), 4, 1, 64)
+            cfg["ctx"] = _bounded_model_test_int(raw.get("ctx"), 512, 64, 131072)
+            cfg["max_tokens"] = _bounded_model_test_int(raw.get("max_tokens"), 64, 1, 4096)
+            cfg["timeout"] = _bounded_model_test_int(raw.get("timeout"), 120, 5, 600)
     except Exception:
         pass
     return cfg

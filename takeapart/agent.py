@@ -1766,7 +1766,7 @@ class AgentManager:
             "base_url": cfg.get("base_url"),
             "model": cfg.get("model"),
             "cli_cmd": cfg.get("cli_cmd"),
-            "max_steps": cfg.get("max_steps"),
+            "max_steps": _config_int(cfg.get("max_steps"), 16, 1, 40),
             "request_timeout": _config_int(cfg.get("request_timeout"), 120, 5, 600),
             "confirm_writes": _config_bool(cfg.get("confirm_writes"), True),
             "share_full_results": _config_bool(cfg.get("share_full_results"), False),

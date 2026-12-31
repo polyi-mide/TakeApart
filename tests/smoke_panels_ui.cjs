@@ -66,6 +66,14 @@ assert.match(panels, /async function openPipeDiffModal\(\)[\s\S]{0,600}classList
   "pipeline diff must not render after its modal was closed while loading");
 assert.match(app, /taInvalidatePanelModal[\s\S]{0,220}closeModal\(id\)/,
   "global Escape must invalidate panel requests before hiding a modal");
+assert.match(app, /let debugRequestSeq = 0[\s\S]*if \(requestSeq !== debugRequestSeq\) return null;/,
+  "debug polling must ignore stale GDB state responses");
+assert.match(app, /let openRequestSeq = 0[\s\S]*const requestSeq = \+\+openRequestSeq[\s\S]*pollOpenJob\(requestSeq\)/,
+  "static opening must bind the Ghidra job to one request generation");
+assert.match(app, /async function pollOpenJob\(requestSeq = openRequestSeq\)[\s\S]*if \(requestSeq !== openRequestSeq\) return false;/,
+  "static job polling must discard a response after the target is closed");
+assert.match(app, /async function staticClose\(silent = false, invalidate = true\)[\s\S]*if \(invalidate\) openRequestSeq \+= 1;/,
+  "closing a static target must invalidate in-flight open requests");
 assert.match(app, /String\(h\.kind \|\| ""\)\.toLowerCase\(\) === "ubifs"/,
   "firmware extraction must only attach the optional key path to UBIFS requests");
 assert.match(app, /body\.key_path = keyPath/,

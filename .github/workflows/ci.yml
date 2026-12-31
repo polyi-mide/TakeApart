@@ -81,6 +81,8 @@ jobs:
           node tests/smoke_ide_shortcuts.cjs
           node tests/smoke_popup_ui.cjs
           node tests/smoke_panels_ui.cjs
+          node tests/smoke_model_ui.cjs
+          node tests/smoke_static_open_ui.cjs
 
       - name: README and license documentation gate
         run: python scripts/check_docs_consistency.py
@@ -104,6 +106,7 @@ jobs:
           python tests/smoke_upload_limits.py
           python tests/smoke_agent_transport.py
           python tests/smoke_agent_config.py
+          python tests/smoke_model_config.py
           python tests/smoke_model_runner.py
           python tests/smoke_agent_transcript.py
           python tests/smoke_agent_scope.py

@@ -62,7 +62,7 @@ const S = {
   proj: { list: [], id: "", doc: null },
   hw: {
     state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null, cross: null, pipeline: null,
-    crossRunSeq: 0,
+    crossRunSeq: 0, openSeq: 0,
     showHiddenText: false,
     evidenceFilter: { query: "", layer: "", provenance: "", minConfidence: "", expanded: false }, evidenceZoom: 1,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
@@ -342,6 +342,11 @@ function hwmapIsFile(path) {
   return /\.(?:dtb|dts|dtsi|svd)(?:$|\?)/i.test(String(path || "").trim());
 }
 
+// Static opening spans several requests. Closing the target while Ghidra is
+// still starting must invalidate the whole workflow before a late poll can
+// repopulate the closed view.
+let openRequestSeq = 0;
+
 async function openFile(path) {
   if (S.openBusy) return;
   path = (path || "").trim().replace(/^"|"$/g, "");
@@ -362,10 +367,12 @@ async function openFile(path) {
     await window.mdlOpen(path);
     return;
   }
+  const requestSeq = ++openRequestSeq;
   if (S.meta && S.meta.path !== path) {
     // 切换静态目标：先关闭旧目标并结束 Ghidra worker，避免 JVM 原生内存累积
-    await staticClose(true);
+    await staticClose(true, false);
   }
+  if (requestSeq !== openRequestSeq) return;
   setOpenBusy(true);
   S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
   S.strings = [];
@@ -379,9 +386,12 @@ async function openFile(path) {
     if (base) body.base = base;
     if (entry) body.entry = entry;
     await api("/api/static/open", { method: "POST", body });
-    await pollOpenJob();
+    if (requestSeq !== openRequestSeq) return;
+    const completed = await pollOpenJob(requestSeq);
+    if (!completed || requestSeq !== openRequestSeq) return;
     setWorkspace("static");
   } catch (e) {
+    if (requestSeq !== openRequestSeq) return;
     setOpenBusy(false);
     status(e.message, true);
     toast(e.message, "error", 6000);
@@ -500,11 +510,13 @@ function wireDrop() {
   });
 }
 
-async function pollOpenJob() {
+async function pollOpenJob(requestSeq = openRequestSeq) {
   const chip = $("#jobChip");
+  if (requestSeq !== openRequestSeq) return false;
   chip.classList.remove("hidden");
   for (;;) {
     const st = await api("/api/static/status");
+    if (requestSeq !== openRequestSeq) return false;
     const job = st.job || {};
     if (job.state === "running") {
       chip.className = "chip busy";
@@ -520,11 +532,11 @@ async function pollOpenJob() {
     }
     if (job.state === "done" && job.meta) {
       chip.classList.add("hidden");
-      await onOpened(job.meta);
-      return;
+      await onOpened(job.meta, requestSeq);
+      return requestSeq === openRequestSeq;
     }
     chip.classList.add("hidden");
-    return;
+    return true;
   }
 }
 
@@ -542,7 +554,8 @@ function cnFormat(f) {
     .replace(/^MS-DOS executable$/i, "DOS 可执行文件");
 }
 
-async function staticClose(silent = false) {
+async function staticClose(silent = false, invalidate = true) {
+  if (invalidate) openRequestSeq += 1;
   const had = !!(S.meta || S.openBusy);
   if (had) {
     try { await api("/api/static/close", { method: "POST" }); }
@@ -584,7 +597,8 @@ async function staticClose(silent = false) {
   if (had) status("已关闭静态目标，Ghidra 内存已释放");
 }
 
-async function onOpened(meta) {
+async function onOpened(meta, requestSeq = openRequestSeq) {
+  if (requestSeq !== openRequestSeq) return false;
   S.meta = meta;
   const chip = $("#fileChip");
   chip.className = "chip ok";
@@ -618,9 +632,10 @@ async function onOpened(meta) {
   if ($("#searchHint")) $("#searchHint").textContent = "在已初始化段中搜索；?? 为通配字节，文本会自动转十六进制，点击结果跳转十六进制视图";
   S.curEA = 0; S.curFuncEA = 0; S.curFuncName = "";
   loadBookmarks();
-  await loadFunctions();
-  loadImports();
-  loadNames();
+  await loadFunctions(requestSeq);
+  if (requestSeq !== openRequestSeq) return false;
+  loadImports(requestSeq);
+  loadNames(requestSeq);
   let start = 0;
   if (meta.entry) {
     const hit = S.funcs.find((f) => f.ea === meta.entry);
@@ -629,14 +644,17 @@ async function onOpened(meta) {
   if (!start && S.funcs.length) start = S.funcs[0].ea;
   if (start) {
     const f = S.funcs.find((x) => x.ea === start);
-    if (f) await openFunction(start, f.name);
-    else await gotoEA(start);
+    if (f) await openFunction(start, f.name, requestSeq);
+    else await gotoEA(start, requestSeq);
   }
+  if (requestSeq !== openRequestSeq) return false;
   try {
     S.settings.last_path = meta.path;
     await api("/api/settings", { method: "POST", body: { last_path: meta.path } });
   } catch (e) { /* ignore */ }
+  if (requestSeq !== openRequestSeq) return false;
   setOpenBusy(false);
+  return true;
 }
 
 function rebuildSymMap() {
@@ -655,15 +673,19 @@ function rebuildSymMap() {
   S.symMap = syms;
 }
 
-async function loadFunctions() {
+async function loadFunctions(requestSeq = openRequestSeq) {
   try {
     const data = await api("/api/static/functions?max=60000");
+    if (requestSeq !== openRequestSeq) return false;
     S.funcs = data.functions || [];
     S.funcsTruncated = !!data.truncated;
     rebuildSymMap();
     renderFunctions("");
+    return true;
   } catch (e) {
+    if (requestSeq !== openRequestSeq) return false;
     toast("读取函数列表失败: " + e.message, "error");
+    return false;
   }
 }
 
@@ -703,17 +725,21 @@ function markActiveFunc() {
 }
 
 /* ============================ disassembly ============================ */
-async function openFunction(ea, name) {
+async function openFunction(ea, name, requestSeq = openRequestSeq) {
   S.curFuncEA = ea;
   S.curFuncName = name || "";
-  await loadDisasmCtx({ ea, any: 0, max: 4000 }, { select: ea, scroll: true });
+  await loadDisasmCtx({ ea, any: 0, max: 4000 }, { select: ea, scroll: true, requestSeq });
+  if (requestSeq !== openRequestSeq) return;
   markActiveFunc();
   if (S.view === "decomp") loadDecomp(ea);
   if (S.view === "pseudo") loadPseudo(ea);
 }
 
-async function gotoEA(ea) {
-  await loadDisasmCtx({ ea, any: 1, max: 300 }, { select: ea, scroll: true });
+async function gotoEA(ea, requestSeq = null) {
+  const opts = { select: ea, scroll: true };
+  if (requestSeq != null) opts.requestSeq = requestSeq;
+  await loadDisasmCtx({ ea, any: 1, max: 300 }, opts);
+  if (requestSeq != null && requestSeq !== openRequestSeq) return;
   showView("disasm");
 }
 
@@ -722,6 +748,7 @@ async function loadDisasmCtx(ctx, opts = {}) {
   status("读取反汇编…");
   try {
     const data = await api(url);
+    if (opts.requestSeq != null && opts.requestSeq !== openRequestSeq) return false;
     S.disasmCtx = ctx;
     if (ctx.any === 0) { S.curFuncEA = data.start; if (!S.curFuncName) S.curFuncName = data.name || ""; }
     else { S.curFuncEA = 0; S.curFuncName = data.name || ""; }
@@ -731,7 +758,9 @@ async function loadDisasmCtx(ctx, opts = {}) {
     updateCurLoc(data.name, data.start);
     $("#gotoAddr").value = hx(S.curEA);
     status(`已载入 ${data.name || hx(ctx.ea)}（${(data.lines || []).length} 行）`);
+    return true;
   } catch (e) {
+    if (opts.requestSeq != null && opts.requestSeq !== openRequestSeq) return false;
     status(e.message, true);
     toast(e.message, "error", 5000);
   }
@@ -1163,14 +1192,14 @@ async function runSearch() {
   }
 }
 
-async function loadImports() {
+async function loadImports(requestSeq = openRequestSeq) {
   if (S.importsLoaded || !S.meta) return;
   S.importsLoaded = true;
   const path = S.meta.path;
   $("#impList").innerHTML = `<div class="panehint">读取中…</div>`;
   try {
     const data = await api("/api/static/imports");
-    if (!S.meta || S.meta.path !== path) return;
+    if (requestSeq !== openRequestSeq || !S.meta || S.meta.path !== path) return;
     S.imports = data.imports || [];
     rebuildSymMap();
     const groups = new Map();
@@ -1211,14 +1240,14 @@ async function loadSegments() {
 }
 
 /* ============================ names window ============================ */
-async function loadNames() {
+async function loadNames(requestSeq = openRequestSeq) {
   if (!S.meta) return;
   if (S.namesLoaded) { renderNames($("#nameFilter").value); return; }
   const path = S.meta.path;
   $("#nameList").innerHTML = `<div class="panehint">读取名称…</div>`;
   try {
     const data = await api("/api/static/names?max=60000");
-    if (!S.meta || S.meta.path !== path) return;
+    if (requestSeq !== openRequestSeq || !S.meta || S.meta.path !== path) return;
     S.names = data.names || [];
     S.namesLoaded = true;
     S.namesTruncated = !!data.truncated;
@@ -1732,12 +1761,20 @@ function renderConsole(st) {
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
 
+let debugRequestSeq = 0;
 async function refreshDebug(force) {
+  const requestSeq = ++debugRequestSeq;
   try {
     const st = await api(`/api/debug/state${force ? "?force=1" : ""}`);
+    // A slower poll or an earlier action must not overwrite the state returned
+    // by a newer load/step/run request.  This is especially visible when GDB
+    // is stopping at main while the 900 ms background poll is still pending.
+    if (requestSeq !== debugRequestSeq) return null;
     renderDebug(st, force);
+    return st;
   } catch (e) {
     /* polling must stay silent */
+    return null;
   }
 }
 
@@ -2583,6 +2620,7 @@ async function openHardware(path) {
   path = (path || "").trim().replace(/^"|"$/g, "");
   if (!path) { toast("请输入硬件文件路径", "error"); return; }
   if (S.hw.busy) return;
+  const openSeq = ++S.hw.openSeq;
   S.hw.busy = true;
   const btn = $("#btnHwOpen");
   btn.disabled = true;
@@ -2590,6 +2628,7 @@ async function openHardware(path) {
   $("#hwStatusLine").textContent = `正在解析 ${basename(path)} …`;
   try {
     const st = await api("/api/hw/open", { method: "POST", body: { path } });
+    if (openSeq !== S.hw.openSeq) return;
     S.hw.state = st;
     S.hw.zoom = 1;
     S.hw.hiddenLayers = new Set();
@@ -2606,7 +2645,8 @@ async function openHardware(path) {
     S.hw.showHiddenText = false;
     S.hw.mode = st.has_preview ? "preview" : "vector";
     $("#hwPath").value = st.path || path;
-    await hwRenderAll(st);
+    await hwRenderAll(st, openSeq);
+    if (openSeq !== S.hw.openSeq) return;
     setWorkspace("hardware");
     toast(`已解析 ${st.name || basename(path)}`, "ok");
   } catch (e) {
@@ -2620,7 +2660,8 @@ async function openHardware(path) {
   }
 }
 
-async function hwRenderAll(st) {
+async function hwRenderAll(st, openSeq = S.hw.openSeq) {
+  if (openSeq !== S.hw.openSeq) return false;
   hwSyncAnnotations(st);
   const chip = $("#hwKindChip");
   chip.className = "chip ok";
@@ -2653,6 +2694,7 @@ async function hwRenderAll(st) {
   if (st.has_svg) {
     try {
       await hwLoadSvg(st.path);
+      if (openSeq !== S.hw.openSeq) return false;
     } catch (e) {
       $("#hwStatusLine").textContent = "矢量视图加载失败：" + e.message;
     }
@@ -2675,6 +2717,7 @@ async function hwRenderAll(st) {
     hwShowMode();
   }
   hwApplyZoom();
+  return true;
 }
 
 async function hwLoadSvg(path) {
@@ -4440,8 +4483,10 @@ function hwSetZoom(z) {
 }
 
 async function hwSyncState() {
+  const openSeq = S.hw.openSeq;
   try {
     const hs = await api("/api/hw/state");
+    if (openSeq !== S.hw.openSeq) return;
     if (!hs.open) {
       if (S.hw.state) await hwClose();
       return;
@@ -4460,7 +4505,7 @@ async function hwSyncState() {
     S.hw.showHiddenText = false;
     S.hw.mode = hs.has_preview ? "preview" : "vector";
     $("#hwPath").value = hs.path || "";
-    await hwRenderAll(hs);
+    await hwRenderAll(hs, openSeq);
   } catch (e) { /* ignore */ }
 }
 
@@ -4468,6 +4513,7 @@ async function hwClose() {
   // Invalidate an in-flight pipeline before waiting for the backend. This
   // prevents a slow close response from allowing old evidence to reappear.
   S.hw.crossRunSeq = (S.hw.crossRunSeq || 0) + 1;
+  S.hw.openSeq = (S.hw.openSeq || 0) + 1;
   S.hw.state = null;
   S.hw.cross = null;
   S.hw.pipeline = null;

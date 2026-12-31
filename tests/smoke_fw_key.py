@@ -47,6 +47,18 @@ class FirmwareKeyPathSmoke(unittest.TestCase):
             self.assertEqual(result["kind"], "ubifs")
             self.assertEqual(seen["key"], bytes(range(64)))
 
+            outside = Path(tempfile.mkdtemp()) / "outside-key.bin"
+            try:
+                outside.write_bytes(bytes(range(64)))
+                with self.assertRaises(HTTPException) as ctx:
+                    server.fw_extract(server.FwExtractReq(
+                        path=str(image), offset=0, kind="ubifs", key_path=str(outside),
+                    ))
+                self.assertEqual(ctx.exception.status_code, 403)
+            finally:
+                outside.unlink(missing_ok=True)
+                outside.parent.rmdir()
+
             with self.assertRaises(HTTPException) as ctx:
                 server.fw_extract(server.FwExtractReq(
                     path=str(image), offset=0, kind="tar", key_path=str(key),

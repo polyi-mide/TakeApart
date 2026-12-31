@@ -1,5 +1,8 @@
 /* TakeApart 模型分析工作区 —— 通用模型文件静态分析（只读，不加载、不执行模型代码） */
-const MDL = { path: "", data: null, busy: false, stringsLoaded: false, lastOffset: 0, closePromise: null };
+const MDL = {
+  path: "", data: null, busy: false, stringsLoaded: false, lastOffset: 0,
+  closePromise: null, requestSeq: 0,
+};
 const MDL_RUN = { loaded: false, cfg: null, detected: {}, userSet: false, busy: false };
 const MDL_STRUCT_FMTS = new Set(["gguf", "safetensors"]);
 const MDL_META_EDITABLE = new Set(["UINT8", "INT8", "UINT16", "INT16", "UINT32", "INT32",
@@ -26,12 +29,19 @@ function mdlParseOff(s) {
 async function mdlOpen(path) {
   path = String(path || "").trim().replace(/^"|"$/g, "");
   if (!path) { toast("请输入模型文件路径", "error"); return; }
+  // The page boot sequence calls mdlClose() to release any server-side model
+  // left by a previous session.  A user can click Open before that request
+  // finishes, so serialize the first open behind the cleanup instead of
+  // allowing the late close response to clear the newly loaded model.
+  if (MDL.closePromise) await MDL.closePromise;
   if (MDL.busy) { toast("上一个文件还在分析中", "error", 2400); return; }
+  const requestSeq = ++MDL.requestSeq;
   MDL.busy = true;
   mdlChip("分析中…", "busy");
   $("#mdlInfo").textContent = "";
   try {
     const d = await api("/api/model/open", { method: "POST", body: { path } });
+    if (requestSeq !== MDL.requestSeq) return;
     MDL.path = d.path || path;
     MDL.data = d;
     MDL.stringsLoaded = false;
@@ -48,9 +58,11 @@ async function mdlOpen(path) {
       setWorkspace("model");
     }
     mdlRenderAll(d);
-    await mdlLoadHex(0);
+    await mdlLoadHex(0, requestSeq);
+    if (requestSeq !== MDL.requestSeq) return;
     toast(`${d.name} · ${d.format_name || d.format}`, "ok", 2600);
   } catch (e) {
+    if (requestSeq !== MDL.requestSeq) return;
     // A failed switch must invalidate the previous model view as well. Keep
     // stale tensors/metadata out of the UI and clear the assistant's active
     // model context before showing the error.
@@ -59,7 +71,7 @@ async function mdlOpen(path) {
     status(e.message, true);
     toast(e.message, "error", 6000);
   } finally {
-    MDL.busy = false;
+    if (requestSeq === MDL.requestSeq) MDL.busy = false;
   }
 }
 
@@ -104,6 +116,10 @@ async function _mdlCloseImpl() {
 
 async function mdlClose() {
   if (MDL.closePromise) return MDL.closePromise;
+  // Invalidate every model request before waiting for the backend close. A
+  // slow open/hex/strings response must not resurrect a model after the user
+  // closed the page or its floating window.
+  MDL.requestSeq += 1;
   // Serialize repeated close clicks so a second click cannot clear busy while
   // the first backend close request is still in flight.
   const task = _mdlCloseImpl();
@@ -261,12 +277,14 @@ function mdlSelectGlobal(name, pos) {
 }
 
 /* ---------------- hex ---------------- */
-async function mdlLoadHex(offset) {
+async function mdlLoadHex(offset, requestSeq = MDL.requestSeq) {
   if (!MDL.path) return;
+  const path = MDL.path;
   offset = Math.max(0, Number(offset) || 0);
   const len = Math.min(65536, Math.max(16, parseInt($("#mdlHexLen").value, 10) || 512));
   try {
     const r = await api(`/api/model/hex?path=${encodeURIComponent(MDL.path)}&offset=${offset}&size=${len}`);
+    if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     $("#mdlHex").innerHTML = (r.lines || []).map((l) => {
       const hex = l.hex.split(" ").map((b) => b.padEnd(2, " ")).join(" ").padEnd(47, " ");
       return `<div class="hexline"><span class="ha">${l.addr.toString(16).padStart(8, "0")}</span>  <span class="hb">${esc(hex)}</span>  <span class="hc">${esc(l.ascii)}</span></div>`;
@@ -275,6 +293,7 @@ async function mdlLoadHex(offset) {
     $("#mdlHexAddr").value = hx(r.offset);
     MDL.lastOffset = r.offset;
   } catch (e) {
+    if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     toast(e.message, "error", 4000);
   }
 }
@@ -283,11 +302,14 @@ async function mdlLoadHex(offset) {
 async function mdlLoadStrings() {
   if (!MDL.path || MDL.busy) return;
   if (MDL.stringsLoaded) return;
+  const requestSeq = MDL.requestSeq;
+  const path = MDL.path;
   const btn = $("#btnMdlStrings");
   btn.disabled = true;
   $("#mdlStringsInfo").textContent = "扫描中…";
   try {
     const r = await api(`/api/model/strings?path=${encodeURIComponent(MDL.path)}&max_bytes=${8 * 1024 * 1024}&limit=3000`);
+    if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     const rows = r.strings || [];
     MDL.stringsLoaded = true;
     $("#mdlStringList").innerHTML = rows.slice(0, 2000).map((s) =>
@@ -297,10 +319,11 @@ async function mdlLoadStrings() {
     $("#mdlStringsInfo").textContent =
       `扫描 ${fmtSize(r.scanned)} · 命中 ${rows.length}` + (r.truncated ? " · 仅前 8MB" : "");
   } catch (e) {
+    if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     $("#mdlStringsInfo").textContent = "扫描失败";
     toast(e.message, "error", 4000);
   } finally {
-    btn.disabled = false;
+    if (requestSeq === MDL.requestSeq && MDL.path === path) btn.disabled = false;
   }
 }
 
@@ -432,6 +455,7 @@ async function mdlSaveEdit() {
   const d = MDL.data;
   if (!d) return;
   const src = MDL.path;
+  const requestSeq = MDL.requestSeq;
   const out = ($("#mdlEditOut").value || "").trim();
   const msg = $("#mdlEditMsg");
   if (!out) { msg.textContent = "请填写输出路径"; return; }
@@ -492,6 +516,7 @@ async function mdlSaveEdit() {
     } else {
       r = await api("/api/model/patch", { method: "POST", body: { path: src, out_path: out, patches } });
     }
+    if (requestSeq !== MDL.requestSeq || MDL.path !== src) return;
     closeModal("mdlEditModal");
     toast(`已另存：${r.out_path}`, "ok", 4200);
     await mdlOpen(r.out_path);
@@ -526,11 +551,15 @@ function mdlRenderSelftest(report, title) {
 
 async function mdlSelfTest() {
   if (!MDL.path) { toast("先打开模型文件", "error"); return; }
+  const requestSeq = MDL.requestSeq;
+  const path = MDL.path;
   try {
-    const r = await api("/api/model/selftest", { method: "POST", body: { path: MDL.path } });
+    const r = await api("/api/model/selftest", { method: "POST", body: { path } });
+    if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     mdlRenderSelftest(r, "结构自检");
     toast(r.ok ? "自检通过" : "自检发现问题", r.ok ? "ok" : "error");
   } catch (e) {
+    if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     toast(e.message, "error", 5000);
   }
 }
@@ -591,6 +620,8 @@ async function mdlSaveRunCfg() {
 async function mdlRun() {
   if (!MDL.path) { toast("先打开模型文件", "error"); return; }
   if (MDL_RUN.busy) return;
+  const requestSeq = MDL.requestSeq;
+  const path = MDL.path;
   MDL_RUN.busy = true;
   const btn = $("#btnMdlRun");
   btn.disabled = true;
@@ -603,14 +634,16 @@ async function mdlRun() {
   try {
     await mdlSaveRunCfg();
     const r = await api("/api/model/run", { method: "POST", body: {
-      path: MDL.path,
+      path,
       prompt: $("#mdlRunPrompt").value,
       input: $("#mdlRunInput").value.trim(),
     } });
+    if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     $("#mdlRunOut").textContent = r.output || "(无输出)";
     $("#mdlRunInfo").textContent = `退出码 ${r.code} · ${r.elapsed}s`;
     btn.dataset.runState = r.ok === false || r.code !== 0 ? "error" : "done";
   } catch (e) {
+    if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     $("#mdlRunInfo").textContent = "失败";
     $("#mdlRunOut").textContent = e.message;
     btn.dataset.runState = "error";

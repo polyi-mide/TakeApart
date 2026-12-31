@@ -174,6 +174,33 @@ def main():
             assert native["runtime_entry"] == 0x501000
         finally:
             Path(native_path).unlink(missing_ok=True)
+
+        # Mach-O universal/fat files are native containers too.  The route
+        # must not reject them as untyped raw firmware before the provider gets
+        # a chance to inspect their slices.
+        previous_guard = server._guard
+        previous_static = server.static
+        class OpenStatic:
+            @staticmethod
+            def start_open(path, proc, base, entry):
+                return {"accepted": True, "path": path, "proc": proc}
+        server.static = OpenStatic()
+        server._guard = lambda fn, *args: fn(*args)
+        try:
+            for magic in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf",
+                          b"\xbe\xba\xfe\xca", b"\xbf\xba\xfe\xca",
+                          b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce"):
+                with tempfile.NamedTemporaryFile(suffix=".macho", delete=False) as fh:
+                    fh.write(magic + b"\0" * 124)
+                    macho_path = fh.name
+                try:
+                    accepted = server.static_open(server.OpenReq(path=macho_path))
+                    assert accepted["accepted"] is True, (magic, accepted)
+                finally:
+                    Path(macho_path).unlink(missing_ok=True)
+        finally:
+            server._guard = previous_guard
+            server.static = previous_static
         for endian, arch, code in (("big", "sh2eb", "0009000b0009"), ("little", "sh", "09000b000900")):
             server.static = FakeStatic(code, {"proc": "SuperH4", "bits": 32, "endian": endian})
             result = server.static_cfg(0x1000)

@@ -26,6 +26,7 @@ def main():
         mgr = AgentManager(root, cfg, Dummy(), Dummy(), {})
         masked = mgr.masked_config()
         assert masked["request_timeout"] == 120, masked
+        assert masked["max_steps"] == 16, masked
         assert masked["confirm_writes"] is False, masked
         assert masked["share_full_results"] is False, masked
         loaded = mgr.load_config()
