@@ -52,6 +52,17 @@ class SerialProbeError(RuntimeError):
     """A user-facing serial probe failure without raw device data."""
 
 
+def _open_error(port: str, exc: Exception) -> str:
+    """Map platform/pyserial errors to an actionable, non-sensitive hint."""
+    text = str(exc).lower()
+    if isinstance(exc, PermissionError) or "access is denied" in text or "permission" in text:
+        return f"串口 {port} 无法打开，可能已被其他程序占用"
+    if (isinstance(exc, FileNotFoundError) or "file not found" in text
+            or "cannot find the file" in text or "no such file" in text):
+        return f"串口 {port} 不存在或设备尚未连接"
+    return f"无法打开串口 {port}，请检查设备连接、占用状态和波特率"
+
+
 def validate_port(port: str) -> str:
     value = str(port or "").strip()
     if not PORT_RE.fullmatch(value):
@@ -275,7 +286,7 @@ def probe(port: str, baud: int | str, username: str = "", password: str = "",
             ser = serial.Serial(port=port, baudrate=baud, timeout=READ_TIMEOUT,
                                 write_timeout=1)
         except Exception as exc:
-            raise SerialProbeError(f"无法打开串口 {port}") from exc
+            raise SerialProbeError(_open_error(port, exc)) from exc
         try:
             ser.reset_input_buffer()
             ser.reset_output_buffer()

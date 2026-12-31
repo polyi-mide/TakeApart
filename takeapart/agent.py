@@ -296,7 +296,11 @@ class ModelHTTPError(RuntimeError):
     """HTTP failure from an OpenAI-compatible model endpoint."""
     def __init__(self, status, detail="", retry_after=None):
         self.status = int(status or 0)
-        self.detail = _safe_text(detail, 4096).strip()
+        # Provider error bodies are untrusted and may echo Authorization
+        # headers, API keys or other request fields. Apply the same redaction
+        # boundary used for persisted transcripts before exposing the detail
+        # to the UI, event stream or assistant loop.
+        self.detail = _redact_transcript_text(detail).strip()
         self.retry_after = retry_after
         super().__init__(f"接口 HTTP {self.status}: {self.detail}".rstrip())
 

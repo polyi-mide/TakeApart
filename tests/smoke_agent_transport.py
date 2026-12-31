@@ -67,6 +67,10 @@ def main():
                     raise
                 time.sleep(0.05)
     try:
+        print("[pre] provider error detail redaction")
+        err = ModelHTTPError(401, '{"api_key":"provider-secret", "message":"bad key"}')
+        assert "provider-secret" not in err.detail
+        assert "[REDACTED]" in err.detail
         print("[0] SSRF destination policy")
         assert _is_local_base("http://127.0.0.1:11434/v1")
         assert _is_local_base("http://[::1]:11434/v1")

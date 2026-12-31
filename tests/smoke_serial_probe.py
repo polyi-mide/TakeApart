@@ -154,6 +154,17 @@ class SerialProbeTest(unittest.TestCase):
         self.assertNotIn("legacy", value)
         self.assertGreaterEqual(value.count("<redacted>"), 3)
 
+    def test_open_failures_have_actionable_safe_hints(self):
+        for failure, expected in (
+            (FileNotFoundError(2, "The system cannot find the file specified"), "不存在或设备尚未连接"),
+            (PermissionError(13, "Access is denied"), "可能已被其他程序占用"),
+        ):
+            with self.subTest(expected=expected):
+                module = SimpleNamespace(Serial=lambda **kwargs: (_ for _ in ()).throw(failure))
+                with patch.object(serial_probe, "_serial_module", return_value=module):
+                    with self.assertRaisesRegex(serial_probe.SerialProbeError, expected):
+                        serial_probe.probe("COM14", 1_500_000)
+
     def test_prompted_login_is_one_shot_and_port_closes(self):
         instance = LoginFakeSerial(port="COM14", baudrate=1500000, timeout=0.15, write_timeout=1)
         fake_module = SimpleNamespace(Serial=lambda **_kwargs: instance)
