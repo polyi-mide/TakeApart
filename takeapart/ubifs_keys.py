@@ -94,21 +94,28 @@ class Policy:
 
 def main():
     import argparse
-    from .firmware import extract_firmware
+    from .firmware import extract_firmware, purge_firmware_outputs
 
-    cli = argparse.ArgumentParser(description="本地只读提取 fscrypt v2 UBIFS；明文会写入 TakeApart 应用数据目录的 fw 子目录")
+    cli = argparse.ArgumentParser(description="本地只读提取 fscrypt v2 UBIFS；明文默认在命令结束时清理")
     cli.add_argument("image", type=Path, help="裸 UBIFS 镜像")
     cli.add_argument("--key-file", type=Path, required=True, help="已有的 64 字节二进制主密钥文件")
+    cli.add_argument("--keep", action="store_true",
+                     help="明确保留解包明文；默认命令结束时删除加密解包目录")
     args = cli.parse_args()
     if not args.key_file.is_file() or args.key_file.stat().st_size != 64:
         cli.error("密钥必须为 64 字节本地文件")
     with args.key_file.open("rb") as f:
         key = f.read(65)
+    result = None
     try:
         result = extract_firmware(str(args.image), 0, "ubifs", fscrypt_key=key)
+        suffix = "" if args.keep else "（命令结束后已清理，需保留请使用 --keep）"
+        print(result["path"], result["note"], suffix)
     except (RuntimeError, OSError) as exc:
         cli.error(str(exc))
-    print(result["path"], result["note"])
+    finally:
+        if result is not None:
+            purge_firmware_outputs(keep=args.keep)
 
 
 if __name__ == "__main__":

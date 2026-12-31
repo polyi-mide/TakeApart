@@ -325,7 +325,7 @@ def main():
     ap.add_argument("--cases", default=str(DEFAULT_CASES))
     ap.add_argument("--sample", default=str(DEFAULT_SAMPLE))
     ap.add_argument("--tag", default="run", help="结果文件名标签，如 deepseek / qwen-local")
-    ap.add_argument("--provider", default="", choices=["", "openai", "local", "cli", "mock"],
+    ap.add_argument("--provider", default="", choices=["", "openai", "cli", "mock"],
                     help="临时切换大脑 provider（不填则沿用当前界面配置）")
     ap.add_argument("--openai-base", default="", help="provider=openai 时的 base_url（如 http://127.0.0.1:11434/v1）")
     ap.add_argument("--model", default="", help="provider=openai 时的模型名")

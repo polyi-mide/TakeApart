@@ -126,6 +126,8 @@ def main():
             (binunicode8_nt_system, "nt.system"),
             (pop_desync_nt_system, "nt.system"),
             (put_get_nt_system, "nt.system"),
+            (b"\x80\x02cnt\nunlink\n.", "nt.unlink"),
+            (b"\x80\x04\x8c\x07_winapi\x8c\x0dCreateProcess\x93.", "_winapi.CreateProcess"),
             (b"c__builtin__\neval\n.", "__builtin__.eval"),
         ):
             audit.write_bytes(raw)

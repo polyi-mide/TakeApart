@@ -112,7 +112,14 @@ _DANGEROUS_EXACT = {
     "os.spawnl", "os.spawnle", "os.spawnlp", "os.spawnlpe", "os.spawnv",
     "os.spawnve", "os.spawnvp", "os.spawnvpe", "os.startfile", "os.fork", "os._exit",
     "posix.system", "posix.popen", "posix.fork", "posix._exit",
+    # Windows' native ``nt`` module is what pickle emits for many ``os``
+    # calls on Windows.  Keep process execution and destructive filesystem
+    # operations at the same severity as their POSIX counterparts so a
+    # platform-dependent pickle cannot downgrade the audit result.
     "nt.system", "nt.popen", "nt.startfile", "nt._exit",
+    "nt.unlink", "nt.remove", "nt.rmdir", "nt.rename", "nt.replace",
+    "nt.mkdir", "nt.makedirs",
+    "_winapi.CreateProcess", "_winapi.CreateProcessAsUser",
     "subprocess.Popen", "subprocess.call", "subprocess.run",
     "subprocess.check_call", "subprocess.check_output",
     "subprocess.getoutput", "subprocess.getstatusoutput",
@@ -131,7 +138,8 @@ _DANGEROUS_EXACT = {
     "idlelib.run.Executive.runcode",
 }
 _DANGEROUS_PREFIX = (
-    "os.exec", "os.spawn", "posix.exec", "posix.spawn", "nt.exec", "nt.spawn", "subprocess.",
+    "os.exec", "os.spawn", "posix.exec", "posix.spawn", "nt.exec", "nt.spawn",
+    "_winapi.", "subprocess.",
     "importlib.", "runpy.", "pty.", "command.", "commands.",
 )
 _SUSPICIOUS_EXACT = {

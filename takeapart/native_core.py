@@ -34,6 +34,7 @@ MAX_FUNCTION_BYTES = 8 * 1024
 MAX_RELATIONS = 4_000
 MAX_XREF_SCAN_BYTES = 2 * 1024 * 1024
 MAX_SECTION_DATA_BYTES = 8 * 1024 * 1024
+MAX_COMPARE_ITEMS = 4_096
 _ADDR_MAX = (1 << 64) - 1
 _PRINTABLE = set(range(0x20, 0x7F))
 _HW_PATH_RE = re.compile(r"/(?:dev|sys/class|sys/bus|proc)/[A-Za-z0-9_@.+:/%=-]{2,192}")
@@ -999,4 +1000,89 @@ def analyze_path(path, *, arch="", base=0, entry=None, max_bytes=MAX_IMAGE_BYTES
     return result
 
 
-__all__ = ["MAX_IMAGE_BYTES", "load_image", "analyze_image", "analyze_path"]
+def _comparison_address(value):
+    """Extract a bounded function address from a provider row."""
+    if isinstance(value, dict):
+        nested = value.get("function")
+        if isinstance(nested, dict):
+            value = nested
+        for key in ("address", "ea", "start", "entry", "offset"):
+            candidate = value.get(key)
+            parsed = reverse_core.parse_address(candidate)
+            if parsed is not None:
+                return parsed
+        return None
+    return reverse_core.parse_address(value)
+
+
+def _comparison_addresses(rows, cap=MAX_COMPARE_ITEMS):
+    """Return a sorted, bounded set of function addresses from any provider."""
+    try:
+        limit = max(1, min(int(cap), MAX_COMPARE_ITEMS))
+    except (TypeError, ValueError, OverflowError):
+        limit = MAX_COMPARE_ITEMS
+    if isinstance(rows, dict):
+        rows = rows.get("functions") or rows.get("items") or ()
+    try:
+        iterator = iter(rows if rows is not None else ())
+    except Exception:
+        return set(), True
+    addresses = set()
+    truncated = False
+    for index, row in enumerate(iterator):
+        if index >= limit:
+            truncated = True
+            break
+        address = _comparison_address(row)
+        if address is not None:
+            addresses.add(address)
+    return addresses, truncated
+
+
+def compare_with_provider(native_result, provider_functions=(), *, provider_name="Ghidra",
+                          max_items=MAX_COMPARE_ITEMS):
+    """Diff native function discovery against a provider's function rows.
+
+    The native loader and Ghidra deliberately have different coverage.  This
+    helper makes that disagreement explicit instead of allowing either side to
+    silently overwrite the other.  It is read-only, deterministic, JSON-safe,
+    and reports bounded address sets plus precision/recall style overlap.
+    """
+    try:
+        item_cap = max(1, min(int(max_items), MAX_COMPARE_ITEMS))
+    except (TypeError, ValueError, OverflowError):
+        item_cap = MAX_COMPARE_ITEMS
+    native_rows = native_result.get("functions") if isinstance(native_result, dict) else ()
+    native, native_truncated = _comparison_addresses(native_rows, item_cap)
+    provider, provider_truncated = _comparison_addresses(provider_functions, item_cap)
+    matched = native & provider
+    native_only = sorted(native - provider)
+    provider_only = sorted(provider - native)
+    union = native | provider
+    precision = len(matched) / len(native) if native else 0.0
+    recall = len(matched) / len(provider) if provider else 0.0
+    f1 = (2 * precision * recall / (precision + recall)
+          if precision + recall else 0.0)
+    complete = not native_truncated and not provider_truncated
+    status = "match" if complete and not native_only and not provider_only else "partial"
+    return {
+        "version": 1,
+        "provider": _safe_text(provider_name, 80) or "provider",
+        "status": status,
+        "complete": complete,
+        "native_count": len(native),
+        "provider_count": len(provider),
+        "matched_count": len(matched),
+        "native_only": [f"0x{address:x}" for address in native_only[:item_cap]],
+        "provider_only": [f"0x{address:x}" for address in provider_only[:item_cap]],
+        "matched": [f"0x{address:x}" for address in sorted(matched)[:item_cap]],
+        "metrics": {"precision": round(precision, 6), "recall": round(recall, 6),
+                    "f1": round(f1, 6), "union": len(union)},
+        "truncated": not complete,
+        "diagnostics": (["native 或 provider 函数列表达到比较上限，差异集合可能不完整"]
+                        if not complete else []),
+    }
+
+
+__all__ = ["MAX_IMAGE_BYTES", "load_image", "analyze_image", "analyze_path",
+           "compare_with_provider"]

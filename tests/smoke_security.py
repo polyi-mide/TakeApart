@@ -89,7 +89,6 @@ def wait_health(timeout=30):
 def unit_checks():
     from takeapart import secretstore
     from takeapart.agent import AgentManager, _split_cmd, _wrap_tool_content, TOOL_RESULT_MAX
-    from takeapart.local_llm import _validate_download_override
     from takeapart.safe_text import safe_text
 
     print("[0] hostile text coercion does not invoke custom __str__")
@@ -207,30 +206,10 @@ def unit_checks():
     print("    '&' passed through as a plain argument")
 
     print("[4] system prompt declares untrusted tool data")
-    from takeapart.agent import SYSTEM_PROMPT, LOCAL_SYSTEM
+    from takeapart.agent import SYSTEM_PROMPT
     assert "<tool_result>" in SYSTEM_PROMPT and "不可信数据" in SYSTEM_PROMPT
-    assert "<tool_result>" in LOCAL_SYSTEM
     assert "dbg_eval" in SYSTEM_PROMPT and "只读工具的文件路径" in SYSTEM_PROMPT
     print("    prompt rules present")
-
-    print("[4b] local model download overrides stay on approved HTTPS hosts")
-    valid = "https://huggingface.co/Qwen/model/resolve/main/model.gguf"
-    assert _validate_download_override(valid) == valid
-    for bad in (
-            "http://huggingface.co/model.gguf",
-            "https://user:pass@huggingface.co/model.gguf",
-            "https://huggingface.co:8443/model.gguf",
-            "file:///C:/model.gguf",
-            "https://127.0.0.1/model.gguf",
-            "https://evil.example/model.gguf",
-    ):
-        try:
-            _validate_download_override(bad)
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("untrusted model URL accepted: " + bad)
-    print("    invalid scheme/credentials/port/host rejected")
 
 
 def guard_checks():
@@ -470,13 +449,10 @@ def server_checks(backup):
     })
     assert code == 200 and r["config"]["share_full_results"] is False, (code, r)
     print("    local OpenAI-compatible endpoint may keep full context; remote switch resets it")
-    print("[8c] local full context does not carry into a newly selected remote provider")
-    code, r = req("POST", "/api/agent/config",
-                  {"provider": "local", "share_full_results": True})
-    assert code == 200 and r["config"]["share_full_results"] is True, (code, r)
-    code, r = req("POST", "/api/agent/config", {"provider": "openai"})
-    assert code == 200 and r["config"]["share_full_results"] is False, (code, r)
-    print("    local opt-in reset when switching to remote")
+    print("[8c] retired embedded local provider is rejected")
+    code, r = req("POST", "/api/agent/config", {"provider": "local"})
+    assert code == 400 and "已移除" in str(r.get("detail", "")), (code, r)
+    print("    embedded 0.5B provider rejected")
 
     print("[9] API key stored with DPAPI and not leaked by /api/health")
     secret = "sk-smoke-secret-1234"

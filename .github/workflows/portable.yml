@@ -1,6 +1,6 @@
 name: Portable build (self-hosted)
 
-# 精简便携包：包含 vendor/python、gdb、node、lib，不含 Ghidra/JDK/本地模型。
+# 精简便携包：包含 vendor/python、gdb、node、lib，不含 Ghidra/JDK 和可选外部模型运行时。
 # 需要有 vendor 的自托管 Windows runner（标签 takeapart-vendor）；启动器用 Windows 自带 csc 编译，无需 gcc。
 on:
   workflow_dispatch:

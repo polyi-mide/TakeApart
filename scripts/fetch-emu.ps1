@@ -20,7 +20,7 @@ if (-not (Test-Path -LiteralPath $python)) {
     Write-Host "[emu] 失败：缺少 vendor\python\python.exe，请先运行 init.ps1" -ForegroundColor Red
     exit 1
 }
-$pyArgs = @((Join-Path $Scripts "fetch_emu.py"))
+$pyArgs = @("-m", "takeapart.emu_install")
 if ($Force) { $pyArgs += "--force" }
 if ($Status) { $pyArgs += "--status" }
 Push-Location $Root

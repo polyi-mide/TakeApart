@@ -580,8 +580,16 @@ def test_fragment_pair(tmp):
     assert pair["matched"] == 1 and pair["svd_total"] == 1
     assert pair["items"][0]["status"] == "disabled" and pair["items"][0]["base_hex"] == "0x40005c00"
     assert len(pair["unmatched_dt"]) == 1 and pair["unmatched_dt"][0]["base"] == 0x40005000
+    assert not pair["unmatched_svd"] and pair["chip_status"] == "unknown"
     assert not svd_dtb.correlate_svd_dt(dt, dt)
     assert svd_dtb.correlate_svd_dt(svd, dict(dt, kind="dtb"))["matched"] == 1
+    same_svd = dict(svd, title="STM32F072x", model="STM32F072x", compatible=["STM32F072x"])
+    same_dt = dict(dt, title="stm32f072", model="", name="stm32f072.dtsi", path="/tmp/stm32f072.dtsi")
+    same_pair = svd_dtb.correlate_svd_dt(same_svd, same_dt)
+    assert same_pair["chip_status"] == "match", same_pair
+    other_dt = dict(same_dt, title="stm32g0", name="stm32g0.dtsi", path="/tmp/stm32g0.dtsi")
+    other_pair = svd_dtb.correlate_svd_dt(same_svd, other_dt)
+    assert other_pair["chip_status"] == "mismatch" and "不是同一块板" in other_pair["chip_message"], other_pair
     # Verify DT_FREQ_* and BIT() expansion in cell parser
     assert svd_dtb._parse_dts_cells("DT_FREQ_M(8) DT_FREQ_K(400) BIT(3)", {}, {}) == [8_000_000, 400_000, 8]
     # A complete include path wins over the flattened copy. Respect explicit 64-bit cells.
@@ -593,6 +601,13 @@ def test_fragment_pair(tmp):
     };
     """, encoding="utf-8")
     assert svd_dtb.load_hw_map(str(source))["memory"][0]["base"] == 0x100000000
+
+    # Missing vendor paths must expose the concrete candidates that were
+    # searched, rather than silently reducing the map to zero peripherals.
+    missing = tmp / "missing.dtsi"
+    missing.write_text("#include <vendor/missing/armv6-m.dtsi>\n", encoding="utf-8")
+    missing_map = svd_dtb.load_hw_map(str(missing))
+    assert any("尝试路径" in note and "armv6-m.dtsi" in note for note in missing_map["notes"]), missing_map["notes"]
 
 
 def main():

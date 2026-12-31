@@ -17,8 +17,6 @@ TakeApart 自身代码以 **MIT + Commons Clause 1.0** 许可证发布（见根�
 | GDB（`vendor\gdb`） | 17.2（MinGW-w64 / winlibs） | GPLv3+ | 动态调试后端，仅以独立子进程方式调用 |
 | GDB 内嵌 Python 标准库（`vendor\lib\python3.9`） | 3.9.7 | PSF License 2.0 | GDB 链接 `libpython3.9.dll` 所需 |
 | Node.js（`vendor\node`） | 24.22.1 | MIT | 前端 UI 测试与 MCP 子进程运行时 |
-| llama.cpp（`vendor\llm`） | 最新 CPU 构建 | MIT | 本地小模型推理服务，首次使用由界面或脚本下载，下载后按 GitHub 发布页的 SHA-256 校验 |
-| Qwen2.5-0.5B-Instruct GGUF（`vendor\llm\models`） | Q4_K_M | Apache-2.0 | 分析助手的本地小模型，首次使用下载，下载后按官方仓库记录的 SHA-256 校验 |
 | binwalk 2.4.3 签名引擎（`takeapart\fwmagic`） | 2.4.3 | MIT | 固件特征扫描的内置魔数库 |
 | olefile（`takeapart\_vendor\olefile`） | 0.47 | BSD-2-Clause | 离线解析 Altium/Office 复合文档 |
 | Capstone（`vendor\python\...\capstone`） | 5.0.9 | BSD-3-Clause | 反汇编（固件/伪 C 视图） |
@@ -98,14 +96,6 @@ TakeApart 自身代码以 **MIT + Commons Clause 1.0** 许可证发布（见根�
 - JDK 对应源码：<https://github.com/adoptium>（Temurin 25.0.5.1+2 构建对应的 OpenJDK 源码），或 <https://openjdk.org/>。
 - 三个组件都可离线准备：先在可联网机器上执行一次脚本，再整体复制 `vendor\ghidra`、`vendor\jdk` 与 `vendor\python` 到目标机；或构建时加 `build.ps1 -BundleGhidra` 直接打包。
 - 缺少 Ghidra 时：静态分析与调试期反编译不可用，界面会提示执行 `scripts\fetch-ghidra.ps1`；其余工作区（固件、硬件、模型、助手基础分析）不受影响。
-
-## 本地小模型（`vendor\llm`）
-
-- llama.cpp：**MIT**，<https://github.com/ggml-org/llama.cpp>；许可证全文 `vendor\llm\LICENSE-llama.cpp`。
-- Qwen2.5-0.5B-Instruct GGUF：阿里云通义千问团队发布，**Apache-2.0**；说明 `vendor\llm\models\NOTICE.md`，许可证全文 `vendor\llm\models\LICENSE-Qwen2.5.txt`。
-- 首次使用时从 ModelScope / HuggingFace 下载（GitHub 下载运行时，失败自动镜像），之后完全离线。
-- 二者默认不在分发包内；可离线准备后整体复制 `vendor\llm`，或构建时加 `build.ps1 -BundleLLM` 打包。
-- 本地模型只在 `127.0.0.1` 上以子进程提供 OpenAI 兼容接口，不监听外部地址。
 
 ## 其他说明
 

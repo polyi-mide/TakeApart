@@ -7,7 +7,7 @@
 # 用法（双击 init.bat 等价；正常使用直接双击 start.bat 或 TakeApart.exe，缺环境时会自动调用本脚本）：
 #   powershell -ExecutionPolicy Bypass -File .\init.ps1
 #   .\init.ps1 -SkipGhidra          # 先跳过 Ghidra/JDK（约 600MB），之后可再跑 scripts\fetch-ghidra.ps1
-#   .\init.ps1 -WithLlm -WithRea    # 顺带准备本地小模型（约 0.5GB）与 REA（需要 git + npm）
+#   .\init.ps1 -WithRea            # 顺带准备 REA（需要 git + npm）
 #   .\init.ps1 -Force               # 重新下载并安装所有组件
 # 说明：Ghidra/JDK/PyGhidra 复用 scripts\fetch-ghidra.ps1（版本与校验值写死在该脚本里）。
 [CmdletBinding()]
@@ -17,7 +17,6 @@ param(
     [switch]$SkipGdb,        # 跳过 GDB 与 GDB Python 标准库
     [switch]$SkipNode,       # 跳过 Node.js
     [switch]$SkipLauncher,   # 不编译 TakeApart.exe 启动器
-    [switch]$WithLlm,        # 顺带下载本地小模型（约 0.5GB）
     [switch]$WithRea,        # 顺带拉取并编译 REA（需要 git + npm）
     [string]$CacheDir = ""   # 下载缓存目录（默认 %TEMP%\takeapart-downloads）
 )
@@ -420,16 +419,6 @@ function Ensure-Launcher {
 # ---------------- 6. 可选组件 ----------------
 function Ensure-Optional {
     Step "6/7 可选组件"
-    if ($WithLlm) {
-        $script = Join-Path $Root "scripts\fetch-llm.ps1"
-        if (Test-Path -LiteralPath $script) {
-            Say "准备本地小模型（scripts\fetch-llm.ps1）…"
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script
-            if ($LASTEXITCODE -ne 0) { Warn "本地小模型准备失败，可稍后重试或忽略" }
-        } else {
-            Warn "缺少 scripts\fetch-llm.ps1"
-        }
-    }
     if ($WithRea) {
         $script = Join-Path $Root "scripts\fetch-rea.ps1"
         if (Test-Path -LiteralPath $script) {
@@ -440,8 +429,8 @@ function Ensure-Optional {
             Warn "缺少 scripts\fetch-rea.ps1"
         }
     }
-    if (-not $WithLlm -and -not $WithRea) {
-        Say "未勾选本地小模型 / REA；需要时加 -WithLlm / -WithRea，或在界面内按需下载"
+    if (-not $WithRea) {
+        Say "未勾选 REA；需要时加 -WithRea，或在界面内按需配置"
     }
 }
 

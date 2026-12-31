@@ -85,6 +85,20 @@ const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Keep the workbench feeling like a desktop IDE across reloads while staying
+// safe in privacy-restricted webviews where storage access can throw.
+const WORKSPACE_ORDER = Object.freeze(["static", "debug", "firmware", "hardware", "model", "agent"]);
+const WORKSPACE_MAP = Object.freeze({
+  static: "wsStatic", debug: "wsDebug", firmware: "wsFirmware",
+  hardware: "wsHardware", model: "wsModel", agent: "wsAgent",
+});
+function uiSessionGet(key) {
+  try { return window.sessionStorage.getItem(key) || ""; } catch (_) { return ""; }
+}
+function uiSessionSet(key, value) {
+  try { window.sessionStorage.setItem(key, String(value)); } catch (_) { /* private webview */ }
+}
+
 /* ============================ helpers ============================ */
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -137,7 +151,7 @@ async function refreshTasks() {
     const failed = rows.filter((row) => row && (row.state === "failed" || row.state === "timeout"));
     chip.className = "ghost small";
     chip.textContent = active.length ? `任务 ${active.length} 运行中` : (failed.length ? `任务 ${failed.length} 需查看` : "任务：空闲");
-    chip.title = failed.length ? "有失败或超时任务，请查看 /api/tasks 返回的错误原因" : "统一生命周期状态：静态、调试、探针、MCP、本地模型、流水线和扩展";
+    chip.title = failed.length ? "有失败或超时任务，请查看 /api/tasks 返回的错误原因" : "统一生命周期状态：静态、调试、探针、MCP、流水线和扩展";
     if (failed.length) chip.classList.add("resource-warn");
   } catch (e) {
     chip.textContent = "任务：不可用";
@@ -1023,12 +1037,7 @@ function wireTabs() {
 }
 
 function setWorkspace(name) {
-  const map = {
-    static: "wsStatic", debug: "wsDebug",
-    firmware: "wsFirmware", hardware: "wsHardware",
-    model: "wsModel", agent: "wsAgent",
-  };
-  if (!map[name]) return;
+  if (!WORKSPACE_MAP[name]) return;
   if (name === "agent" && document.body.classList.contains("agent-docked")) {
     document.body.classList.remove("agent-docked");
     const db = $("#btnAgentDock");
@@ -1040,8 +1049,13 @@ function setWorkspace(name) {
     if (mb) mb.classList.remove("on");
   }
   S.ws = name;
-  $$("#wsbar button").forEach((b) => b.classList.toggle("active", b.dataset.ws === name));
-  $$(".workspace").forEach((w) => w.classList.toggle("active", w.id === map[name]));
+  $$("#wsbar button").forEach((b) => {
+    const active = b.dataset.ws === name;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-current", active ? "page" : "false");
+  });
+  $$(".workspace").forEach((w) => w.classList.toggle("active", w.id === WORKSPACE_MAP[name]));
+  if (!document.body.dataset.popup) uiSessionSet("takeapart.workspace", name);
   if (name === "debug") { refreshDebug(true); emuRefresh(); }
   if (name === "firmware") setTimeout(() => $("#fwPath").focus(), 30);
   if (name === "hardware") {
@@ -2187,7 +2201,15 @@ function wireEvents() {
   $("#attachModal").addEventListener("click", (e) => {
     if (e.target.id === "attachModal" || e.target.dataset.close) closeModal("attachModal");
   });
-  $$("#wsbar button").forEach((b) => b.addEventListener("click", () => setWorkspace(b.dataset.ws)));
+  $$("#wsbar button").forEach((b) => {
+    const index = WORKSPACE_ORDER.indexOf(b.dataset.ws);
+    if (index >= 0) {
+      const shortcut = `Ctrl+${index + 1}`;
+      b.setAttribute("aria-keyshortcuts", `Control+${index + 1}`);
+      if (b.title && !b.title.includes(shortcut)) b.title += ` · ${shortcut}`;
+    }
+    b.addEventListener("click", () => setWorkspace(b.dataset.ws));
+  });
   wireAgent();
   wireHardware();
 
@@ -2245,6 +2267,30 @@ function wireEvents() {
       e.preventDefault();
       hwSetTool("measure");
       return;
+    }
+    // Desktop-IDE workspace navigation.  Handle these before the typing guard
+    // so Ctrl+1…6 remains a reliable escape from a busy filter field.
+    if (e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing) {
+      const digit = /^([1-6])$/.exec(e.key);
+      if (digit) {
+        e.preventDefault();
+        setWorkspace(WORKSPACE_ORDER[Number(digit[1]) - 1]);
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const step = e.shiftKey ? -1 : 1;
+        const current = Math.max(0, WORKSPACE_ORDER.indexOf(S.ws));
+        const next = (current + step + WORKSPACE_ORDER.length) % WORKSPACE_ORDER.length;
+        setWorkspace(WORKSPACE_ORDER[next]);
+        return;
+      }
+      if (!typing && !e.shiftKey && e.key.toLowerCase() === "s" && S.ws === "static") {
+        e.preventDefault();
+        const save = $("#btnSaveDb");
+        if (save && !save.disabled) save.click();
+        return;
+      }
     }
     if (typing) return;
     if (e.key === "Escape" && S.ws === "hardware" && (S.hw.tool || S.hw.pending)) {
@@ -5176,10 +5222,9 @@ const AG_MAX_NODES = 300;  // 对话区最多保留的事件节点数，长时�
 const AG_EMPTY_HTML = `<div class="agempty">
   <h2>分析助手</h2>
   <p>这是 TakeApart 自带的逆向 / pwn 助手：像人一样<b>分步调用工具</b>——反汇编、反编译、交叉引用、gadget 扫描、GDB 调试、补丁——每条结论都要求给出地址或数据证据。</p>
-  <p>要接入自己的大模型：点下面的按钮（或右上角 <b>大脑设置</b>）→ 选服务商预设 → 粘贴 API Key → <b>测试连接</b> → 保存。Key 用 Windows DPAPI 加密后只保存在本机 <code>data/config.json</code>，不会上传。也可以直接用本机 <b>Ollama / LM Studio</b>（OpenAI 兼容接口，免 Key）。</p>
-  <p>不想用云端：在同一处选 <b>本地内置小模型</b>，一键下载 llama.cpp + Qwen2.5-0.5B（约 0.5GB，仅首次），之后纯 CPU、全程离线。</p>
+  <p>要接入自己的大模型：点下面的按钮（或右上角 <b>大脑设置</b>）→ 选云端服务商预设 → 粘贴 API Key → <b>测试连接</b> → 保存。Key 用 Windows DPAPI 加密后只保存在本机 <code>data/config.json</code>，不会上传。</p>
   <div class="agcta"><button class="small" data-agsettings>填写 API Key / 选择模型</button>
-  <span class="dim small">支持 DeepSeek / 通义 / Kimi / 智谱 / OpenAI / 本地 Ollama / 本地内置小模型</span></div>
+  <span class="dim small">支持 DeepSeek / 通义 / Kimi / 智谱 / OpenAI 等云端 OpenAI 兼容服务</span></div>
   <p>不配置大模型也能用：点右上角 <b>快速剖析</b>，直接跑内置的确定性流程，生成保护属性 / 候选函数 / 危险导入报告。</p>
   <p>写操作（补丁、内存写、断点、运行、重命名）默认需要你在右侧确认。</p>
 </div>`;
@@ -5288,10 +5333,6 @@ function renderAgentBrain(b) {
   const chip = $("#agBrain");
   let cls = "chip ", txt = "未配置";
   if (b.provider === "mock") { cls += "busy"; txt = "模拟后端"; }
-  else if (b.provider === "local") {
-    cls += b.configured ? "ok" : "err";
-    txt = b.configured ? "本地小模型" : "本地未就绪";
-  }
   else if (b.configured) { cls += "ok"; txt = b.provider === "cli" ? "CLI 大脑" : "API 大脑"; }
   else cls += "err";
   chip.className = cls;
@@ -5415,7 +5456,6 @@ function applyAgentState(st) {
   S.agent.pending = st.pending || null;
   if (st.config) S.agent.cfg = st.config;
   renderAgentBrain(st.brain);
-  if (st.local) { S.agent.local = st.local; agRenderLocal(st.local); }
   renderAgentInfo(st);
   renderAgentPending();
   renderAgentTools(st.tools);
@@ -5457,10 +5497,6 @@ async function agentLoadConfig() {
 }
 
 function agMissingBrainTip() {
-  const p = (S.agent.cfg || {}).provider;
-  if (p === "local") {
-    return "本地模型还没下载：已打开“大脑设置”，点“下载并启动”（约 0.5GB，仅首次）";
-  }
   return "还没配置大模型，已打开“大脑设置”：选预设、填 API Key、测试连接后保存";
 }
 
@@ -5654,94 +5690,13 @@ function agentOpenSettings() {
   $("#agTestMsg").className = "small";
   agApplyPreset(false);
   agToggleProvider();
-  agLocalRefresh();
   openModal("agentModal");
 }
 
 function agToggleProvider() {
   const p = $("#agProvider").value;
   $("#agOpenaiFields").classList.toggle("hidden", p !== "openai");
-  $("#agLocalFields").classList.toggle("hidden", p !== "local");
   $("#agCliFields").classList.toggle("hidden", p !== "cli");
-  if (p === "local") agLocalRefresh();
-}
-
-function agRenderLocal(st) {
-  const box = $("#agLocalState");
-  if (!box || !st) return;
-  const btn = $("#btnAgLocalPrep"), stop = $("#btnAgLocalStop");
-  const dl = st.download || {};
-  let text;
-  if (dl.active) {
-    text = `正在准备本地模型：${dl.detail || "下载中…"}`;
-  } else if (st.ready && st.running) {
-    text = `已就绪：${st.model || "Qwen2.5-0.5B"}（127.0.0.1:${st.port}，纯 CPU，可离线）`;
-  } else if (st.ready) {
-    text = "已下载，尚未启动；发送消息或点“启动本地模型”即可（首次加载约几秒）";
-  } else if (st.error) {
-    text = `准备失败：${st.error}`;
-  } else {
-    text = `未下载：${st.hint || "约 0.5GB，仅首次"}`;
-  }
-  box.textContent = text;
-  if (btn) {
-    btn.textContent = st.ready ? "启动本地模型" : "下载并启动（约 0.5GB）";
-    btn.disabled = !!dl.active;
-  }
-  if (stop) stop.classList.toggle("hidden", !st.running);
-}
-
-let agLocalTimer = null;
-
-function agLocalWatch(on) {
-  if (agLocalTimer) { clearInterval(agLocalTimer); agLocalTimer = null; }
-  if (!on) return;
-  agLocalTimer = setInterval(async () => {
-    try {
-      const st = await api("/api/agent/local");
-      agRenderLocal(st);
-      if (!(st.download || {}).active) {
-        clearInterval(agLocalTimer);
-        agLocalTimer = null;
-        agentLoadConfig();
-        if (st.ready) toast(st.running ? "本地模型已启动，可直接对话" : "本地模型已下载", "ok", 3500);
-        else if (st.error) toast("本地模型准备失败：" + st.error, "error", 8000);
-      }
-    } catch (e) { /* 轮询保持静默 */ }
-  }, 1500);
-}
-
-async function agLocalRefresh() {
-  try {
-    const st = await api("/api/agent/local");
-    agRenderLocal(st);
-    S.agent.local = st;
-    if ((st.download || {}).active) agLocalWatch(true);
-  } catch (e) { /* ignore */ }
-}
-
-async function agLocalPrepare() {
-  const btn = $("#btnAgLocalPrep");
-  btn.disabled = true;
-  try {
-    const st = await api("/api/agent/local/prepare", { method: "POST" });
-    agRenderLocal(st);
-    S.agent.local = st;
-    agLocalWatch(true);
-  } catch (e) {
-    btn.disabled = false;
-    toast(e.message, "error", 6000);
-  }
-}
-
-async function agLocalStop() {
-  try {
-    const st = await api("/api/agent/local/stop", { method: "POST" });
-    agRenderLocal(st);
-    S.agent.local = st;
-    agentLoadConfig();
-    toast("本地模型已停止", "ok", 2500);
-  } catch (e) { toast(e.message, "error"); }
 }
 
 async function agClearKey() {
@@ -5843,8 +5798,6 @@ function wireAgent() {
   $("#btnAgTest").addEventListener("click", agTestBrain);
   $("#btnAgSave").addEventListener("click", agSaveSettings);
   $("#btnAgClearKey").addEventListener("click", agClearKey);
-  $("#btnAgLocalPrep").addEventListener("click", agLocalPrepare);
-  $("#btnAgLocalStop").addEventListener("click", agLocalStop);
   $("#agProvider").addEventListener("change", agToggleProvider);
   $("#agPreset").addEventListener("change", () => agApplyPreset(true));
   $("#agChat").addEventListener("click", (e) => {
@@ -6167,6 +6120,8 @@ function closeModal(id) { $("#" + id).classList.add("hidden"); }
   wireEvents();
   wireBrowse();
   wireProjects();
+  const rememberedWorkspace = uiSessionGet("takeapart.workspace");
+  setWorkspace(WORKSPACE_MAP[rememberedWorkspace] ? rememberedWorkspace : "static");
   const resourceChip = $("#resourceChip");
   if (resourceChip) resourceChip.addEventListener("click", releaseResources);
   try {
@@ -6197,7 +6152,7 @@ function closeModal(id) { $("#" + id).classList.add("hidden"); }
   await refreshDebug(true);
   agentLoadConfig();
   // 轮询节流：窗口不可见（最小化/被遮挡）且空闲时暂停；后台仍在执行的任务降频到每 4 拍（≈3.6s）；
-  // 前台空闲时也降频，调试会话活跃 / 助手执行中 / 等待确认 / 本地模型下载时保持 900ms。
+  // 前台空闲时也降频，调试会话活跃、助手执行中或等待确认时保持 900ms。
   let dbgTick = 0, agTick = 0;
   setInterval(() => {
     dbgTick++;
@@ -6217,8 +6172,7 @@ function closeModal(id) { $("#" + id).classList.add("hidden"); }
   setInterval(() => {
     agTick++;
     const wsActive = $("#wsAgent").classList.contains("active");
-    const localBusy = !!(S.agent.local && S.agent.local.download && S.agent.local.download.active);
-    const busy = S.agent.running || S.agent.pending || localBusy;
+    const busy = S.agent.running || S.agent.pending;
     if (!busy) {
       if (document.hidden || !wsActive || agTick % 4 !== 0) return;
     } else if (document.hidden && agTick % 4 !== 0) {

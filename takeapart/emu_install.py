@@ -9,7 +9,7 @@
 3) 仍失败时下载固定版本的 zstandard wheel（PyPI）解到缓存目录后调用其中的 .pyd。
 
 界面：动态调试 → 固件模拟 →「安装 gdb-multiarch」；
-命令行：vendor\\python\\python.exe scripts\\fetch_emu.py [--force] [--status]。
+命令行：vendor\\python\\python.exe -m takeapart.emu_install [--force] [--status]。
 """
 
 import hashlib

@@ -1,14 +1,20 @@
 #probePanel {
-  flex: none; padding: 8px 12px; background: var(--bg2);
-  border-bottom: 1px solid var(--line); max-height: 35vh; overflow: auto;
+  flex: none;
+  padding: 10px 14px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--shadow-card);
+  max-height: 35vh;
+  overflow: auto;
 }
 #probePanel .row { flex-wrap: wrap; gap: 8px; margin: 4px 0; }
 #probePanel label { display: flex; align-items: center; gap: 5px; color: var(--dim); font-size: 12px; }
 #probePanel label input { width: 86px; flex: none; }
 #probePanel #probeTarget, #probePanel #probeAddr { width: 150px; }
 #probePanel select { max-width: 205px; }
-#probeMessage { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--cyan); }
+#probeMessage { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--txt-soft); font-size: 12px; }
 #probeMessage.error { color: var(--red); }
 #probeValue { color: var(--green); }
 #probeValue.changed { color: var(--orange); }
-#btnProbe[aria-expanded="true"] { color: var(--accent); border-color: var(--accent); }
+#btnProbe[aria-expanded="true"] { color: var(--txt); border-color: var(--line-strong); background: var(--bg3); font-weight: 600; }

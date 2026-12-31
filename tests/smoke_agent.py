@@ -11,6 +11,7 @@ import json
 import shutil
 import time
 import urllib.request
+import urllib.error
 from pathlib import Path
 
 BASE = "http://127.0.0.1:8721"
@@ -72,11 +73,16 @@ def main():
         assert "api_key" not in cfg["config"], cfg
         print("    provider:", cfg["config"]["provider"], "| brain:", cfg["brain"]["label"])
 
-        print("[1b] local model status endpoint")
-        loc = req("GET", "/api/agent/local")
-        assert loc["provider"] == "local", loc
-        assert "ready" in loc and "running" in loc and "download" in loc, loc
-        print("    ready:", loc["ready"], "| running:", loc["running"], "|", loc["label"])
+        print("[1b] retired embedded local model endpoint")
+        for method, path in (("GET", "/api/agent/local"),
+                             ("POST", "/api/agent/local/prepare"),
+                             ("POST", "/api/agent/local/stop")):
+            try:
+                req(method, path)
+                raise AssertionError("retired local model endpoint unexpectedly succeeded: " + path)
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 410, (path, exc)
+        print("    embedded Qwen2.5-0.5B paths return 410")
 
         print("[2] switch to mock brain")
         r = req("POST", "/api/agent/config", {"provider": "mock"})

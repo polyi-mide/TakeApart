@@ -68,8 +68,8 @@ def main():
     security = ROOT / "docs" / "security.md"
     if security.is_file():
         security_text = security.read_text(encoding="utf-8")
-        for needle in ("一次性本地 llama.cpp CLI", "API 请求", "单任务门控",
-                       "one-shot local llama.cpp CLI", "API requests",
+        for needle in ("受控的一次性 CLI", "API 请求", "单任务门控",
+                       "bounded one-shot model CLI", "API requests",
                        "single-task gate"):
             if needle not in security_text:
                 errors.append(f"docs/security.md: missing current policy marker {needle}")

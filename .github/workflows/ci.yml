@@ -48,7 +48,7 @@ jobs:
       - name: PowerShell syntax check (init.ps1 / build.ps1 / scripts)
         shell: pwsh
         run: |
-          foreach ($f in @("init.ps1", "build.ps1", "scripts/fetch-ghidra.ps1", "scripts/fetch-llm.ps1", "scripts/fetch-rea.ps1", "scripts/fetch-emu.ps1")) {
+          foreach ($f in @("init.ps1", "build.ps1", "scripts/fetch-ghidra.ps1", "scripts/fetch-rea.ps1", "scripts/fetch-emu.ps1")) {
             $tokens = $null
             $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile("$PWD/$f", [ref]$tokens, [ref]$errors) | Out-Null
@@ -66,7 +66,9 @@ jobs:
           Write-Host "launcher build OK"
 
       - name: Agent eval selftest (scoring harness, no LLM)
-        run: python tests/agent_eval.py --selftest
+        run: |
+          python tests/agent_eval.py --selftest
+          python tests/smoke_agent_tool_surface.py
 
       - name: README and license documentation gate
         run: python scripts/check_docs_consistency.py
@@ -163,7 +165,7 @@ jobs:
 
       - name: Install multiarch debugger and verify integration prerequisites
         run: |
-          .\vendor\python\python.exe scripts/fetch_emu.py
+          .\vendor\python\python.exe -m takeapart.emu_install
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           foreach ($file in @("ghidra/support/analyzeHeadless.bat", "jdk/bin/java.exe",
                               "python/libcrypto-3.dll", "gdb/libzstd.dll", "gdb/gdb.exe",

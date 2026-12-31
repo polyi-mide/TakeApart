@@ -32,6 +32,7 @@ from .firmware import (
     scan_firmware, deep_scan_firmware, extract_firmware,
     uimage_info, dtb_text, firmware_strings, diff_rootfs, DEFAULT_DEEP,
     clear_caches as clear_firmware_caches,
+    purge_firmware_outputs,
 )
 from .agent import AgentManager, expr_may_have_side_effects, _is_local_base
 from .hardware import HardwareEngine
@@ -223,6 +224,8 @@ def _sync_hwmap_overlay():
 def _hwmap_snapshot(inject_res=None) -> dict:
     with _hwmap_lock:
         data = _hwmap_state["data"]
+        svd_peer = copy.deepcopy(_hwmap_state.get("svd_peer"))
+        dt_peer = copy.deepcopy(_hwmap_state.get("dt_peer"))
         if not data:
             return {"open": False, "applied_to_static": False}
         cur_static_path = str((static.meta or {}).get("path") or "")
@@ -249,6 +252,7 @@ def _hwmap_snapshot(inject_res=None) -> dict:
         pv = dict(p)
         pv["board_nets"] = list(bpins.get(p.get("name") or "") or [])[:6]
         periphs_view.append(pv)
+    peer_pair = svd_dtb.correlate_svd_dt(svd_peer, dt_peer)
     return {
         "open": True,
         "kind": data.get("kind"),
@@ -268,7 +272,12 @@ def _hwmap_snapshot(inject_res=None) -> dict:
         "applied_to_static": applied,
         "inject": last_apply,
         "board_correlation": corr,
-        "svd_dt": data.get("svd_dt"),
+        # Keep the active map's pair for backwards compatibility and expose
+        # both slots explicitly so loading the second map never hides the
+        # first one.  The lightweight peer summaries avoid retaining a second
+        # full register tree in the web response.
+        "svd_dt": data.get("svd_dt") or peer_pair,
+        "hwmap_slots": {"svd": svd_peer, "dt": dt_peer},
     }
 
 
@@ -280,6 +289,9 @@ def _hwmap_peer_summary(data: dict | None) -> dict | None:
         "kind": data.get("kind"),
         "name": data.get("name") or "",
         "path": data.get("path") or "",
+        "title": data.get("title") or "",
+        "model": data.get("model") or "",
+        "compatible": list(data.get("compatible") or [])[:32],
         "peripherals": [
             {"name": p.get("name") or "", "base": p.get("base"), "status": p.get("status")}
             for p in (data.get("peripherals") or [])[:svd_dtb.MAX_PERIPHERALS]
@@ -389,7 +401,6 @@ def shutdown_all(deadline=9.0):
         lifecycle.kill_tracked()
         steps = [
             ("agent", agent.stop),
-            ("local-llm", agent.local.shutdown),
             ("emulator", emu.stop),
             ("probe", bridge.stop),
             ("gdb", gdb.shutdown),
@@ -412,6 +423,13 @@ def shutdown_all(deadline=9.0):
         lifecycle.kill_tracked()
         lifecycle.cleanup_stale_temp()
         release_memory_all()
+        # Extracted firmware may contain decrypted plaintext.  Remove the
+        # application-owned artifacts on normal shutdown unless the operator
+        # explicitly opted into keeping them for export.
+        try:
+            purge_firmware_outputs()
+        except Exception:
+            pass
         return True
     finally:
         try:
@@ -1239,7 +1257,6 @@ def health():
         "settings": safe_settings,
         "static_open": bool(static.meta),
         "debug_active": bool(gdb.active),
-        "local_llm_ready": bool(agent.local.status().get("ready")),
     }
 
 
@@ -1288,7 +1305,6 @@ def _resource_snapshot():
         "static_busy": bool(static.busy()),
         "debug_active": bool(gdb.active),
         "probe_active": bool(bridge.proc and bridge.proc.poll() is None),
-        "model_running": bool(agent.local.status().get("running")),
     }
 
 
@@ -1328,13 +1344,6 @@ def _unified_task_snapshot():
                                          label="MCP " + name[:96], error=item.get("error", ""))
     except Exception:
         lifecycle.sync_external_task("mcp:status", "mcp", "failed", label="MCP", error="状态不可用")
-    try:
-        local = agent.local.status()
-        active = bool(local.get("running")) or bool((local.get("download") or {}).get("active"))
-        lifecycle.sync_external_task("local-model", "model", "running" if active else "idle",
-                                     label="本地模型", error=local.get("error", ""))
-    except Exception:
-        lifecycle.sync_external_task("local-model", "model", "failed", label="本地模型", error="状态不可用")
     return lifecycle.task_snapshot()
 
 
@@ -1479,6 +1488,48 @@ def static_native_analyze(req: OpenReq):
             native_core.analyze_path, path, arch=req.proc, base=base, entry=entry,
             max_bytes=MAX_NATIVE_ANALYZE_BYTES, max_functions=512,
         )
+    except HTTPException:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)[:400]) from exc
+
+
+@app.post("/api/static/native-compare")
+def static_native_compare(req: OpenReq):
+    """Compare local native function discovery with the open Ghidra target.
+
+    The comparison is opt-in because asking Ghidra for its complete function
+    table can be expensive.  Both analyses stay read-only and the response
+    keeps disagreements explicit, so a partial native result cannot replace a
+    provider result or be presented as a proof of equivalence.
+    """
+    path = _canonical_path(req.path)
+    if not path or not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="原生分析文件不存在")
+    meta = static.meta if isinstance(static.meta, dict) else {}
+    open_path = _canonical_path(meta.get("path")) if meta.get("path") else ""
+    if not open_path or os.path.normcase(open_path) != os.path.normcase(path):
+        raise HTTPException(status_code=409, detail="请先在静态分析页打开同一文件，再进行交叉一致性比较")
+    if static.busy():
+        raise HTTPException(status_code=409, detail="静态引擎正在分析，请稍候")
+    try:
+        base = _parse_addr(req.base) if str(req.base or "").strip() else 0
+        entry = _parse_addr(req.entry) if str(req.entry or "").strip() else None
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="基址或入口地址无效") from exc
+
+    def run_compare():
+        native = native_core.analyze_path(
+            path, arch=req.proc, base=base, entry=entry,
+            max_bytes=MAX_NATIVE_ANALYZE_BYTES, max_functions=512,
+        )
+        provider = _guard(static.call, "functions", {"max": min(MAX_STATIC_FUNCTIONS, 200_000)})
+        comparison = native_core.compare_with_provider(native, provider, provider_name="Ghidra")
+        native["provider_comparison"] = comparison
+        return native
+
+    try:
+        return _try_heavy_gate(_NATIVE_HEAVY_GATE, "原生分析正在进行，请稍候", run_compare)
     except HTTPException:
         raise
     except (OSError, RuntimeError, ValueError, TypeError) as exc:
@@ -3956,8 +4007,8 @@ def agent_config_set(req: AgentConfigReq):
     next_provider = req.provider or current_provider
     next_base = req.base_url if req.base_url is not None else current_cfg.get("base_url")
     if req.provider:
-        if req.provider not in ("openai", "local", "cli", "mock"):
-            raise HTTPException(status_code=400, detail="provider 必须是 openai/local/cli/mock")
+        if req.provider not in ("openai", "cli", "mock"):
+            raise HTTPException(status_code=400, detail="provider 必须是 openai/cli/mock；内置 0.5B 本地模型已移除")
         patch["provider"] = req.provider
     # Full tool results are an explicit remote-data opt-in. A value enabled
     # for a local endpoint must not silently carry over when the provider or
@@ -4009,7 +4060,7 @@ def agent_config_set(req: AgentConfigReq):
 
 @app.get("/api/agent/local")
 def agent_local_status():
-    return agent.local.status()
+    raise HTTPException(status_code=410, detail="内置 0.5B 本地模型已移除，请配置云端 OpenAI 兼容接口")
 
 
 @app.get("/api/agent/context")
@@ -4027,18 +4078,12 @@ def agent_context(scope: str = "current_target", fw_path: Optional[str] = None, 
 
 @app.post("/api/agent/local/prepare")
 def agent_local_prepare():
-    try:
-        return agent.local.prepare()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    raise HTTPException(status_code=410, detail="内置 0.5B 本地模型已移除")
 
 
 @app.post("/api/agent/local/stop")
 def agent_local_stop():
-    try:
-        return agent.local.stop()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    raise HTTPException(status_code=410, detail="内置 0.5B 本地模型已移除")
 
 
 @app.post("/api/agent/test")

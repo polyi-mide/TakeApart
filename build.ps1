@@ -3,7 +3,6 @@
 #   powershell -ExecutionPolicy Bypass -File .\build.ps1
 #   .\build.ps1 -Clean -Smoke -Zip
 #   .\build.ps1 -BundleGhidra        # 把 vendor\ghidra 与 vendor\jdk 一起打进包（离线可用，体积大）
-#   .\build.ps1 -BundleLLM           # 把 vendor\llm 本地小模型一起打进包（离线可用，+约 0.5GB）
 [CmdletBinding()]
 param(
     [switch]$Clean,          # 清理源码树里的运行产物（缓存、数据库、日志、报告）
@@ -11,7 +10,6 @@ param(
     [switch]$Smoke,          # 构建后跑冒烟测试
     [switch]$Zip,            # 额外生成 zip 分发包
     [switch]$BundleGhidra,   # 打包 Ghidra 内核与 JDK（默认不打包，由 scripts\fetch-ghidra.ps1 首次下载）
-    [switch]$BundleLLM,      # 打包本地小模型与 llama.cpp（默认不打包，由界面或 scripts\fetch-llm.ps1 首次下载）
     [string]$OutDir = "dist",
     [string]$PackageName = "TakeApart-portable",
     [string]$Version = ""
@@ -74,13 +72,6 @@ if ($ghidraReady -and $jdkReady -and $pyghidraReady) {
 } else {
     Say "  提示  Ghidra 内核不完整：打包仍会继续，使用者首次运行需执行 scripts\fetch-ghidra.ps1"
 }
-$llmReady = (Test-Path (Join-Path $Root "vendor\llm\llama-server.exe")) -and
-    (Test-Path (Join-Path $Root "vendor\llm\models\qwen2.5-0.5b-instruct-q4_k_m.gguf"))
-if ($llmReady) {
-    Say "  正常  本地小模型（llama.cpp + Qwen2.5-0.5B）"
-} else {
-    Say "  提示  本地小模型未下载：打包仍会继续，首次使用由界面或 scripts\fetch-llm.ps1 下载（约 0.5GB）"
-}
 
 function Find-Csc {
     # Windows 10/11 自带 .NET Framework 4.x 的 C# 编译器，不依赖 gcc / Visual Studio
@@ -136,13 +127,12 @@ if (Test-Path $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
 $xd = @($distRoot, (Join-Path $Root ".git"),
-        (Join-Path $Root "data"), (Join-Path $Root "dist"), "__pycache__")
+        (Join-Path $Root ".github"), (Join-Path $Root ".screenshots"),
+        (Join-Path $Root "examples"), (Join-Path $Root "data"),
+        (Join-Path $Root "dist"), "__pycache__")
 if (-not $BundleGhidra) {
     $xd += (Join-Path $Root "vendor\ghidra")
     $xd += (Join-Path $Root "vendor\jdk")
-}
-if (-not $BundleLLM) {
-    $xd += (Join-Path $Root "vendor\llm")
 }
 $roboArgs = @($Root, $stage, "/E", "/NFL", "/NDL", "/NJH", "/NJS", "/NP",
               "/XD") + $xd + @("/XF", "*.log", "*.pyc", "build.log")
@@ -225,8 +215,6 @@ $compilerLine = ""
 if (-not $SkipLauncher) { $compilerLine = (& $csc /help 2>&1 | Select-Object -First 1) + "" }
 $engineState = "downloaded-on-first-run"
 if ($BundleGhidra) { $engineState = "bundled" }
-$llmState = "downloaded-on-first-run"
-if ($BundleLLM) { $llmState = "bundled" }
 $buildInfo = [ordered]@{
     name          = "TakeApart"
     version       = $Version
@@ -236,7 +224,6 @@ $buildInfo = [ordered]@{
     compiler      = "$compilerLine"
     static_engine = "ghidra"
     ghidra        = $engineState
-    local_llm     = $llmState
     license       = "MIT"
     notes         = "所有路径均相对于本目录；可直接整体复制/移动"
 }

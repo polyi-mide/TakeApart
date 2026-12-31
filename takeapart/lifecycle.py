@@ -63,7 +63,7 @@ _stale_temp_lock = threading.Lock()
 
 # A small process-local task registry gives the UI one bounded view of work
 # owned by the static analyser, debugger, probe bridge, MCP providers and
-# local model.  It deliberately stores labels and counters only.  Paths,
+# other optional workers. It deliberately stores labels and counters only. Paths,
 # commands, prompts and provider payloads never enter this registry.
 MAX_TASK_RECORDS = 256
 MAX_TASK_TEXT = 256

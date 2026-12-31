@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT))
 from takeapart.agent import (AgentManager, _attach_evidence_contract,
                              _normalize_model_tool_call, _wrap_tool_content,
                              _cloud_tool_summary, _safe_text,
-                             SYSTEM_PROMPT, LOCAL_SYSTEM)  # noqa: E402
+                             SYSTEM_PROMPT)  # noqa: E402
 
 
 def check(condition, message):
@@ -21,11 +21,9 @@ def check(condition, message):
 def main():
     check("evidence_id" in SYSTEM_PROMPT and "provenance=unknown" in SYSTEM_PROMPT,
           "remote assistant prompt must require evidence IDs and uncertainty labels")
-    check("evidence_id" in LOCAL_SYSTEM and "潜在风险" in LOCAL_SYSTEM,
-          "local assistant prompt must require bounded evidence and red-team caveats")
 
     # Large JSON results put evidence_refs at the tail. Both the tool wrapper
-    # and local-model context must retain that tail while staying bounded.
+    # and the remote context must retain that tail while staying bounded.
     long_result = ('{"payload":"' + ("x" * 20000) +
                    '","evidence_refs":[{"evidence_id":"ev-tail-123",'
                    '"provenance":"observed"}]}')
@@ -121,9 +119,6 @@ def main():
         mgr.msgs = [{"role": "user", "content": "审计"},
                     {"role": "tool", "name": "fw_scan", "tool_call_id": "scan",
                      "content": wrapped}]
-        local_prompt = mgr._local_prompt()
-        check("ev-tail-123" in local_prompt,
-              "local model context must retain tail evidence IDs")
         class HostileContent:
             called = False
 
@@ -131,9 +126,10 @@ def main():
                 HostileContent.called = True
                 return "X" * 10_000_000
         mgr.msgs = [{"role": "user", "content": HostileContent()}]
-        mgr._local_prompt()
+        # The remote wire boundary must not format hostile message objects.
+        mgr._wire_messages()
         check(not HostileContent.called,
-              "local prompt must not format hostile message objects")
+              "remote wire must not format hostile message objects")
         mgr.msgs = [{"role": "user", "content": "审计"},
                     {"role": "tool", "name": "decompile", "tool_call_id": "dec",
                      "content": _wrap_tool_content("decompile", json.dumps({

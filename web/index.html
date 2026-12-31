@@ -1,53 +1,85 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TakeApart · 逆向工作台</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23151a21'/%3E%3Cpath d='M8 21l5-10 3 6 2-3 6 7z' fill='%235cc98a'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2318181b'/%3E%3Cpath d='M9 11h14M16 11v12' stroke='%23ffffff' stroke-width='2.6' stroke-linecap='round'/%3E%3C/svg%3E">
+<script src="/static/js/theme.js"></script>
 <link rel="stylesheet" href="/static/css/probe.css">
 <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
 <header id="topbar">
   <div class="brand">
-    <div class="logo">T</div>
+    <div class="logo" aria-hidden="true">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14"/><path d="M12 6v13"/><path d="M8 19h8"/></svg>
+    </div>
     <div class="brandtext">
       <div class="title">TakeApart</div>
-      <div class="sub">静态分析 · 动态调试 · 固件 · 硬件</div>
     </div>
   </div>
+
   <div class="openbar">
-    <input id="filePath" spellcheck="false" placeholder="输入路径，或直接把文件拖进窗口（PE / ELF / 固件 / Altium / KiCad / PDF / 模型）">
-    <button id="btnBrowse" class="ghost" title="浏览文件">浏览</button>
-    <button id="btnOpen">打开</button>
-    <button id="btnSaveDb" class="ghost" title="把当前静态分析数据库另存到 TakeApart/data/db">保存数据库</button>
+    <div class="openfield">
+      <svg class="openicon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+      <input id="filePath" spellcheck="false" placeholder="拖入文件或输入路径（ELF / PE / 固件 / Altium / KiCad / PDF / 模型）">
+      <button id="btnBrowse" class="ghost small" title="浏览本机文件">浏览</button>
+    </div>
+    <button id="btnOpen" class="primary">打开</button>
+    <button id="btnSaveDb" class="ghost" title="把当前静态分析数据库另存到 TakeApart/data/db">保存库</button>
     <button id="btnStaticClose" class="ghost hidden" title="关闭当前静态目标并结束 Ghidra worker，立即释放内存">关闭目标</button>
   </div>
+
   <div class="topstatus">
     <span id="fileChip" class="chip gray">未打开文件</span>
     <span id="jobChip" class="chip hidden"></span>
+    <span class="topsep" aria-hidden="true"></span>
     <select id="projSel" class="projsel" title="设备工程：板图 / 固件 / 解包目录 / 目标 / 笔记">
       <option value="">设备工程…</option>
     </select>
     <button id="btnProj" class="ghost" title="新建设备工程或编辑当前工程">工程</button>
-    <button id="btnFwScan" class="ghost" title="切换到固件分析工作区">固件扫描</button>
-    <button id="btnModelFloat" class="ghost" title="以悬浮小窗打开模型分析，或在小窗检视端侧模型">模型小窗</button>
-    <button id="btnAgentDock" class="ghost" title="在当前工作区右侧停靠分析助手伴随小窗（Ctrl+J）">助手小窗</button>
-    <button id="btnSettings" class="ghost">设置</button>
+    <button id="btnModelFloat" class="ghost" title="以悬浮小窗打开模型分析，或在小窗检视端侧模型">模型窗</button>
+    <button id="btnAgentDock" class="ghost" title="在当前工作区右侧停靠分析助手伴随小窗（Ctrl+J）">助手窗</button>
+    <button id="btnTheme" class="theme-switch" type="button" title="切换浅色 / 深色主题" aria-label="切换浅色或深色主题">
+      <span data-theme-opt="light" class="active">浅色</span>
+      <span data-theme-opt="dark">深色</span>
+    </button>
+    <button id="btnSettings" class="ghost iconbtn" title="系统设置" aria-label="设置">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+    </button>
   </div>
 </header>
 
-<nav id="wsbar">
-  <button data-ws="static" class="active">静态分析</button>
-  <button data-ws="debug">动态调试</button>
-  <button data-ws="firmware">固件分析</button>
-  <button data-ws="hardware">硬件分析</button>
-  <button data-ws="model">模型分析</button>
-  <button data-ws="agent">分析助手</button>
-  <span class="wsspace"></span>
-  <span class="dim small" id="wsHint">逆向工作区 · 顶部切换</span>
-</nav>
+<div class="appshell">
+  <aside class="rail" aria-label="工作区导航">
+    <nav id="wsbar">
+      <button data-ws="static" class="active" title="静态分析（反汇编 / 反编译 / CFG / 十六进制）">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+        <span>静态</span>
+      </button>
+      <button data-ws="debug" title="动态调试（GDB / QEMU / SWD 探针）">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+        <span>调试</span>
+      </button>
+      <button data-ws="firmware" title="固件与容器解包分析">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+        <span>固件</span>
+      </button>
+      <button data-ws="hardware" title="硬件板图（Altium / KiCad / PDF / 四层全链路）">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
+        <span>硬件</span>
+      </button>
+      <button data-ws="model" title="端侧 AI 模型结构与安全审计">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+        <span>模型</span>
+      </button>
+      <button data-ws="agent" title="本地 / 兼容接口分析助手与 MCP">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span>助手</span>
+      </button>
+    </nav>
+  </aside>
 
 <main>
   <!-- ==================== 静态分析 ==================== -->
@@ -79,8 +111,8 @@
           <div id="strCount" class="listfoot"></div>
         </div>
         <div id="paneSearch" class="pane">
-          <div class="row" style="padding:8px 8px 0;gap:6px;align-items:center;">
-            <input id="searchPattern" class="filter" style="margin:0;flex:1;" spellcheck="false" placeholder="字节 48 8b ?? 90，或直接输入文本…">
+          <div class="row padrow">
+            <input id="searchPattern" class="filter nomargin grow" spellcheck="false" placeholder="字节 48 8b ?? 90，或直接输入文本…">
             <button id="btnSearchGo" class="ghost small">搜索</button>
           </div>
           <div id="searchHint" class="panehint">在已初始化段中搜索；?? 为通配字节，文本会自动转十六进制，点击结果跳转十六进制视图</div>
@@ -99,50 +131,100 @@
 
     <section id="center">
       <div class="ctoolbar">
-        <button id="btnNavBack" class="ghost small" disabled title="后退到上一个浏览位置（Alt+←）">←</button>
-        <button id="btnNavFwd" class="ghost small" disabled title="前进（Alt+→）">→</button>
-        <div class="tabs" id="viewTabs">
-          <button data-view="disasm" class="active">反汇编</button>
-          <button data-view="cfg">流程图</button>
-          <button data-view="decomp">反编译</button>
-          <button data-view="pseudo">伪C</button>
-          <button data-view="hex">十六进制</button>
+        <div class="ctoolbar-main">
+          <div class="navgroup">
+            <button id="btnNavBack" class="ghost small" disabled title="后退到上一个浏览位置（Alt+←）">←</button>
+            <button id="btnNavFwd" class="ghost small" disabled title="前进（Alt+→）">→</button>
+          </div>
+          <div class="tabs segmented" id="viewTabs">
+            <button data-view="disasm" class="active">反汇编</button>
+            <button data-view="cfg">流程图</button>
+            <button data-view="decomp">反编译</button>
+            <button data-view="pseudo">伪C</button>
+            <button data-view="hex">十六进制</button>
+          </div>
+          <div class="gotogroup">
+            <input id="gotoAddr" class="goto" spellcheck="false" placeholder="地址 / 函数名（Ctrl+G）">
+            <button id="btnGoto" class="ghost small">跳转</button>
+          </div>
+          <span id="curLoc" class="curloc"></span>
         </div>
-        <input id="gotoAddr" class="goto" spellcheck="false" placeholder="地址 / 函数名（Ctrl+G）">
-        <button id="btnGoto" class="ghost">跳转</button>
-        <span class="sep"></span>
-        <button id="btnXrefs" class="ghost" title="查看选中地址的交叉引用">引用</button>
-        <button id="btnRel" class="ghost" title="调用者 / 被调用函数">调用关系</button>
-        <button id="btnMmio" class="ghost" title="加载设备树 (.dtb/.dts/.dtsi) 或 CMSIS-SVD (.svd)，自动把外设寄存器结构体注入反编译，并与原理图核对">设备树/MMIO</button>
-        <button id="btnDecompSel" class="ghost">反编译选中</button>
-        <button id="btnBpSel" class="ghost" title="在选中地址设置调试断点（需调试会话已暂停）">断点</button>
-        <button id="btnExport" class="ghost" title="导出当前反汇编 / 反编译 / 伪C / 十六进制">导出</button>
-        <button id="btnExportC" class="ghost" title="把全部函数反编译成 C 导出为单个文件（Ghidra 反编译优先，失败回落启发式伪 C）">导出 C</button>
-        <span id="curLoc" class="curloc"></span>
+        <div class="ctoolbar-actions">
+          <div class="actgroup">
+            <button id="btnXrefs" class="ghost small" title="查看选中地址的交叉引用">引用</button>
+            <button id="btnRel" class="ghost small" title="调用者 / 被调用函数">调用关系</button>
+            <button id="btnMmio" class="ghost small" title="加载设备树 (.dtb/.dts/.dtsi) 或 CMSIS-SVD (.svd)，自动把外设寄存器结构体注入反编译，并与原理图核对">设备树 / MMIO</button>
+          </div>
+          <span class="sep" aria-hidden="true"></span>
+          <div class="actgroup">
+            <button id="btnDecompSel" class="ghost small">反编译选中</button>
+            <button id="btnBpSel" class="ghost small" title="在选中地址设置调试断点（需调试会话已暂停）">设断点</button>
+          </div>
+          <span class="sep" aria-hidden="true"></span>
+          <div class="actgroup">
+            <button id="btnExport" class="ghost small" title="导出当前反汇编 / 反编译 / 伪C / 十六进制">导出视图</button>
+            <button id="btnExportC" class="ghost small" title="把全部函数反编译成 C 导出为单个文件（Ghidra 反编译优先，失败回落启发式伪 C）">导出全量 C</button>
+          </div>
+        </div>
       </div>
+
       <div id="editbar" class="editbar hidden">
         <span class="pill" id="selAddr">-</span>
         <input id="renameInput" spellcheck="false" placeholder="函数/符号名">
-        <button id="btnRename" class="ghost">重命名</button>
+        <button id="btnRename" class="ghost small">重命名</button>
         <input id="commentInput" spellcheck="false" placeholder="注释">
-        <button id="btnComment" class="ghost">写注释</button>
-        <button id="btnBmToggle" class="ghost" title="把当前地址加入/移出书签">☆ 书签</button>
+        <button id="btnComment" class="ghost small">写注释</button>
+        <button id="btnBmToggle" class="ghost small" title="把当前地址加入/移出书签">☆ 书签</button>
       </div>
       <div id="xrefBox" class="xrefbox hidden"></div>
       <div class="viewwrap">
         <div id="paneDisasm" class="viewpane active">
           <div id="welcome" class="welcome">
-            <div class="wlogo">T</div>
-            <h1>TakeApart</h1>
-            <p>Ghidra 静态 + GDB 动态 + 固件 / Altium 硬件 / AI 模型分析 + 助手，六个工作区一体的逆向工作台。</p>
-            <ol>
-              <li>把文件<b>直接拖进窗口</b>即可打开（PE / ELF / 固件 / .SchDoc / .gguf 等会自动分流到对应工作区）。</li>
-              <li>左侧选函数 / 名称 / 字符串 / 导入 / 段 / 书签 → 中间看反汇编、反编译、十六进制。</li>
-              <li>顶部可切换到“动态调试”“固件分析”“硬件分析”“模型分析”“分析助手”。</li>
-            </ol>
-            <p class="dim">全部在本机运行，服务只监听 127.0.0.1。</p>
+            <div class="welcome-hero">
+              <div class="wlogo" aria-hidden="true">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6h14"/><path d="M12 6v13"/><path d="M8 19h8"/></svg>
+              </div>
+              <div class="welcome-titlewrap">
+                <h1>TakeApart</h1>
+                <p>离线逆向与软硬联动工作台 · 全部在本机 127.0.0.1 运行，把文件直接拖进窗口即可自动分流。</p>
+              </div>
+            </div>
+
+            <div class="welcome-grid">
+              <button type="button" class="wcard" data-launch-ws="static">
+                <span class="wcard-k">STATIC</span>
+                <strong class="wcard-t">二进制静态分析</strong>
+                <span class="wcard-d">PE / ELF / 裸机固件反汇编、Ghidra 反编译、CFG 与设备树 MMIO 注入</span>
+              </button>
+              <button type="button" class="wcard" id="btnFwScan" data-launch-ws="firmware">
+                <span class="wcard-k">FIRMWARE</span>
+                <strong class="wcard-t">固件与容器解包</strong>
+                <span class="wcard-d">RKFW / UBI / FIT / SquashFS / JFFS2 / Sparse / CramFS / ar 扫描、提取与体检</span>
+              </button>
+              <button type="button" class="wcard" data-launch-ws="hardware">
+                <span class="wcard-k">HARDWARE</span>
+                <strong class="wcard-t">硬件板图与全链路</strong>
+                <span class="wcard-d">Altium / KiCad / PDF 引脚表解析、安全审查与四层软硬因果联动</span>
+              </button>
+              <button type="button" class="wcard" data-launch-ws="model">
+                <span class="wcard-k">MODEL</span>
+                <strong class="wcard-t">端侧 AI 模型审计</strong>
+                <span class="wcard-d">GGUF / ONNX / TFLite / Safetensors / RKNN 结构检视与 Pickle 危险载荷静态审计</span>
+              </button>
+              <button type="button" class="wcard" data-launch-ws="debug">
+                <span class="wcard-k">DEBUG</span>
+                <strong class="wcard-t">动态调试与探针</strong>
+                <span class="wcard-d">GDB 断点单步、寄存器变化追踪、qemu-user 模拟与 SWD 硬件探针</span>
+              </button>
+              <button type="button" class="wcard" data-launch-ws="agent">
+                <span class="wcard-k">COPILOT</span>
+                <strong class="wcard-t">分析助手与 MCP</strong>
+                <span class="wcard-d">结合证据图、反编译与硬件网表开展可追溯的半自动逆向协同</span>
+              </button>
+            </div>
+
             <details class="fwload">
-              <summary>固件 / 裸机（Bare-metal）载入（可选）</summary>
+              <summary>裸机固件（Bare-metal .bin / .img）载入选项（可选）</summary>
               <div class="row">
                 <select id="fwArch" title="处理器类型">
                   <option value="">自动识别</option>
@@ -164,7 +246,7 @@
                 <input id="fwBase" spellcheck="false" placeholder="载入基址 0x08000000（.bin 必填）">
                 <input id="fwEntry" spellcheck="false" placeholder="入口地址（可空）">
               </div>
-              <div class="dim small">裸固件（.bin/.img）需要选择架构和基址；MIPS/PPC/RISC-V 直接按对应位宽与端序语言描述符载入，裸机 MCU 自动补齐 SRAM 与 volatile 外设 MMIO 寄存器符号。Cortex-M 未填入口时自动读向量表；ELF/PE 保持“自动识别”。</div>
+              <div class="dim small" style="margin-top:8px">裸固件需要选择架构与基址；Cortex-M 未填入口时自动读取向量表并补齐 SRAM 与外设 MMIO 符号；ELF / PE 保持“自动识别”。</div>
             </details>
           </div>
           <div id="disasm" class="code hidden"></div>
@@ -182,15 +264,15 @@
           <div class="hextools">
             <input id="hexAddr" spellcheck="false" placeholder="地址 0x…">
             <input id="hexLen" spellcheck="false" value="512" placeholder="字节数">
-            <button id="btnHexRead" class="ghost">读取</button>
+            <button id="btnHexRead" class="ghost small">读取</button>
             <span class="dim small">支持在“跳转”框输入地址后切到本页</span>
           </div>
           <div class="hextools patchbar">
             <span class="dim small">补丁</span>
             <input id="patchAddr" spellcheck="false" placeholder="地址 0x…">
             <input id="patchBytes" spellcheck="false" placeholder="十六进制，如 90 90">
-            <button id="btnPatch" class="ghost">写入数据库</button>
-            <button id="btnPatchFile" class="ghost" title="保留原文件，写入同名 .patched 副本">生成 .patched 副本</button>
+            <button id="btnPatch" class="ghost small">写入数据库</button>
+            <button id="btnPatchFile" class="ghost small" title="保留原文件，写入同名 .patched 副本">生成 .patched 副本</button>
           </div>
           <div id="hex" class="code"></div>
         </div>
@@ -203,28 +285,27 @@
     <div class="dbghead">
       <div class="dbgtitle">
         <span>动态调试</span>
+        <span id="dbgStatus" class="chip gray">未连接</span>
         <span id="gdbPath" class="mono small dim" title="GDB 命令">自动检测…</span>
         <span class="grow"></span>
-        <span id="dbgStatus" class="chip gray">未连接</span>
-        <button id="btnProbe" class="ghost small" aria-expanded="false" aria-controls="probePanel">硬件探针 · SWD</button>
+        <div class="dbg-transport">
+          <button id="btnDbgLoad" class="primary small">加载</button>
+          <button id="btnDbgRun" class="small">运行</button>
+          <button id="btnDbgPause" class="ghost small">暂停</button>
+          <button id="btnDbgStepIn" class="ghost small">单步</button>
+          <button id="btnDbgStepOver" class="ghost small">步过</button>
+          <button id="btnDbgStepOut" class="ghost small">跳出</button>
+          <button id="btnDbgStop" class="ghost danger small">结束</button>
+        </div>
+        <span class="sep" aria-hidden="true"></span>
+        <button id="btnProbe" class="ghost small" aria-expanded="false" aria-controls="probePanel">SWD 探针</button>
         <button id="btnAttach" class="ghost small" title="附加到已运行的进程">附加进程</button>
       </div>
-      <div class="row">
+      <div class="row dbg-inputs">
         <input id="dbgArgs" spellcheck="false" placeholder="程序参数（可空）">
-        <input id="dbgRemote" spellcheck="false" placeholder="远程目标 主机:端口，如 127.0.0.1:1234（可空）">
-      </div>
-      <div class="row">
-        <input id="dbgStdin" spellcheck="false" placeholder="标准输入文件（可空；选择后运行时重定向输入）">
+        <input id="dbgRemote" spellcheck="false" placeholder="远程目标 主机:端口，如 127.0.0.1:1234">
+        <input id="dbgStdin" spellcheck="false" placeholder="标准输入文件（可空）">
         <button id="btnDbgStdin" class="ghost small" title="选择 stdin 文件">…</button>
-      </div>
-      <div class="row btns">
-        <button id="btnDbgLoad">加载</button>
-        <button id="btnDbgRun">运行</button>
-        <button id="btnDbgPause" class="ghost">暂停</button>
-        <button id="btnDbgStepIn" class="ghost">单步</button>
-        <button id="btnDbgStepOver" class="ghost">步过</button>
-        <button id="btnDbgStepOut" class="ghost">跳出</button>
-        <button id="btnDbgStop" class="ghost danger">结束</button>
       </div>
     </div>
 
@@ -236,31 +317,32 @@
         <label><span id="probeTargetLabel">目标</span><input id="probeTarget" spellcheck="false" maxlength="64"></label>
         <label>SWD · kHz<input id="probeSpeed" type="number" min="10" max="10000" value="1000"></label>
         <label>GDB 端口<input id="probePort" type="number" min="1024" max="65533" value="3333"></label>
-        <button id="probeRefresh" class="ghost">重新检测</button>
+        <button id="probeRefresh" class="ghost small">重新检测</button>
       </div>
       <div id="probeSymbols" class="row">
         <input id="probeElf" class="grow" spellcheck="false" placeholder="ARM ELF 路径（可选，仅加载符号，留空也可连接）">
-        <button id="probeCurrent" class="ghost">用当前文件</button>
-        <button id="probeConnect">连接并复位暂停</button>
+        <button id="probeCurrent" class="ghost small">用当前文件</button>
+        <button id="probeConnect" class="primary small">连接并复位暂停</button>
       </div>
       <div id="probeHint" class="dim small"></div>
       <button id="probeCancel" class="ghost small hidden">取消连接</button>
       <div id="probeMessage" role="status"></div>
       <div id="probeWatch" class="row hidden">
         <label>外设寄存器<input id="probeAddr" placeholder="0x… 32 位地址" spellcheck="false"></label>
-        <button id="probeRead" class="ghost">开始观察</button>
+        <button id="probeRead" class="ghost small">开始观察</button>
         <output class="mono" id="probeValue"></output>
         <span class="dim small grow">暂停时每秒读取一次，请避开读后清零寄存器</span>
-        <button id="probeDisconnect" class="ghost danger">断开探针</button>
+        <button id="probeDisconnect" class="ghost danger small">断开探针</button>
       </div>
     </section>
+
     <div class="dbggrid">
       <aside class="dbgcol">
         <div class="card">
           <div class="cardhead">断点 / 观察点</div>
           <div class="row cardrow">
             <input id="bpInput" spellcheck="false" placeholder="地址 0x… 或函数名">
-            <button id="btnBpAdd">添加</button>
+            <button id="btnBpAdd" class="small">添加</button>
           </div>
           <div class="row cardrow">
             <input id="watchInput" spellcheck="false" placeholder="观察表达式，如 *(int*)0x401000">
@@ -269,7 +351,7 @@
               <option value="read">读</option>
               <option value="access">读写</option>
             </select>
-            <button id="btnWatchAdd" class="ghost">观察</button>
+            <button id="btnWatchAdd" class="ghost small">观察</button>
           </div>
           <div id="bpList" class="list"></div>
         </div>
@@ -277,7 +359,7 @@
           <div class="cardhead">监视表达式</div>
           <div class="row cardrow">
             <input id="watchExpr" spellcheck="false" placeholder="如 $rip / argc / *(int*)$rsp">
-            <button id="btnWatchExpr" class="ghost">添加</button>
+            <button id="btnWatchExpr" class="ghost small">添加</button>
           </div>
           <div id="watchList" class="list"></div>
         </div>
@@ -299,9 +381,9 @@
             <input id="emuSysroot" spellcheck="false" class="grow" placeholder="根目录 -L（可空，通常填解包根目录）">
           </div>
           <div class="row cardrow">
-            <button id="btnEmuStart">启动</button>
-            <button id="btnEmuConnect" class="ghost">连接并运行</button>
-            <button id="btnEmuStop" class="ghost danger">停止</button>
+            <button id="btnEmuStart" class="small">启动</button>
+            <button id="btnEmuConnect" class="ghost small">连接并运行</button>
+            <button id="btnEmuStop" class="ghost danger small">停止</button>
           </div>
           <div class="row cardrow hidden" id="emuInstallRow">
             <button id="btnEmuInstallGdb" class="ghost small" title="下载 gdb-multiarch 到 vendor/gdb/multiarch（只写项目目录，不改系统环境）">安装 gdb-multiarch</button>
@@ -348,12 +430,12 @@
           <div class="row cardrow">
             <input id="memWrAddr" spellcheck="false" placeholder="写地址 0x…">
             <input id="memWrData" spellcheck="false" placeholder="十六进制，如 90 90">
-            <button id="btnMemWrite" class="ghost danger">写入</button>
+            <button id="btnMemWrite" class="ghost danger small">写入</button>
           </div>
         </div>
       </section>
 
-      <aside class="dbgcol">
+      <aside class="dbgcol dbgsidecard">
         <div class="tabs small" id="dbgTabs">
           <button data-dtab="regs" class="active">寄存器</button>
           <button data-dtab="threads">线程模块</button>
@@ -376,32 +458,36 @@
   <!-- ==================== 固件分析 ==================== -->
   <section id="wsFirmware" class="workspace">
     <div class="fwhead">
-      <div class="fwtitle">固件 / 容器分析</div>
-      <div class="row">
-        <input id="fwPath" spellcheck="false" class="grow" placeholder="固件 / 升级包路径（.bin/.img/.tar.gz/.uImage 等）">
+      <div class="fwtitle-row">
+        <span class="fwtitle">固件 / 容器分析</span>
+        <span id="fwSummary" class="dim small"></span>
+      </div>
+      <div class="row fwbar">
+        <input id="fwPath" spellcheck="false" class="grow" placeholder="固件 / 升级包路径（.bin / .img / .tar.gz / .uImage / .deb / .itb …）">
         <button id="btnFwBrowse" class="ghost">浏览</button>
-        <button id="btnFwGo">扫描</button>
+        <button id="btnFwGo" class="primary">扫描</button>
+        <span class="sep" aria-hidden="true"></span>
         <button id="btnFwDeep" class="ghost" title="内置 binwalk 2.4.3 魔数库（470 条签名），按右侧范围扫描，可识别更多格式">深度扫描</button>
         <select id="fwDepth" title="深度扫描范围；范围越大越慢，32 MB 约需数十秒">
           <option value="8388608">范围 8 MB</option>
           <option value="16777216">范围 16 MB</option>
           <option value="33554432">范围 32 MB</option>
         </select>
-        <button id="btnFwStrings" class="ghost" title="提取可打印字符串（ASCII / UTF-16LE）">提取字符串</button>
+        <span class="sep" aria-hidden="true"></span>
+        <button id="btnFwStrings" class="ghost" title="提取可打印字符串（ASCII / UTF-16LE）">字符串</button>
         <button id="btnFwHealth" class="ghost" title="体检解包后的根文件系统目录：ELF 加固、硬编码凭据、/etc/shadow、启动脚本、组件版本与 CVE 提示">固件体检</button>
         <button id="btnFwDiff" class="ghost" title="对比两个已解包的根文件系统目录：新增/删除/修改/重命名与权限变化">版本对比</button>
       </div>
       <div id="fwDiffBar" class="row fwdiffbar hidden">
         <input id="fwDiffA" spellcheck="false" class="grow" placeholder="旧版本根文件系统目录（解包后的根目录）">
         <input id="fwDiffB" spellcheck="false" class="grow" placeholder="新版本根文件系统目录">
-        <button id="btnFwDiffRun">对比</button>
-        <button id="btnFwDiffClose" class="ghost">收起</button>
+        <button id="btnFwDiffRun" class="primary small">对比</button>
+        <button id="btnFwDiffClose" class="ghost small">收起</button>
       </div>
-      <div id="fwSummary" class="dim small"></div>
     </div>
     <div class="fwmain">
       <div class="card fwresults">
-        <div class="cardhead">扫描结果 <span class="dim small">uImage 可看头部、DTB 可还原设备树</span></div>
+        <div class="cardhead">扫描结果 <span class="dim small">uImage 可看头部 · DTB 可还原设备树 · 容器支持折叠展开</span></div>
         <div id="fwResults" class="list"></div>
       </div>
       <div class="card fwtextcard">
@@ -412,7 +498,7 @@
           <button id="btnFwReveal" class="ghost small hidden" title="凭据默认打码；展开明文需二次确认，明文只在本机界面显示">展开明文</button>
           <button id="btnFwSaveText" class="ghost small">导出文本</button>
         </div>
-        <div id="fwModelBar" class="row hidden" style="padding:6px 10px;border-bottom:1px solid var(--border);flex-wrap:wrap;gap:6px"></div>
+        <div id="fwModelBar" class="row fwmodelbar hidden"></div>
         <div id="fwText" class="code fwtext"></div>
       </div>
     </div>
@@ -425,19 +511,20 @@
         <span>硬件 / 开发板分析</span>
         <span id="hwKindChip" class="chip gray">未打开</span>
         <span id="hwSummary" class="dim small"></span>
+        <span class="grow"></span>
+        <button id="btnHwPinsCsv" class="ghost small hidden">导出引脚 CSV</button>
+        <button id="btnHwDtb" class="ghost small" title="加载设备树 (.dtb/.dts/.dtsi) 或 CMSIS-SVD (.svd)，与当前板图交叉核对串口、I2C/SPI 芯片及引脚，并注入 Ghidra 反编译">设备树 / SVD</button>
+        <button id="btnHwClose" class="ghost small">关闭</button>
       </div>
       <div class="row">
         <input id="hwPath" spellcheck="false" class="grow" placeholder="Altium / KiCad 原理图或 PCB / PDF 引脚表">
         <button id="btnHwBrowse" class="ghost">浏览</button>
-        <button id="btnHwOpen">打开</button>
-        <button id="btnHwPinsCsv" class="ghost hidden">导出引脚 CSV</button>
-        <button id="btnHwClose" class="ghost">关闭</button>
-        <button id="btnHwDtb" class="ghost" title="加载设备树 (.dtb/.dts/.dtsi) 或 CMSIS-SVD (.svd)，与当前板图交叉核对串口、I2C/SPI 芯片及引脚，并注入 Ghidra 反编译">设备树/SVD</button>
+        <button id="btnHwOpen" class="primary">打开</button>
       </div>
     </div>
     <div class="hwmain">
       <aside class="hwside">
-        <div class="tabs" id="hwTabs">
+        <div class="tabs hwtabgrid" id="hwTabs">
           <button data-hwtab="layers" class="active">图层</button>
           <button data-hwtab="comps">元件</button>
           <button data-hwtab="nets">网络</button>
@@ -469,7 +556,7 @@
           <div id="hwPaneDebug" class="pane">
             <div class="row hwtools">
               <span id="hwDebugSummary" class="dim small grow"></span>
-              <button id="btnHwProbe" class="ghost small" title="在动态调试页按本板芯片配置 SWD，不会自动复位">连接 SWD 探针</button>
+              <button id="btnHwProbe" class="ghost small" title="在动态调试页按本板芯片配置 SWD，不会自动复位">连接 SWD</button>
               <button id="btnHwBom" class="ghost small" title="把当前元件导出为 CSV（位号/型号/封装/坐标）">导出 BOM</button>
             </div>
             <div id="hwDebug" class="list"></div>
@@ -489,14 +576,14 @@
               <input id="hwCrossRoot" class="filter" spellcheck="false" placeholder="解包根目录（rootfs，可空自动发现进程与模型）">
               <input id="hwCrossModel" class="filter" spellcheck="false" placeholder="端侧模型（.rknn/.onnx/.pt/.pkl/.gguf，可空自动发现）">
             </div>
-            <div class="row hwtools" style="flex-wrap:wrap;gap:5px">
+            <div class="row hwtools wraprow">
               <span id="hwCrossSummary" class="dim small grow"></span>
               <button id="btnHwPipeFill" class="ghost small" title="自动填入当前各工作区已打开的设备树、固件、解包目录与模型路径">填入已开</button>
-              <button id="btnHwCrossRun" class="small" title="打通「物理硬件 → 设备树/BSP → 固件/二进制 → 端侧模型」四层因果链并执行软硬联合审计">全链路分析</button>
+              <button id="btnHwCrossRun" class="primary small" title="打通「物理硬件 → 设备树/BSP → 固件/二进制 → 端侧模型」四层因果链并执行软硬联合审计">全链路分析</button>
               <button id="btnHwPipeSarif" class="ghost small" title="导出国际标准 OASIS SARIF v2.1.0 跨层审计报告">SARIF</button>
               <button id="btnHwCrossExport" class="ghost small" title="导出全链路安全审计报告（Markdown）">导出 MD</button>
             </div>
-            <div class="row hwtools" style="flex-wrap:wrap;gap:5px">
+            <div class="row hwtools wraprow">
               <button id="btnHwSessions" class="ghost small" title="查看最近保存的分析会话并在输入未变化时恢复">分析会话</button>
               <button id="btnHwExtensions" class="ghost small" title="查看当前可用的只读扩展，并对当前硬件文件运行扩展">只读扩展</button>
             </div>
@@ -515,6 +602,7 @@
           </div>
         </div>
       </aside>
+
       <section class="hwstagecol">
         <div class="card hwstagecard">
           <div class="cardhead">
@@ -527,6 +615,7 @@
             <button id="btnHwMark" class="ghost small" disabled title="标记模式：在图上单击放置编号标记（Esc 退出）">标记</button>
             <button id="btnHwMeasure" class="ghost small" disabled title="测量两点距离（Ctrl+M，Esc 退出）">测量</button>
             <button id="btnHwHiddenText" class="ghost small hidden" title="显示/隐藏 Altium 中默认隐藏的注释与位号文字（NAMEON/COMMENTON）">隐藏标注</button>
+            <span class="sep" aria-hidden="true"></span>
             <button id="btnHwFit" class="ghost small" title="适应窗口">适应</button>
             <button id="btnHwZoomIn" class="ghost small" title="放大">＋</button>
             <button id="btnHwZoomOut" class="ghost small" title="缩小">－</button>
@@ -534,9 +623,9 @@
           </div>
           <div id="hwStage" class="hwstage">
             <div id="hwEmpty" class="hwempty">
-              <div class="hwemptytitle">打开硬件文件</div>
-              <div>Altium 原理图、PCB、封装库和工程 · KiCad 6–8 (.kicad_sch / .kicad_pcb) · PDF 引脚表</div>
-              <div class="dim small">本地离线解析，无需安装 EDA 软件。扫描版 PDF 自动使用 Windows OCR</div>
+              <div class="hwemptytitle">打开硬件工程或图纸</div>
+              <div>Altium 原理图 / PCB / 工程 · KiCad 6–8（.kicad_sch / .kicad_pcb）· PDF 引脚表</div>
+              <div class="dim small">本地离线解析，无需安装 EDA 软件；扫描版 PDF 自动调用本机 OCR</div>
             </div>
             <div id="hwViewport" class="hwviewport hidden"></div>
             <img id="hwPreviewImg" class="hwpreview hidden" alt="原理图内嵌预览">
@@ -544,6 +633,7 @@
           <div id="hwStatusLine" class="hwstatusline"></div>
         </div>
       </section>
+
       <aside class="hwside hwinfoside">
         <div class="card hwcard">
           <div class="cardhead">选中详情</div>
@@ -571,7 +661,7 @@
       <div class="row">
         <input id="mdlPath" spellcheck="false" class="grow" placeholder="模型文件（.gguf / .safetensors / .onnx / .pt / .pkl / .rknn / .tflite / .pdmodel / .npy …）">
         <button id="btnMdlBrowse" class="ghost">浏览</button>
-        <button id="btnMdlOpen">打开</button>
+        <button id="btnMdlOpen" class="primary">打开</button>
         <button id="btnMdlClose" class="ghost">关闭</button>
       </div>
     </div>
@@ -612,16 +702,16 @@
             </div>
           </div>
           <div id="mdlPaneStrings" class="pane">
-            <div class="row" style="padding:8px 8px 0;gap:8px;align-items:center;">
+            <div class="row padrow">
               <button id="btnMdlStrings" class="ghost small">扫描字符串</button>
               <span id="mdlStringsInfo" class="dim small">按需扫描，默认读取前 8MB</span>
             </div>
             <div id="mdlStringList" class="list mdlscroll"></div>
           </div>
           <div id="mdlPaneRun" class="pane">
-            <div class="mdlscroll" style="padding:0 8px 10px;">
+            <div class="mdlscroll mdlrunpad">
               <label class="checkline"><input id="mdlRunEnable" type="checkbox"> 启用试跑（默认关闭，仅本机）</label>
-              <div id="mdlRunHint" class="panehint" style="border:none;padding:4px 0 8px;">未启用。需要一个本地推理运行器（如 llama.cpp 的 llama-cli），不会下载任何东西。</div>
+              <div id="mdlRunHint" class="panehint noborder">未启用。需要一个本地推理运行器（如 llama.cpp 的 llama-cli），不会下载任何东西。</div>
               <label class="small dim">运行器命令 <span class="dim">（占位符：{model} {prompt} {input} {max_tokens} {ctx} {threads}）</span></label>
               <input id="mdlRunCmd" class="mdlinput" spellcheck="false" placeholder='llama-cli -m "{model}" -p "{prompt}" -n {max_tokens} -c {ctx} -t {threads}'>
               <div class="mdlrunopts">
@@ -635,7 +725,7 @@
               <label class="small dim">提示词 / 对话</label>
               <textarea id="mdlRunPrompt" rows="4" class="mdlinput" spellcheck="false">你好，请用一句话介绍你自己。</textarea>
               <div class="row" style="gap:8px;align-items:center;margin-top:8px;">
-                <button id="btnMdlRun" class="ghost small">运行</button>
+                <button id="btnMdlRun" class="primary small">运行</button>
                 <span id="mdlRunInfo" class="dim small"></span>
               </div>
               <pre id="mdlRunOut" class="mdlrunout"></pre>
@@ -674,20 +764,20 @@
         <span id="agBrain" class="chip gray">未配置</span>
         <span id="agBrainText" class="dim small"></span>
       </div>
-      <div class="row">
+      <div class="row aghead-actions">
         <button id="btnAgPopout" class="ghost small" title="弹出独立的分析助手原生小窗，给其他窗口实时联动使用">↗ 独立小窗</button>
         <button id="btnAgDockClose" class="ghost small hidden" title="收起右侧伴随抽屉（Ctrl+J）">收起侧栏</button>
         <button id="btnAgSettings" class="ghost small">大脑设置</button>
-        <select id="agScope" class="ghost small" title="选择助手快速剖析纳入的文件范围">
+        <select id="agScope" class="small" title="选择助手快速剖析纳入的文件范围">
           <option value="current_target">范围：当前目标</option>
           <option value="current_workspace">范围：当前工作区</option>
           <option value="project">范围：项目邻近文件（有限同级）</option>
         </select>
         <button id="btnAgContext" class="ghost small" title="预览助手将纳入的文件，不会递归读取整个磁盘">预览范围</button>
         <button id="btnAgQuick" class="ghost small" title="不调用大模型，直接跑内置剖析流程">快速剖析</button>
-        <button id="btnAgExport" class="ghost small" title="把当前对话导出为 Markdown 到 data/reports">导出对话</button>
-        <button id="btnAgClearSessions" class="ghost small" title="删除 data/agent_sessions 下自动保存的历史对话记录（含工具结果，可能带样本敏感字符串）">清除历史记录</button>
-        <button id="btnAgReset" class="ghost small">清空对话</button>
+        <button id="btnAgExport" class="ghost small" title="把当前对话导出为 Markdown 到 data/reports">导出</button>
+        <button id="btnAgClearSessions" class="ghost small" title="删除 data/agent_sessions 下自动保存的历史对话记录（含工具结果，可能带样本敏感字符串）">清历史</button>
+        <button id="btnAgReset" class="ghost small">清空</button>
       </div>
     </div>
     <div class="agmain">
@@ -708,7 +798,7 @@
             <span id="agContextHint" class="dim small"></span>
             <span class="grow"></span>
             <button id="btnAgStop" class="ghost danger small hidden">停止</button>
-            <button id="btnAgSend">发送</button>
+            <button id="btnAgSend" class="primary">发送</button>
           </div>
         </div>
       </div>
@@ -738,10 +828,12 @@
     </div>
   </section>
 </main>
+</div>
 
 <footer id="statusbar">
   <span id="statusMsg">就绪</span>
   <span id="statusRight"></span>
+  <span id="wsHint" class="dim small"></span>
   <span class="grow"></span>
   <button id="resourceChip" class="ghost small" title="查看本地进程占用；点击只清理空闲缓存，不关闭当前会话">资源：读取中…</button>
   <button id="taskChip" class="ghost small" title="查看分析任务生命周期状态">任务：读取中…</button>
@@ -762,12 +854,17 @@
   <div class="modalbox">
     <div class="modalhead"><span>设置</span><button class="ghost close" data-close="settingsModal">×</button></div>
     <div class="modalbody">
+      <label>界面主题 <span class="dim small">（即时生效，自动同步到独立小窗）</span></label>
+      <select id="setTheme">
+        <option value="light">浅色（纯白中性工作台）</option>
+        <option value="dark">深色（石墨纯黑工作台）</option>
+      </select>
       <label>GDB 命令 <span class="dim small">（MinGW gdb 用于本机 PE；ELF/pwn 可指向 Linux gdb 或改用远程目标）</span></label>
       <input id="setGdb" spellcheck="false">
       <label>默认远程目标 <span class="dim small">主机:端口，可空；填写后每次“加载”自动连接 gdbserver</span></label>
       <input id="setRemote" spellcheck="false">
       <div class="hint" id="idaHint">Ghidra 引擎：检查中…</div>
-      <div class="modalfoot"><button id="btnSaveSettings">保存</button></div>
+      <div class="modalfoot"><button id="btnSaveSettings" class="primary">保存</button></div>
     </div>
   </div>
 </div>
@@ -781,7 +878,7 @@
       <div id="browseList" class="browse-list"></div>
       <div class="modalfoot">
         <input id="browseSelected" spellcheck="false" class="grow" placeholder="选中的文件">
-        <button id="btnBrowseOpen">打开</button>
+        <button id="btnBrowseOpen" class="primary">打开</button>
       </div>
     </div>
   </div>
@@ -814,7 +911,7 @@
       <textarea id="projNotes" class="projnotes" spellcheck="false" placeholder="板子型号、串口波特率、测试点、固件版本…"></textarea>
       <div class="modalfoot">
         <button id="btnProjApply" class="ghost">应用</button>
-        <button id="btnProjSave">保存</button>
+        <button id="btnProjSave" class="primary">保存</button>
         <span id="projStatus" class="dim small grow"></span>
       </div>
     </div>
@@ -845,7 +942,7 @@
         <span id="mdlEditMsg" class="small"></span>
         <span class="grow"></span>
         <button id="btnMdlEditCancel" class="ghost">取消</button>
-        <button id="btnMdlEditSave">保存并自检</button>
+        <button id="btnMdlEditSave" class="primary">保存并自检</button>
       </div>
     </div>
   </div>
@@ -891,7 +988,6 @@
       <label>后端</label>
       <select id="agProvider">
         <option value="openai">OpenAI 兼容接口（推荐：DeepSeek / 通义 / Kimi / 本地 vLLM）</option>
-        <option value="local">本地内置小模型（llama.cpp · Qwen2.5-0.5B · 约 0.5GB）</option>
         <option value="cli">命令行大脑（Codex / Claude Code）</option>
         <option value="mock">模拟后端（测试用）</option>
       </select>
@@ -918,14 +1014,6 @@
         </div>
         <div class="hint" id="agKeyHelp"></div>
       </div>
-      <div class="agset hidden" id="agLocalFields">
-        <div class="hint" id="agLocalState">本地模型未下载。</div>
-        <div class="row">
-          <button id="btnAgLocalPrep" class="ghost small" type="button">下载并启动（约 0.5GB）</button>
-          <button id="btnAgLocalStop" class="ghost small hidden" type="button">停止本地模型</button>
-        </div>
-        <div class="hint">本地模型 Qwen2.5-0.5B-Instruct（Q4_K_M）+ llama.cpp：纯 CPU 推理、全程离线，常驻内存约 0.7GB。小模型只适合简单问答与短片段解释；复杂分析建议切回云端 API。</div>
-      </div>
       <div class="agset hidden" id="agCliFields">
         <label>命令行 <span class="dim small">（提示词经 stdin 传入，输出须为约定的 JSON 协议）</span></label>
         <input id="agCliCmd" spellcheck="false" placeholder="codex exec --skip-git-repo-check -s read-only --ephemeral -">
@@ -942,7 +1030,7 @@
         <button id="btnAgTest" class="ghost">测试连接</button>
         <span id="agTestMsg" class="small"></span>
         <span class="grow"></span>
-        <button id="btnAgSave">保存</button>
+        <button id="btnAgSave" class="primary">保存</button>
       </div>
     </div>
   </div>
@@ -960,7 +1048,7 @@
       <div class="row">
         <input id="hwmapPath" class="grow" spellcheck="false" placeholder="设备树 / SVD 路径（.dtb / .dts / .dtsi / .svd / .itb / resource.img）">
         <button id="btnHwmapBrowse" class="ghost small" type="button">浏览</button>
-        <button id="btnHwmapLoad" class="small" type="button">加载并注入</button>
+        <button id="btnHwmapLoad" class="primary small" type="button">加载并注入</button>
         <button id="btnHwmapApply" class="ghost small hidden" type="button" title="将当前设备树/SVD 外设结构体与符号重新注入已打开的 Ghidra 静态目标">注入反编译</button>
         <button id="btnHwmapClose" class="ghost small danger hidden" type="button">卸载</button>
       </div>

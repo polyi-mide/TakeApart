@@ -40,7 +40,11 @@ In the hardware workspace, select **全链路分析** (Full-chain analysis) to t
 | Filesystems and flash | ext4, SquashFS (including Zstd), CramFS, JFFS2 log replay, UBI volume reconstruction, UBIFS extraction |
 | Hardware description | Device trees (DTB / DTS / DTSI), CMSIS-SVD peripheral maps |
 
-Offline extraction of raw UBIFS images encrypted with the default fscrypt v2 policy (AES-256-XTS / CBC-CTS) requires a matching 64-byte binary master key. Specify the key file through the local CLI only. TakeApart neither sends the key over HTTP nor saves it in settings. Plaintext remains in the `fw/` subdirectory of TakeApart's application-data root after exit. See [CLI usage and plaintext retention](docs/security.md#firmware-decryption-and-plaintext).
+Offline extraction of raw UBIFS images encrypted with the default fscrypt v2 policy (AES-256-XTS / CBC-CTS) requires a matching 64-byte binary master key. Specify the key file through the local CLI only. TakeApart neither sends the key over HTTP nor saves it in settings. A normal application shutdown removes the `fw/` output under the application-data root, and the CLI removes firmware output when it exits. Use `--keep` or set `TAKEAPART_KEEP_FW_OUTPUTS=1` only when an explicit export is required. Forced termination, power loss and filesystem snapshots may still leave residual bytes. See [CLI usage and plaintext retention](docs/security.md#firmware-decryption-and-plaintext).
+
+```powershell
+.\vendor\python\python.exe -m takeapart.ubifs_keys "D:\work\root.ubifs" --key-file "D:\keys\master.bin"
+```
 
 | Firmware scan | Model inspector |
 | --- | --- |
@@ -66,6 +70,8 @@ TakeApart’s bounded reverse core turns static results into function evidence g
 - **Keep long sessions observable.** The status bar shows the main and child-process working set. The assistant has a total request deadline and cooperative stop, while the resource button clears idle caches without closing an active session.
 - **Keep context reviewable.** Quick overview can use the current target, current workspace or project directory. It previews the file list and sizes first, and limits project discovery to a small set of sibling files instead of recursively scanning the disk.
 - **Reuse reverse workflows.** The assistant includes `reverse_skill_plan`, which turns binary triage, CFG/value flow, call graphs, firmware, dynamic debugging and hardware bridges into bounded offline tool steps without loading external prompt packs.
+- **Keep assistant backends explicit.** The embedded 0.5B assistant and downloader are retired. Assistant conversations use a user-configured OpenAI-compatible endpoint, a controlled CLI or the test mock backend. Model-file auditing and the separate bounded one-shot `llama.cpp` CLI runner remain available.
+- **Protect outbound context by default.** Remote models receive evidence summaries, addresses/offsets and confidence by default. Full strings and decompiler text require a second confirmation in assistant settings. Ollama and LM Studio are user-configured local OpenAI-compatible endpoints. TakeApart does not download or start an embedded model for them.
 
 <details>
 <summary>See the assistant’s quick overview</summary>

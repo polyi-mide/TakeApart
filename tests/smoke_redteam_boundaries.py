@@ -6,7 +6,6 @@ import json
 import subprocess
 import sys
 import tempfile
-import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from fastapi import HTTPException
-from takeapart import agent, evidence_graph, gdb_engine, local_llm, modelfmt, server, svd_dtb
+from takeapart import agent, evidence_graph, gdb_engine, modelfmt, server, svd_dtb
 
 
 def main():
@@ -102,18 +101,8 @@ def main():
     finally:
         server.mcp = old_mcp
 
-    print("[4] ZIP central-directory and model output bounds")
+    print("[4] Model output bounds")
     with tempfile.TemporaryDirectory() as td:
-        zpath = Path(td) / "many.zip"
-        with zipfile.ZipFile(zpath, "w") as z:
-            for i in range(3):
-                z.writestr(f"{i}.bin", b"x")
-        try:
-            local_llm._preflight_zip(zpath, 2)
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("ZIP member cap was bypassed")
         pkl = Path(td) / "events.pkl"
         # Repeated NEWOBJ operations exercise the event-list cap without executing pickle.
         pkl.write_bytes(b"cfoo\nBar\nq\x00)\x81" * 700)

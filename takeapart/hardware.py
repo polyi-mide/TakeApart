@@ -1297,8 +1297,23 @@ class HardwareEngine:
                 })
         return views
 
+    @staticmethod
+    def _pcb_cache_key(pcb_path):
+        """Canonicalize PCB paths before using them as cache keys.
+
+        Project files often refer to the same PCB through a relative path,
+        an absolute path, or a case-only spelling on Windows.  Treating each
+        spelling as a separate cache entry needlessly retains duplicate board
+        models and SVGs.  Resolution is non-strict so a helpful parse error
+        is still produced for a missing file by the caller.
+        """
+        try:
+            return str(Path(pcb_path).expanduser().resolve())
+        except (OSError, RuntimeError, ValueError):
+            return os.path.normcase(os.path.abspath(os.fspath(pcb_path)))
+
     def _load_cached_pcb(self, pcb_path):
-        key = str(pcb_path)
+        key = self._pcb_cache_key(pcb_path)
         if key in self._pcb_cache:
             return self._pcb_cache[key]
         if key.lower().endswith(".kicad_pcb"):
@@ -1327,7 +1342,7 @@ class HardwareEngine:
     def _load_pcb_locate_index(self, pcb_path):
         """轻量提取 PCB 元件与焊盘坐标（跳过 Tracks6/Polygons6/Regions6 及几十 MB 的整板 SVG 渲染），
         专供原理图 ↔ PCB 交叉探针毫秒级低内存查询。"""
-        key = str(pcb_path)
+        key = self._pcb_cache_key(pcb_path)
         if key in self._pcb_cache:
             full_m, _ = self._pcb_cache[key]
             return {"components": full_m.get("components") or [], "pads": full_m.get("pads") or []}

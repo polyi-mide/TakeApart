@@ -266,9 +266,9 @@
 
     box.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="${maxW}" height="${totalH}" viewBox="0 0 ${maxW} ${totalH}">
       <defs>
-        <marker id="cfgArrow-taken" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#5cc98a"/></marker>
-        <marker id="cfgArrow-fall" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#ff7b72"/></marker>
-        <marker id="cfgArrow-jmp" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#5da8e8"/></marker>
+        <marker id="cfgArrow-taken" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" style="fill:var(--cfg-edge-taken)"/></marker>
+        <marker id="cfgArrow-fall" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" style="fill:var(--cfg-edge-fall)"/></marker>
+        <marker id="cfgArrow-jmp" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" style="fill:var(--cfg-edge-jmp)"/></marker>
       </defs>
       ${edgesSvg.join("")}
       ${nodesSvg.join("")}
@@ -752,6 +752,36 @@
   /* -------------------- 5. 双独立小窗架构 & 跨窗口实时同步 -------------------- */
   let remoteCtx = {};
   let lastCmdSeq = 0;
+  const browserPopups = { agent: null, model: null };
+  let browserPopupWatch = 0;
+
+  function popupIsClosed(win) {
+    if (!win) return true;
+    try { return !!win.closed; } catch (_) { return true; }
+  }
+
+  function forgetBrowserPopup(kind) {
+    browserPopups[kind] = null;
+    if (!browserPopups.agent && !browserPopups.model && browserPopupWatch) {
+      clearInterval(browserPopupWatch);
+      browserPopupWatch = 0;
+    }
+  }
+
+  function watchBrowserPopups() {
+    if (browserPopupWatch) return;
+    browserPopupWatch = setInterval(() => {
+      for (const kind of ["agent", "model"]) {
+        const win = browserPopups[kind];
+        if (win && popupIsClosed(win)) forgetBrowserPopup(kind);
+      }
+    }, 500);
+  }
+
+  function rememberBrowserPopup(kind, win) {
+    browserPopups[kind] = win;
+    watchBrowserPopups();
+  }
 
   window.taRemoteCtxText = function () {
     const c = remoteCtx || {};
@@ -857,6 +887,12 @@
       } catch (e) { /* 回退到浏览器弹窗 */ }
     }
     // 2) 浏览器模式：window.open 独立子窗口
+    const current = browserPopups[kind];
+    if (current && !popupIsClosed(current)) {
+      try { current.focus(); } catch (_) { /* focus is best effort */ }
+      return;
+    }
+    if (current) forgetBrowserPopup(kind);
     const qs = new URLSearchParams({ popup: kind });
     if (API_TOKEN) qs.set("token", API_TOKEN);
     if (targetPath) qs.set("path", targetPath);
@@ -865,6 +901,7 @@
       : "width=960,height=720,resizable=yes,scrollbars=yes";
     const w = window.open(`/?${qs.toString()}`, `takeapart_${kind}`, feat);
     if (w) {
+      rememberBrowserPopup(kind, w);
       if (kind === "agent") toggleAgentDock(false);
       if (kind === "model") toggleModelFloat(false);
       toast(`已在独立小窗打开${kind === "agent" ? "分析助手" : "模型分析"}`, "ok", 2400);
@@ -964,6 +1001,10 @@
 
     window.addEventListener("pagehide", () => {
       clearInterval(syncTimer);
+      if (browserPopupWatch) {
+        clearInterval(browserPopupWatch);
+        browserPopupWatch = 0;
+      }
     });
 
     // 顶部与面板小窗按钮
@@ -1137,6 +1178,20 @@
 
     // 全局快捷键：Ctrl+J 呼出/收起右侧分析助手小窗；Alt+← / Alt+→ 静态浏览历史后退/前进
     document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !POPUP_MODE) {
+        // Match desktop IDE overlay behavior: Escape dismisses the most
+        // prominent floating tool before it reaches the active workspace.
+        if (document.body.classList.contains("model-floating")) {
+          e.preventDefault();
+          toggleModelFloat(false);
+          return;
+        }
+        if (document.body.classList.contains("agent-docked")) {
+          e.preventDefault();
+          toggleAgentDock(false);
+          return;
+        }
+      }
       if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "j") {
         e.preventDefault();
         toggleAgentDock();

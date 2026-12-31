@@ -676,28 +676,48 @@ _RE_DEFINE = re.compile(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\s+([^\n]+)$"
 _RE_CPP_DIRECTIVE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef|elif|else|endif|define|undef|pragma|error|warning|line)\b")
 
 
-def _find_include(cur_file: Path, rel: str, root_dirs: list[Path]) -> Path | None:
+def _include_candidates(cur_file: Path, rel: str, root_dirs: list[Path]) -> list[Path]:
+    """Return bounded, deterministic include candidates.
+
+    Zephyr SDK bundles are often flattened for sharing a small DTS fixture.  In
+    that layout ``#include <vendor/family/chip.dtsi>`` still refers to the
+    sibling ``chip.dtsi``.  Keep the exact include paths first, then try the
+    basename in the including directory and each known root.  The helper is
+    shared by the resolver and diagnostics so a missing include reports the
+    paths that were actually considered.
+    """
     rel_clean = rel.replace("\\", "/")
     if not rel_clean or rel_clean.startswith("/") or ":" in rel_clean:
-        return None
-    cands = [cur_file.parent / rel_clean]
+        return []
+    cands: list[Path] = [cur_file.parent / rel_clean]
     for rd in root_dirs:
         cands.append(rd / rel_clean)
         cands.append(rd / "include" / rel_clean)
+    # Flattened bundles may omit one or more vendor include directories.  The
+    # basename fallback is deliberately after exact paths, so a real SDK file
+    # always wins over a same-name fixture copy.
+    basename = Path(rel_clean).name
+    if basename and basename != rel_clean:
+        cands.append(cur_file.parent / basename)
+        for rd in root_dirs:
+            cands.append(rd / basename)
+    unique: list[Path] = []
+    seen: set[str] = set()
     for c in cands:
+        key = str(c).lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(c)
+    return unique
+
+
+def _find_include(cur_file: Path, rel: str, root_dirs: list[Path]) -> Path | None:
+    for c in _include_candidates(cur_file, rel, root_dirs):
         try:
             if c.is_file():
                 return c.resolve()
         except (OSError, RuntimeError):
             continue
-    # Flattened bundles may omit vendor include directories.
-    if "/" in rel_clean and ".." not in rel_clean.split("/") and rel_clean.lower().endswith(".dtsi"):
-        try:
-            local = (cur_file.parent / Path(rel_clean).name).resolve()
-            if local.parent == cur_file.parent.resolve() and local.is_file():
-                return local
-        except (OSError, RuntimeError):
-            pass
     return None
 
 
@@ -748,8 +768,11 @@ def _load_dts_bundle(entry_path: Path) -> tuple[str, dict[str, int], list[str], 
                     sub = _read_one(inc_file, depth + 1)
                     if not inc_file.name.lower().endswith(".h"):
                         out_lines.append(sub)
-                elif inc_rel not in missing_includes:
-                    missing_includes.append(inc_rel)
+                elif not any(m == inc_rel or m.startswith(inc_rel + " [") for m in missing_includes):
+                    candidates = _include_candidates(fpath, inc_rel, root_dirs)
+                    tried = "; ".join(str(c) for c in candidates[:8])
+                    missing_includes.append(
+                        f"{inc_rel} [尝试路径：{tried}]" if tried else inc_rel)
                 continue
             if _RE_CPP_DIRECTIVE.match(line):
                 continue  # 跳过 #ifdef / #endif / #define 等预处理指令（保留 #address-cells / #size-cells 等设备树属性！）
@@ -1305,6 +1328,7 @@ def _extract_dt_hwmap(root: _DTNode, aliases: dict[str, str], phandle_map: dict[
     )
 
     notes = list(extra_notes or [])
+    skipped_reg_nodes: list[str] = []
 
     def _walk_mmio(nd: _DTNode, mmio_valid: bool, addr_mapper):
         # IEEE 1275 / Devicetree 规范：当前节点 nd 的 #address-cells / #size-cells 定义其直接子节点 ch 的 reg 格式
@@ -1314,24 +1338,36 @@ def _extract_dt_hwmap(root: _DTNode, aliases: dict[str, str], phandle_map: dict[
             my_ac = 2
         if my_sc is None:
             my_sc = 1
-        # Infer only for source fragments with consistent unit addresses.
+        # Infer a 32-bit source fragment when the parent omits cells.  Linux
+        # DTBs normally provide these properties, while standalone Zephyr
+        # ``.dtsi`` files commonly rely on the implicit 1-cell convention.
+        # Use a majority of valid unit-address/reg pairs instead of rejecting
+        # the whole parent because one overlay child has an unusual reg form.
         if kind == "dts" and "#address-cells" not in nd.props and my_sc == 1:
+            considered = 0
+            good = 0
             for child in nd.children.values():
                 if "reg" not in child.props:
                     continue
                 pair = _prop_cells(child.props["reg"])
                 unit = child.name.partition("@")[2]
-                if (len(pair) < 2 or (len(pair) % 2) != 0
-                        or not all(pair[k] > 0 for k in range(1, len(pair), 2))
-                        or not re.fullmatch(r"[0-9a-fA-F]{1,8}", unit)
-                        or int(unit, 16) != pair[0]
-                        or (len(pair) > 2 and pair[0] == 0)):
-                    break
-            else:
-                if any("reg" in child.props for child in nd.children.values()):
-                    my_ac = 1
-                    if len(notes) < 32:
-                        notes.append(f"{nd.path or '/'} 缺少 #address-cells，按 reg 与单元地址推断为 1")
+                if not pair:
+                    continue
+                considered += 1
+                unit_ok = bool(re.fullmatch(r"[0-9a-fA-F]{1,8}", unit))
+                pair_ok = (len(pair) >= 2 and len(pair) % 2 == 0
+                           and all(pair[k] > 0 for k in range(1, len(pair), 2)))
+                if unit_ok and pair_ok and int(unit, 16) == pair[0]:
+                    good += 1
+                elif len(pair) == 2 and pair[0] <= 0xFFFFFFFF and pair[1] > 0:
+                    # A nameless/overlay node may not carry a unit address, but
+                    # a two-cell <address size> record is still unambiguously
+                    # 32-bit for this source-fragment fallback.
+                    good += 1
+            if considered and good * 2 >= considered:
+                my_ac = 1
+                if len(notes) < 32:
+                    notes.append(f"{nd.path or '/'} 缺少 #address-cells，按 {good}/{considered} 个 reg 记录推断为 1-cell")
 
         for ch in nd.children.values():
             base_nm = ch.name.split("@", 1)[0].lower()
@@ -1422,6 +1458,10 @@ def _extract_dt_hwmap(root: _DTNode, aliases: dict[str, str], phandle_map: dict[
                   and base_nm.startswith(_ORPHAN_PERIPH_PREFIXES)):
                 # 单文件 .dts 覆盖片段里的 &uart2 / &i2c3 等节点（底层 .dtsi 未同目录提供）：保留启停、引脚与从设备信息
                 is_orphan_overlay = True
+
+            if mmio_valid and rcells and "@" in ch.name and phys_base is None:
+                if len(skipped_reg_nodes) < 8:
+                    skipped_reg_nodes.append(ch.path or ch.name)
 
             if (phys_base is not None or is_orphan_overlay) and len(peripherals) < MAX_PERIPHERALS:
                 cat = _classify_node(ch.name, c_compat)
@@ -1578,6 +1618,10 @@ def _extract_dt_hwmap(root: _DTNode, aliases: dict[str, str], phandle_map: dict[
     _walk_mmio(root, True, lambda a: a)
     _walk_mmio = None
     _extract_subbus_children = None
+    if skipped_reg_nodes and len(notes) < 32:
+        suffix = "、".join(skipped_reg_nodes)
+        extra = "" if len(skipped_reg_nodes) < 8 else " …"
+        notes.append(f"{len(skipped_reg_nodes)} 个含 reg 的节点未能按当前 cell/ranges 解析：{suffix}{extra}；请补充父节点 #address-cells/#size-cells 或完整 include")
 
     # 若 chosen.stdout-path 未显式指定，自动结合 Rockchip fiq-debugger 或 bootargs earlycon/console 关联并激活真实调试串口
     if not stdout_resolved_info:
@@ -1994,8 +2038,9 @@ def load_hw_map(path: str, offset: int = 0) -> dict:
             if includes:
                 notes.append(f"已自动展开 {len(includes)} 个本地 #include 文件：{', '.join(includes[:8])}"
                              + (" …" if len(includes) > 8 else ""))
-            miss_dtsi = [m for m in missing if m.lower().endswith((".dtsi", ".dts"))]
-            miss_hdr = [m for m in missing if not m.lower().endswith((".dtsi", ".dts"))]
+            miss_names = [(m, m.split(" [", 1)[0].strip()) for m in missing]
+            miss_dtsi = [m for m, name in miss_names if name.lower().endswith((".dtsi", ".dts"))]
+            miss_hdr = [m for m, name in miss_names if not name.lower().endswith((".dtsi", ".dts"))]
             if miss_dtsi:
                 notes.append(f"源码有 {len(miss_dtsi)} 个底层 .dtsi 未在本地目录找到（{', '.join(miss_dtsi[:4])}）；如需完整 SoC 基址可放在同目录或直接加载 .dtb")
             elif miss_hdr:
@@ -2135,7 +2180,16 @@ def board_pins_for_hwmap(hwmap: dict | None, hw_model: dict | None) -> dict[str,
 
 
 def correlate_svd_dt(first, second):
-    """Compare an SVD and a device tree (.dtb/.dts/.dtsi) by physical base address, without merging injection data."""
+    """Compare an SVD and a device tree by physical base address.
+
+    The comparison is deliberately read-only.  Besides the base-address rows
+    kept by the original API, return chip identity evidence so callers can
+    distinguish a real same-board match from two unrelated maps that happen
+    to share one common peripheral address.  A DTS often carries only a
+    filename or a generic family name, therefore ``chip_status`` can be
+    ``unknown`` or ``family_match`` without rejecting otherwise useful
+    address evidence.
+    """
     if not first or not second:
         return None
     svd, dt = (first, second) if first.get("kind") == "svd" else (second, first)
@@ -2163,11 +2217,74 @@ def correlate_svd_dt(first, second):
         items.append({"base": base, "base_hex": f"0x{base:08x}", "dt": node["name"],
                       "svd": by_base[base][:8], "aliases": len(by_base[base]),
                       "status": node.get("status")})
+    def identity_tokens(data):
+        """Extract stable lower-case chip tokens from map metadata and path.
+
+        Device-tree source frequently has no ``compatible`` property when a
+        vendor include is absent.  The basename is still useful evidence, so
+        include it while filtering generic words such as ``device`` and
+        ``system``.  Keep several tokens because a map can name both a family
+        (``stm32f0``) and a concrete part (``stm32f072``).
+        """
+        fields = [data.get("title"), data.get("model"), data.get("name"), data.get("path")]
+        fields.extend(data.get("compatible") or [])
+        blob = " ".join(str(v or "") for v in fields).lower()
+        blob = re.sub(r"[^a-z0-9]+", " ", blob)
+        tokens = []
+        for token in re.findall(r"[a-z]{2,}[a-z0-9]*\d+[a-z0-9]*", blob):
+            if token in {"device", "system", "generic", "unknown", "target"}:
+                continue
+            if token not in tokens:
+                tokens.append(token)
+            # CMSIS-SVD commonly writes a wildcard part suffix (for example
+            # STM32F072x) while a DTS basename uses the concrete family name.
+            # Keep the raw token for evidence and add its stable base form for
+            # exact matching.
+            base = re.sub(r"x+$", "", token)
+            if base and base != token and base not in tokens:
+                tokens.append(base)
+        return tokens[:16]
+
+    svd_tokens = identity_tokens(svd)
+    dt_tokens = identity_tokens(dt)
+    exact = sorted(set(svd_tokens) & set(dt_tokens))
+    family = []
+    for left in svd_tokens:
+        for right in dt_tokens:
+            if left == right or min(len(left), len(right)) < 5:
+                continue
+            if left.startswith(right) or right.startswith(left):
+                family.append((left, right))
+    if exact:
+        chip_status = "match"
+        chip_message = "SVD 与设备树芯片标识一致"
+    elif family:
+        chip_status = "family_match"
+        chip_message = "SVD 与设备树属于同一芯片家族，但具体型号标识不同"
+    elif svd_tokens and dt_tokens:
+        chip_status = "mismatch"
+        chip_message = "SVD 与设备树芯片标识不一致，可能不是同一块板"
+    else:
+        chip_status = "unknown"
+        chip_message = "缺少足够芯片标识，无法确认是否为同一块板"
+
+    unmatched_svd = []
+    dt_bases = {p.get("base") for p in dt_periphs if isinstance(p, dict)}
+    for periph in svd_periphs:
+        base = periph.get("base") if isinstance(periph, dict) else None
+        if isinstance(base, int) and base not in dt_bases and len(unmatched_svd) < 32:
+            unmatched_svd.append({
+                "name": periph.get("name") or "",
+                "base": base,
+                "base_hex": f"0x{base:08x}",
+            })
+
     return {"svd": svd.get("name"), "dt": dt.get("name"), "items": items,
-            "unmatched_dt": unmatched_dt,
+            "unmatched_dt": unmatched_dt, "unmatched_svd": unmatched_svd,
             "matched": len(items), "dt_total": len(dt_periphs),
-            "svd_total": len(svd_periphs),
-            "notes": list(dt.get("notes") or [])}
+            "svd_total": len(svd_periphs), "chip_status": chip_status,
+            "chip_message": chip_message, "svd_tokens": svd_tokens,
+            "dt_tokens": dt_tokens, "notes": list(dt.get("notes") or [])}
 
 
 def correlate_with_board(hwmap: dict | None, hw_model: dict | None, hw_debug: dict | None = None) -> dict:

@@ -9,14 +9,14 @@ This roadmap follows the real reverse-engineering workflow. The priorities are a
 - ext, SquashFS, UBI and JFFS2 extraction use bounded read windows. tar and ZIP extraction enforce central-directory, compression-ratio, output, path and deadline limits and use atomic temporary files.
 - Rootfs correlation scans cap visited files, bytes and wall time, and report truncation and stop reasons.
 - The local resource panel reports the process tree working set and releases idle caches without closing an active static, debug or hardware session.
-- The assistant applies request deadlines, endpoint checks, redaction and bounded context. The assistant still supports a local Ollama OpenAI-compatible endpoint. The separate model-test runner accepts only one-shot local llama.cpp CLI runners and rejects llama-server, Ollama, network and plugin options.
+- The assistant applies request deadlines, endpoint checks, redaction and bounded context. The embedded 0.5B assistant is retired. The separate model-test runner accepts only one-shot local llama.cpp CLI runners and rejects llama-server, Ollama, network and plugin options.
 - Non-upload API bodies are capped at 64 MiB by default, with lower assistant/model-edit limits and a 128 MiB cumulative in-flight body budget. Heavy tasks fail fast with HTTP 429 when their single-task gate is busy.
 - Uploads use 16 GiB per-file and 16.5 GiB shared staging budgets with streaming, `.part` files and atomic replacement.
 - Model metadata rendering is cancellable and chunked. `.rkllm` extension-only recognition remains explicitly low confidence.
 - CI and offline smoke tests cover documentation, model formats, resources, assistant transport, hardware limits, red-team input boundaries and firmware ordering.
 - Non-upload API bodies have a 64 MiB default chunked limit and a 128 MiB process-wide in-flight buffer budget. Assistant, model-edit, firmware and model heavy routes fail fast with 429 when their budget or single-task gate is busy.
 - The direct debug-expression route reuses the assistant side-effect check for assignments, increments, decrements, function calls and function-pointer calls. Batch execution only parallelizes low-peak read-only tools, keeping deep firmware, model and full-chain work serial.
-- MCP services allow at most four concurrent calls and 8 MiB JSON-RPC lines. Environment overrides for model or llama.cpp downloads require HTTPS, the default port and an approved host, with every redirect checked again.
+- MCP services allow at most four concurrent calls and 8 MiB JSON-RPC lines. The model-test runner has no downloader. Its CLI input, output and temporary directory remain bounded.
 - The P0 evidence graph now has a bounded RKFW/RKAF/FIT partition index with names, source offsets and lengths. It does not copy a whole update image.
 - Source-checkout runtime data defaults to `%LOCALAPPDATA%\\TakeApart\\data` on Windows. Portable bundles keep their bundled `data\\`, and an absolute `TAKEAPART_DATA_DIR` override is supported. Firmware extraction, Ghidra projects, assistant sessions and desktop logs use the same boundary.
 - Evidence graph nodes and edges now use the fixed provenance vocabulary `observed`, `provider`, `inferred` and `unknown`. A bounded graph-diff helper reports additions, removals, field changes, summary counts and truncation without reading source files.
@@ -33,7 +33,7 @@ This roadmap follows the real reverse-engineering workflow. The priorities are a
 - The offline red-team mutation harness records elapsed time, RSS, rejection reasons, archive output boundaries and truncation for each synthetic mutation.
 - Full-chain runs atomically save bounded `session_*.json` manifests in application data with input identities, replay parameters, stage summaries, evidence-graph counts and errors. They are listed and loaded through `/api/pipeline/sessions`; `POST /api/pipeline/sessions/{id}/resume` revalidates input identities and performs a controlled full-pipeline rerun, requiring explicit approval when inputs changed.
 - `takeapart/extensions.py` provides a read-only extension contract and is exposed through `/api/extensions` with built-in `file_identity`, `chip_hint`, `probe_recommendation` and `report_summary` adapters. An extension receives only a file below an explicit allowed root, bounded reads and a bounded evidence sink. It gets no arbitrary file handle, write path or dynamic import entry. Extension integration smoke covers traversal, missing files, sensitive configuration paths and output budgets.
-- `/api/tasks` aggregates bounded lifecycle state for static analysis, GDB, hardware probes, MCP, the local model, the full pipeline and extensions, with stable IDs for external subsystems.
+- `/api/tasks` aggregates bounded lifecycle state for static analysis, GDB, hardware probes, MCP, the full pipeline and extensions, with stable IDs for external subsystems. The retired embedded 0.5B assistant is no longer started or downloaded. Model-file auditing remains available.
 - Read-only ext4 extraction handles bigalloc extent address conversion and bounded inline_data. Encrypted ext4 files are skipped with an explicit reason when no key is supplied, rather than emitting fabricated plaintext.
 
 ## Implemented locally and validation limits
@@ -54,7 +54,7 @@ Assistant answers should continue to include paths, designators, device-tree nod
 
 ### P1 Runtime reliability
 
-`lifecycle.TaskRegistry`, `/api/tasks` and the frontend task status chip now provide bounded state, progress and error records for static analysis, GDB, probes, MCP, the local model, the pipeline and extensions. CI covers task state, provider boundaries and probe recommendations. Real-tool startup and cleanup still require the corresponding environment.
+`lifecycle.TaskRegistry`, `/api/tasks` and the frontend task status chip now provide bounded state, progress and error records for static analysis, GDB, probes, MCP, the pipeline and extensions. The embedded 0.5B assistant is retired while model-file auditing remains available. CI covers task state, provider boundaries and probe recommendations. Real-tool startup and cleanup still require the corresponding environment.
 
 ### P2 Extension interfaces
 

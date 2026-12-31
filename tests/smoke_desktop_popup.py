@@ -25,6 +25,7 @@ class _FakeNative:
     def __init__(self):
         self.invoke_called = False
         self.begin_called = False
+        self.begin_count = 0
         self.webview = None
 
     def Invoke(self, _callback):
@@ -34,6 +35,7 @@ class _FakeNative:
 
     def BeginInvoke(self, callback):
         self.begin_called = True
+        self.begin_count += 1
         # The real WinForms method only queues this callback.  Execute it on a
         # short-lived worker here so disposal itself is still covered.
         threading.Thread(target=callback, daemon=True).start()
@@ -45,12 +47,25 @@ class _FakeWindow:
         self.destroy_called = False
         self.events = types.SimpleNamespace(loaded=_Signal(), closed=_Signal())
 
+    def restore(self):
+        pass
+
+    def show(self):
+        pass
+
+    def load_url(self, _url):
+        pass
+
     def destroy(self):
         self.destroy_called = True
         # pywebview's destroy uses a synchronous native Invoke.  If our
         # production code calls it directly from the closing event, this
         # sleep makes the regression obvious.
         time.sleep(3.0)
+
+
+class _UnhashableWindow:
+    __hash__ = None
 
 
 class _Signal:
@@ -118,6 +133,41 @@ def main():
             thread.join(0.5)
             assert not thread.is_alive(), "assistant closed handler blocked"
             assert "agent" not in api._children
+            child.events.closed.fire()
+            assert child.native.begin_count == 1, "duplicate closed event scheduled duplicate disposal"
+
+            # A close notification can race a second open request.  A child
+            # already claimed as closing must never be restored or reused.
+            api = desktop.DesktopApi("http://127.0.0.1:1", "test", set())
+            assert api.open_popup("agent")["ok"]
+            closing = api._children["agent"]
+            assert api._claim_closed(closing)
+            reopened = api.open_popup("agent")
+            assert reopened["ok"] and not reopened["reused"]
+            assert api._children["agent"] is not closing
+
+            # Concurrent open requests are serialized to one native child.
+            api = desktop.DesktopApi("http://127.0.0.1:1", "test", set())
+            results = []
+            threads = [threading.Thread(target=lambda: results.append(api.open_popup("model")))
+                       for _ in range(8)]
+            for worker in threads:
+                worker.start()
+            for worker in threads:
+                worker.join(0.5)
+            assert len(results) == 8 and sum(1 for row in results if not row["reused"]) == 1
+            assert len(api._children) == 1
+
+            # Backends with an unhashable wrapper use the bounded id fallback.
+            # It must suppress duplicate events without retaining every old id.
+            fallback_api = desktop.DesktopApi("http://127.0.0.1:1", "test", set())
+            first = _UnhashableWindow()
+            assert fallback_api._claim_closed(first)
+            assert not fallback_api._claim_closed(first)
+            fallback_windows = [_UnhashableWindow() for _ in range(300)]
+            for item in fallback_windows:
+                fallback_api._claim_closed(item)
+            assert len(fallback_api._closed_ids) <= 256
         print("DESKTOP POPUP CLOSE SMOKE: PASS x5")
     finally:
         if old_system is None:

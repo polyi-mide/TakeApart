@@ -1,6 +1,7 @@
 """TakeApart 桌面版入口：原生窗口（WebView2）承载界面，后台起本地服务。"""
 
 import ctypes
+from collections import deque
 import json
 import os
 import socket
@@ -9,6 +10,7 @@ import threading
 import time
 import traceback
 import urllib.request
+import weakref
 from ctypes import wintypes
 from pathlib import Path
 
@@ -387,14 +389,54 @@ class DesktopApi:
         self._token = token
         self._children = {}
         self._browser_pids = browser_pids
+        self._children_lock = threading.Lock()
+        self._popup_create_lock = threading.Lock()
+        self._closed_children = weakref.WeakSet()
+        self._closed_ids = set()
+        self._closed_id_order = deque()
+
+    def _claim_closed(self, child):
+        """Return True only for the first close notification for a child window."""
+        with self._children_lock:
+            try:
+                if child in self._closed_children:
+                    return False
+                self._closed_children.add(child)
+                return True
+            except TypeError:
+                # Keep the fallback for unusual pywebview backends whose Window
+                # wrapper does not support weak references.
+                key = id(child)
+                if key in self._closed_ids:
+                    return False
+                self._closed_ids.add(key)
+                self._closed_id_order.append(key)
+                while len(self._closed_id_order) > 256:
+                    self._closed_ids.discard(self._closed_id_order.popleft())
+                return True
 
     def open_popup(self, kind: str, target_path: str = ""):
-        import urllib.parse
-        import webview
         kind = str(kind or "").strip().lower()
         if kind not in ("agent", "model"):
             return {"ok": False, "error": "unsupported popup kind"}
-        existing = self._children.get(kind)
+        # Serialise the check/create window so two UI callbacks cannot both
+        # observe an empty slot and leave duplicate native children behind.
+        with self._popup_create_lock:
+            return self._open_popup_locked(kind, target_path)
+
+    def _open_popup_locked(self, kind: str, target_path: str = ""):
+        import urllib.parse
+        import webview
+        with self._children_lock:
+            existing = self._children.get(kind)
+            if existing is not None:
+                try:
+                    closed = existing in self._closed_children
+                except TypeError:
+                    closed = id(existing) in self._closed_ids
+                if closed and self._children.get(kind) is existing:
+                    self._children.pop(kind, None)
+                    existing = None
         if existing is not None:
             try:
                 if kind == "model" and target_path:
@@ -405,7 +447,9 @@ class DesktopApi:
                 _capture_webview_pid(existing, self._browser_pids)
                 return {"ok": True, "reused": True}
             except Exception:
-                self._children.pop(kind, None)
+                with self._children_lock:
+                    if self._children.get(kind) is existing:
+                        self._children.pop(kind, None)
         params = {"popup": kind, "token": self._token}
         if target_path:
             params["path"] = str(target_path)
@@ -416,16 +460,21 @@ class DesktopApi:
             title, w, h, min_sz = "TakeApart · 模型分析小窗", 960, 720, (680, 500)
         child = webview.create_window(
             title, url, width=w, height=h, min_size=min_sz,
-            text_select=True, zoomable=False, background_color="#0e1117",
+            text_select=True, zoomable=False, background_color="#f3f4f6",
             js_api=self,
         )
-        self._children[kind] = child
+        with self._children_lock:
+            self._children[kind] = child
 
         def _on_loaded(w_ref=child):
             _capture_webview_pid(w_ref, self._browser_pids)
 
         def _on_closed(k=kind, w_ref=child):
-            self._children.pop(k, None)
+            if not self._claim_closed(w_ref):
+                return
+            with self._children_lock:
+                if self._children.get(k) is w_ref:
+                    self._children.pop(k, None)
             # Do not capture the PID here. The closed callback is raised from
             # pywebview's event thread and CoreWebView2 access would require a
             # synchronous UI Invoke at exactly the point the window is closing.
@@ -436,9 +485,12 @@ class DesktopApi:
         return {"ok": True, "reused": False}
 
     def close_children(self):
-        items = list(self._children.values())
-        self._children.clear()
+        with self._children_lock:
+            items = list(self._children.values())
+            self._children.clear()
         for child in items:
+            if not self._claim_closed(child):
+                continue
             _capture_webview_pid(child, self._browser_pids)
             def _destroy(w_ref=child):
                 try:
@@ -477,7 +529,7 @@ def run_window(url, base_url="", token="", browser_pids=None):
             x=geo.get("x"), y=geo.get("y"),
             min_size=(1200, 760),
             text_select=True, zoomable=False,
-            background_color="#0e1117",
+            background_color="#f3f4f6",
             js_api=api_bridge,
         )
 

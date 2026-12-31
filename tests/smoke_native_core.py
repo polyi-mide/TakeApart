@@ -217,6 +217,25 @@ def main():
                                      name="bounded", arch="x86-64")
     assert huge["image"]["truncated"] is True
     assert huge["coverage"]["status"] == "partial"
+
+    # Native and provider discoveries must be compared explicitly.  The
+    # result is deterministic and keeps provider-only/native-only addresses
+    # visible instead of silently merging one graph over the other.
+    native_view = {"functions": [{"address": 0x1000}, {"address": 0x1100}]}
+    same = native_core.compare_with_provider(
+        native_view, {"functions": [{"ea": "0x1000"}, {"start": 0x1100}]})
+    assert same["status"] == "match" and same["complete"] is True
+    assert same["metrics"] == {"precision": 1.0, "recall": 1.0, "f1": 1.0, "union": 2}
+    different = native_core.compare_with_provider(
+        native_view, [{"ea": 0x1000}, {"ea": 0x1200}], provider_name="fixture")
+    assert different["status"] == "partial"
+    assert different["native_only"] == ["0x1100"]
+    assert different["provider_only"] == ["0x1200"]
+    assert different["metrics"]["precision"] == 0.5
+    capped = native_core.compare_with_provider(
+        {"functions": [{"address": index} for index in range(10)]},
+        [{"ea": index} for index in range(10)], max_items=4)
+    assert capped["truncated"] is True and capped["complete"] is False
     print("NATIVE CORE SMOKE: PASS")
 
 

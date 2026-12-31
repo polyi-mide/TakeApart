@@ -12,7 +12,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from takeapart.runtime_paths import app_data_dir
-from takeapart.local_llm import LocalLLM, MODEL_NAME
 
 
 def main():
@@ -39,13 +38,6 @@ def main():
             assert app_data_dir(base) == (base / "data").resolve()
 
             os.environ.pop("TAKEAPART_TEST", None)
-            llm = LocalLLM(base, base / "state")
-            assert llm.llm_dir == (base / "state" / "models" / "llm").resolve()
-            (base / "vendor" / "llm" / "models").mkdir(parents=True)
-            (base / "vendor" / "llm" / "llama-server.exe").write_bytes(b"x")
-            (base / "vendor" / "llm" / "models" / MODEL_NAME).write_bytes(b"x")
-            bundled = LocalLLM(base, base / "state")
-            assert bundled.llm_dir == (base / "vendor" / "llm").resolve()
         print("DATA PATHS SMOKE: PASS")
     finally:
         if old_override is None:

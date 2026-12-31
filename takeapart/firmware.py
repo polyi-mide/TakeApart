@@ -99,6 +99,99 @@ def clear_caches():
         cache.clear()
 
 
+def firmware_output_dir():
+    """Return the private directory used for carved/decompressed firmware data.
+
+    Keeping this path in one helper avoids callers rebuilding the output path
+    independently.  The directory is deliberately under the application data
+    root, rather than beside an input image.
+    """
+    return app_data_dir(Path(__file__).resolve().parent.parent) / "fw"
+
+
+def _is_reparse_or_link(info):
+    """Detect POSIX links and Windows reparse points without following them."""
+    attrs = int(getattr(info, "st_file_attributes", 0) or 0)
+    reparse = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+    return bool(stat.S_ISLNK(info.st_mode) or
+                getattr(info, "st_reparse_tag", 0) or (attrs & reparse))
+
+
+def _remove_tree_no_follow(path):
+    """Delete one owned tree while treating links/junctions as leaf entries."""
+    path = Path(path)
+    try:
+        info = path.lstat()
+    except OSError:
+        return 0, 0
+    if _is_reparse_or_link(info):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return 1, 0
+    if not stat.S_ISDIR(info.st_mode):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return 1, int(info.st_size) if stat.S_ISREG(info.st_mode) else 0
+    removed = total = 0
+    try:
+        with os.scandir(path) as it:
+            children = [Path(entry.path) for entry in it]
+    except OSError:
+        children = []
+    for child in children:
+        r, size = _remove_tree_no_follow(child)
+        removed += r
+        total += size
+    try:
+        path.rmdir()
+    except OSError:
+        pass
+    return removed + 1, total
+
+
+def purge_firmware_outputs(*, keep=False):
+    """Remove extracted firmware artifacts owned by this process.
+
+    Firmware extraction can materialize plaintext files, including decrypted
+    UBIFS entries.  The desktop/server lifecycle calls this on shutdown so a
+    normal exit does not leave sensitive output behind.  ``keep=True`` is an
+    explicit opt-out for controlled export workflows.  Only direct children
+    of the application-owned ``fw`` directory are removed.  Symlinks and
+    reparse points are unlinked without following them.
+    """
+    if keep or str(os.environ.get("TAKEAPART_KEEP_FW_OUTPUTS") or "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }:
+        return {"removed": 0, "bytes": 0, "kept": True}
+    root = firmware_output_dir()
+    try:
+        root.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(root):
+            root_info = root.lstat()
+            if _is_reparse_or_link(root_info) or not stat.S_ISDIR(root_info.st_mode):
+                return {"removed": 0, "bytes": 0, "kept": False,
+                        "skipped": "fw 不是普通目录"}
+        else:
+            root.mkdir()
+    except OSError:
+        return {"removed": 0, "bytes": 0, "kept": False}
+    removed = total = 0
+    try:
+        with os.scandir(root) as it:
+            entries = [Path(entry.path) for entry in it]
+    except OSError:
+        return {"removed": 0, "bytes": 0, "kept": False}
+    for entry in entries:
+        r, size = _remove_tree_no_follow(entry)
+        removed += r
+        total += size
+    return {"removed": removed, "bytes": total, "kept": False}
+
+
 _WIN_RESERVED = {"CON", "PRN", "AUX", "NUL",
                  "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
                  "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}
@@ -1419,7 +1512,7 @@ def _unpack_ar(blob, base, offset=0, size=0):
 
 
 def _unpack_firmware(path, source, kind, offset, size=0):
-    out_dir = app_data_dir(Path(__file__).resolve().parent.parent) / "fw"
+    out_dir = firmware_output_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
     _ensure_fw_output_budget(out_dir)
     stem = Path(path).stem.replace(" ", "_")[:40] or "firmware"
@@ -1689,7 +1782,7 @@ def _extract(path, offset, kind, size, *, fscrypt_key=None):
     if (fscrypt_key is not None or length > MAX_SCAN or
             not (kind in fwcontainers.KINDS or rootfs.can_unpack(kind) or kind in ("tar", "zip", "cpio", "ar"))):
         return _extract_selected(*args)
-    output = app_data_dir(Path(__file__).resolve().parent.parent) / "fw"
+    output = firmware_output_dir()
     key = (output, p.resolve(), offset, kind, declared, available, _digest_window(p, offset, length))
     epoch, cached = _TREE_CACHE.lookup(key)
     if cached:
@@ -1720,7 +1813,7 @@ def _extract_selected(path, p, offset, kind, declared, available, limit, head, f
         except Exception as e:
             raise RuntimeError(f"{kind} 解包失败: {e}")
 
-    out_dir = app_data_dir(Path(__file__).resolve().parent.parent) / "fw"
+    out_dir = firmware_output_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
     used_bytes = _ensure_fw_output_budget(out_dir)
     stem = p.stem.replace(" ", "_")[:40] or "firmware"

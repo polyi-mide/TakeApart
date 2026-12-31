@@ -516,18 +516,6 @@ async function main() {
   console.log("[7b] agent settings: connection test (mock selected in form, not saved)");
   await evaluate("document.querySelector('#btnAgSettings').click()");
   await waitFor(`!document.querySelector('#agentModal').classList.contains('hidden')`, 5000, "agent modal");
-  const localPanel = await evaluate(`(() => {
-    const s = document.querySelector('#agProvider');
-    s.value = 'local';
-    s.dispatchEvent(new Event('change'));
-    return {
-      hidden: document.querySelector('#agLocalFields').classList.contains('hidden'),
-      text: (document.querySelector('#agLocalState').textContent || '').trim(),
-      btn: (document.querySelector('#btnAgLocalPrep').textContent || '').trim(),
-    };
-  })()`);
-  if (localPanel.hidden || !localPanel.text) throw new Error("local model panel missing: " + JSON.stringify(localPanel));
-  console.log("    local model panel:", localPanel.btn, "|", localPanel.text.slice(0, 50));
   await evaluate(`(() => {
     const s = document.querySelector('#agProvider');
     s.value = 'mock';
