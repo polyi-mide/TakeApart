@@ -10,9 +10,10 @@ linear decoding can encounter inline data and indirect branches.
 from __future__ import annotations
 
 import hashlib
-import itertools
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
+from .safe_text import (safe_text as _bounded_safe_text,
+                        safe_int as _safe_int_value, safe_float as _safe_float_value)
 
 try:
     import capstone
@@ -50,6 +51,12 @@ _ARCHES = {
     "rv32": ("riscv", "32"),
     "riscv64": ("riscv", "64"),
     "rv64": ("riscv", "64"),
+    "mips": ("mips", "32be"), "mipsb": ("mips", "32be"),
+    "mipsel": ("mips", "32le"), "mipsl": ("mips", "32le"),
+    "mips64": ("mips", "64be"), "mips64el": ("mips", "64le"),
+    "ppc": ("ppc", "32be"), "ppcle": ("ppc", "32le"),
+    "ppc64": ("ppc", "64be"), "ppc64le": ("ppc", "64le"),
+    "s390x": ("systemz", "64be"), "sh2eb": ("sh", "32be"), "sh": ("sh", "32le"),
 }
 
 _CONTROL_MNEMONICS = {
@@ -69,30 +76,50 @@ _CONTROL_MNEMONICS = {
 
 
 def _bounded_int(value, default, maximum, minimum=1):
-    try:
-        value = int(value)
-    except (TypeError, ValueError, OverflowError):
-        value = int(default)
-    return max(int(minimum), min(value, int(maximum)))
+    fallback = _safe_int_value(default, minimum, minimum=minimum, maximum=maximum)
+    fallback = fallback if fallback is not None else minimum
+    parsed = _safe_int_value(value, fallback, minimum=minimum, maximum=maximum)
+    return parsed if parsed is not None else fallback
 
 
 def _safe_text(value, limit=MAX_TEXT):
-    text = str(value or "").replace("\x00", "").strip()
-    text = "".join(ch for ch in text if ord(ch) >= 0x20 or ch in "\t\r\n")
-    return text[: max(0, int(limit))]
+    cap = _safe_int_value(limit, MAX_TEXT, minimum=0)
+    return _bounded_safe_text(value, cap, strip=True, clean=True)
 
 
 def _safe_addr(value):
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, float):
-        if not value.is_integer():
-            return None
+    return _safe_int_value(value, None, minimum=0, maximum=_ADDR_MAX)
+
+
+def _bounded_raw(data, limit):
+    """Consume a byte-like provider without materialising unbounded input."""
     try:
-        value = int(value)
+        limit = _safe_int_value(limit, MAX_INPUT_BYTES, minimum=0,
+                                maximum=MAX_INPUT_BYTES)
     except (TypeError, ValueError, OverflowError):
-        return None
-    return value if 0 <= value <= _ADDR_MAX else None
+        limit = MAX_INPUT_BYTES
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        view = memoryview(data)
+        return bytes(view[:limit]), len(view) > limit, True
+    try:
+        iterator = iter(()) if data is None else iter(data)
+    except Exception:
+        return b"", False, False
+    out = bytearray()
+    for index in range(limit + 1):
+        try:
+            item = next(iterator)
+        except StopIteration:
+            return bytes(out), False, True
+        except Exception:
+            return bytes(out), True, True
+        if index >= limit:
+            return bytes(out), True, True
+        try:
+            out.append(item)
+        except (TypeError, ValueError, OverflowError):
+            return bytes(out), True, False
+    return bytes(out), True, True
 
 
 def _source_id(source):
@@ -125,7 +152,29 @@ def _normalise_arch(arch):
         return "arm", _ARCHES["arm"]
     if "riscv" in raw:
         return ("riscv64", _ARCHES["riscv64"]) if "64" in raw else ("riscv32", _ARCHES["riscv32"])
+    if "superh" in raw or raw in {"sh2", "sh3", "sh4", "sh4a", "sh4eb", "sh3eb"}:
+        if any(tok in raw for tok in ("eb", "be", "big")):
+            return "sh2eb", _ARCHES["sh2eb"]
+        return "sh", _ARCHES["sh"]
     return raw, None
+
+
+def _normalise_code_address(address, arch):
+    """Remove the Thumb mode bit from a code pointer before decoding.
+
+    ARM ELF symbols and vector-table entries commonly set bit 0 to request
+    Thumb execution.  It is a mode tag rather than part of the byte address.
+    Passing that tagged pointer to the decoder shifts the window by one byte
+    and can turn a valid function into a false decode failure.  Keep the
+    normalization local to code addresses so data pointers retain their value.
+    """
+    value = _safe_addr(address)
+    if value is None:
+        return None
+    _, spec = _normalise_arch(arch)
+    if spec == ("arm", "thumb"):
+        return value & ~1
+    return value
 
 
 def _decoder(arch):
@@ -144,6 +193,16 @@ def _decoder(arch):
         elif family == "arm":
             cs_mode = capstone.CS_MODE_THUMB if mode == "thumb" else capstone.CS_MODE_ARM
             decoder = capstone.Cs(capstone.CS_ARCH_ARM, cs_mode)
+        elif family in ("mips", "ppc"):
+            endian = capstone.CS_MODE_BIG_ENDIAN if mode.endswith("be") else 0
+            width = capstone.CS_MODE_64 if mode.startswith("64") else capstone.CS_MODE_32
+            arch_id = capstone.CS_ARCH_MIPS if family == "mips" else capstone.CS_ARCH_PPC
+            decoder = capstone.Cs(arch_id, width | endian)
+        elif family == "systemz":
+            decoder = capstone.Cs(capstone.CS_ARCH_SYSZ, capstone.CS_MODE_BIG_ENDIAN)
+        elif family == "sh":
+            endian = capstone.CS_MODE_BIG_ENDIAN if mode.endswith("be") else 0
+            decoder = capstone.Cs(capstone.CS_ARCH_SH, capstone.CS_MODE_SH2 | endian)
         elif family == "riscv":
             mode_name = "CS_MODE_RISCV64" if mode == "64" else "CS_MODE_RISCV32"
             cs_mode = getattr(capstone, mode_name, None)
@@ -165,13 +224,117 @@ def _group(insn, group):
         return False
 
 
+def _is_arm_return(insn, mnemonic):
+    """Distinguish ARM returns from register-indirect transfers.
+
+    Capstone groups ``BX`` and several load-multiple forms broadly enough
+    that ``CS_GRP_RET`` alone classifies ``bx r0`` as a return. Only the
+    link-register forms are returns. Other register targets stay explicit
+    indirect control flow.
+    """
+    if mnemonic in {"bx", "bxj", "bxns"}:
+        operands = _safe_text(getattr(insn, "op_str", ""), 80).replace(" ", "").lower()
+        return operands in {"lr", "r14"}
+    if mnemonic in {"pop", "ldmia", "ldm", "ldmdb", "ldmfd"}:
+        operands = _safe_text(getattr(insn, "op_str", ""), 120).lower()
+        return "pc" in operands
+    if mnemonic in {"subs", "mov"}:
+        operands = _safe_text(getattr(insn, "op_str", ""), 120).replace(" ", "").lower()
+        return operands.startswith("pc,") and ("lr" in operands or "r14" in operands)
+    return False
+
+
+def _is_arm64_return(insn, mnemonic):
+    """Treat only LR-targeted ARM64 ``ret`` forms as returns.
+
+    ``ret x0`` is a register-indirect transfer and must remain unknown.  A
+    decoder group alone cannot distinguish it from the usual ``ret`` alias
+    for ``ret x30``.
+    """
+    if mnemonic != "ret":
+        return mnemonic in {"eret", "drps"}
+    operands = _safe_text(getattr(insn, "op_str", ""), 80).replace(" ", "").lower()
+    return not operands or operands in {"x30", "lr"}
+
+
 def _branch_kind(insn, family):
     mnemonic = _safe_text(getattr(insn, "mnemonic", ""), 40).lower()
+    if family == "mips":
+        if mnemonic == "jr" and insn.op_str in ("$ra", "$31"):
+            return "return"
+        if mnemonic in ("bal", "jal", "jalr", "jalx", "bgezal", "bltzal"):
+            return "call"
+        if mnemonic in ("j", "jr", "b"):
+            return "unconditional"
+    if family == "ppc":
+        if mnemonic in ("blr", "bclr", "rfi"):
+            return "return"
+        if mnemonic in ("bl", "bla", "bctrl", "blrl"):
+            return "call"
+        if mnemonic in ("b", "ba", "bctr"):
+            return "unconditional"
+    if family == "systemz":
+        op_low = _safe_text(getattr(insn, "op_str", ""), 80).replace(" ", "").lower()
+        if mnemonic in ("bcr", "bc") and op_low.startswith("0,"):
+            # On SystemZ, bcr 0, %rX (0x0707) and bc 0, ... are canonical NOPs.
+            return "normal"
+        if (mnemonic == "br" and op_low == "%r14") or (mnemonic == "bcr" and op_low == "15,%r14"):
+            return "return"
+        if mnemonic in ("brasl", "basr", "bras", "bal", "balr"):
+            return "call"
+        if mnemonic in ("br", "j", "jg") or (mnemonic in ("bcr", "bc") and op_low.startswith("15,")):
+            return "unconditional"
+        if mnemonic in ("bcr", "bc") or (mnemonic.startswith("b") and mnemonic.endswith("r") and len(mnemonic) >= 3):
+            return "conditional"
+    if family == "sh":
+        # Capstone's SH backend assigns SH_GRP_INT=3, which collides with generic
+        # CS_GRP_RET=3 (causing ``trapa`` syscalls to look like returns).
+        # Classify SH control flow strictly by mnemonic and never fall through.
+        if mnemonic in ("rts", "rte"):
+            return "return"
+        if mnemonic in ("bsr", "bsrf", "jsr"):
+            return "call"
+        if mnemonic in ("bra", "braf", "jmp"):
+            return "unconditional"
+        if mnemonic in ("bt", "bf", "bt/s", "bf/s"):
+            return "conditional"
+        return "normal"
+    if family == "arm" and _is_arm_return(insn, mnemonic.split(".")[0]):
+        return "return"
+    if family == "arm64" and _is_arm64_return(insn, mnemonic):
+        return "return"
+    if family == "riscv":
+        # Capstone places ``jal``/``jalr`` in CS_GRP_CALL even when the link
+        # register is x0.  RISC-V uses that form for a plain jump, so classify
+        # the pseudo-instructions before consulting generic groups.  ``jalr``
+        # with an explicit zero destination is also a jump.  A one-operand
+        # ``jalr zero`` is the call-via-zero-register form and remains a call.
+        if mnemonic in {"j", "c.j", "jr", "c.jr"}:
+            return "unconditional"
+        if mnemonic in {"jal", "c.jal"}:
+            operands = _safe_text(getattr(insn, "op_str", ""), 80)
+            first = operands.replace(" ", "").split(",", 1)[0].lower()
+            return "unconditional" if first in {"zero", "x0"} else "call"
+        if mnemonic in {"jalr", "c.jalr"}:
+            operands = _safe_text(getattr(insn, "op_str", ""), 80)
+            first = operands.replace(" ", "").split(",", 1)[0].lower()
+            if "," in operands and first in {"zero", "x0"}:
+                return "unconditional"
+            return "call"
     groups = getattr(capstone, "CS_GRP_JUMP", None) if capstone else None
     if capstone and groups is not None and _group(insn, getattr(capstone, "CS_GRP_RET", -1)):
-        return "return"
+        if family not in {"arm", "arm64"}:
+            return "return"
+        # ARM return groups include register-indirect BX and load forms. A
+        # non-return ARM member must continue through normal branch rules.
+        if family == "arm" and mnemonic not in {"bx", "bxj", "bxns", "pop", "ldmia", "ldm", "ldmdb", "ldmfd", "subs", "mov"}:
+            return "return"
+        if family == "arm64" and mnemonic not in {"ret", "eret", "drps"}:
+            return "return"
     control = _CONTROL_MNEMONICS.get(family, {})
-    if mnemonic in control.get("return", ()):
+    if mnemonic in control.get("return", ()) and (family != "arm" or _is_arm_return(insn, mnemonic)):
+        if family == "arm64" and not _is_arm64_return(insn, mnemonic):
+            return "normal"
         return "return"
     if capstone and _group(insn, getattr(capstone, "CS_GRP_CALL", -1)):
         return "call"
@@ -183,19 +346,40 @@ def _branch_kind(insn, family):
         return "unconditional"
     if family == "x86" and (mnemonic.startswith("j") or mnemonic in {"loop", "loope", "loopne"}):
         return "conditional" if mnemonic != "jmp" else "unconditional"
-    if family in {"arm", "arm64"} and mnemonic.startswith("b"):
-        return "conditional" if mnemonic not in control.get("unconditional", ()) else "unconditional"
+    if family in {"arm", "arm64", "mips", "ppc", "systemz", "sh"} and _is_conditional(mnemonic, family):
+        return "conditional"
     return "normal"
 
 
 def _is_conditional(mnemonic, family):
+    if family == "mips":
+        return mnemonic.startswith(("beq", "bne", "bgt", "blt", "bge", "ble", "bc1"))
+    if family == "ppc":
+        return mnemonic.startswith(("beq", "bne", "bgt", "blt", "bge", "ble", "bdnz", "bdz", "bc", "bso", "bns")) and mnemonic not in ("bctr", "bctrl")
+    if family == "systemz":
+        return mnemonic.startswith("j") and mnemonic not in ("j", "jg")
+    if family == "sh":
+        return mnemonic.startswith(("bf", "bt"))
     if family == "x86":
         return ((mnemonic.startswith("j") and mnemonic != "jmp")
                 or mnemonic in {"loop", "loope", "loopne"})
     if family in {"arm", "arm64"}:
-        return (mnemonic.startswith("b.")
-                or (mnemonic.startswith("b") and mnemonic not in {"b", "br", "blr"})
-                or mnemonic in {"cbz", "cbnz", "tbz", "tbnz"})
+        if mnemonic in {"b", "b.w", "b.n", "br", "blr", "bx", "bxj", "bxns"}:
+            return False
+        if mnemonic in {"cbz", "cbnz", "tbz", "tbnz"}:
+            return True
+        # ARM/Thumb use both b<cond> and b.<cond>. Width suffixes such as
+        # .w/.n are encoding hints, so b.w is unconditional while bne.w is
+        # conditional. ARM64 uses the dotted form for its condition code.
+        conditions = {"eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl",
+                      "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"}
+        if mnemonic.startswith("b."):
+            parts = mnemonic.split(".")
+            return len(parts) > 1 and parts[1] in conditions
+        if mnemonic.startswith("b"):
+            suffix = mnemonic[1:].split(".", 1)[0]
+            return suffix in conditions
+        return False
     if family == "riscv":
         return mnemonic in {"beq", "bne", "blt", "bge", "bltu", "bgeu",
                             "beqz", "bnez", "bgez", "bltz", "bgtz", "blez",
@@ -211,6 +395,21 @@ def _immediate_target(insn):
         for operand in insn.operands:
             if operand.type == immediate_type:
                 return _safe_addr(operand.imm)
+    except Exception:
+        pass
+    return None
+
+
+def _signed_immediate(insn):
+    """Read a Capstone immediate while preserving signed PC-relative offsets."""
+    if capstone is None:
+        return None
+    try:
+        immediate_type = capstone.CS_OP_IMM
+        for operand in insn.operands:
+            if operand.type == immediate_type:
+                value = int(operand.imm)
+                return value if -_ADDR_MAX <= value <= _ADDR_MAX else None
     except Exception:
         pass
     return None
@@ -308,7 +507,51 @@ def _instruction_record(insn, source, family):
     mnemonic = _safe_text(getattr(insn, "mnemonic", ""), 40)
     op_str = _safe_text(getattr(insn, "op_str", ""), MAX_TEXT)
     kind = _branch_kind(insn, family)
+    mlo = mnemonic.lower()
     target = _immediate_target(insn) if kind in {"call", "conditional", "unconditional"} else None
+    if family == "sh" and target is None and kind in {"call", "conditional", "unconditional"}:
+        # Capstone's SH backend stores PC-relative branch targets as CS_OP_MEM
+        # while formatting the resolved address directly in op_str (e.g. 0x400196).
+        if mlo in {"bf", "bt", "bf/s", "bt/s", "bra", "bsr"}:
+            tok = op_str.strip()
+            if re.fullmatch(r"0[xX][0-9a-fA-F]+", tok):
+                target = _safe_addr(int(tok, 16))
+    elif family == "systemz" and kind in {"call", "conditional", "unconditional"}:
+        # Register-indirect branches (bcr/br/basr/balr/b*r) carry a condition
+        # mask immediate rather than a target address.
+        if mlo in {"bcr", "br", "basr", "balr"} or (mlo.startswith("b") and mlo.endswith("r") and mlo not in {"bras", "brasl"}):
+            target = None
+    elif family == "ppc" and kind in {"call", "conditional", "unconditional"}:
+        # PowerPC ``bc BO, BI, target`` places the target in the last immediate.
+        if mlo in {"bc", "bca", "bcl", "bcla"} and capstone is not None:
+            imms = [op.imm for op in getattr(insn, "operands", ()) if getattr(op, "type", None) == capstone.CS_OP_IMM]
+            target = _safe_addr(imms[-1]) if len(imms) >= 3 else None
+        elif mlo in {"bctr", "bctrl", "blr", "blrl", "bclr"} or (mlo.startswith("b") and mlo.endswith(("lr", "ctr"))):
+            target = None
+    if family == "riscv" and target is not None:
+        # Capstone reports RISC-V branch immediates as PC-relative offsets,
+        # unlike the absolute targets used by the x86/ARM backends. JALR/JR
+        # also carry an immediate displacement, but their register target is
+        # dynamic and must remain unknown to this bounded decoder.
+        if mnemonic.lower() in {"jalr", "jr", "c.jr", "c.jalr"}:
+            target = None
+        elif address is None:
+            target = None
+        else:
+            candidate = address + target
+            target = candidate if 0 <= candidate <= _ADDR_MAX else None
+    elif family == "riscv" and kind in {"call", "conditional", "unconditional"}:
+        # ``_immediate_target`` intentionally rejects negative values for
+        # absolute address consumers. RISC-V uses signed PC-relative offsets,
+        # so recover those separately before adding the instruction address.
+        relative = _signed_immediate(insn)
+        if mnemonic.lower() in {"jalr", "jr", "c.jr", "c.jalr"}:
+            target = None
+        elif address is None or relative is None:
+            target = None
+        else:
+            candidate = address + relative
+            target = candidate if 0 <= candidate <= _ADDR_MAX else None
     reads, writes = _register_access(insn)
     constant_write = _constant_write(insn)
     indirect_register = (_indirect_register(insn)
@@ -339,7 +582,7 @@ def _make_edge(source, target, kind, confidence, evidence=""):
         "source": source,
         "target": target,
         "kind": _safe_text(kind, 40),
-        "confidence": round(max(0.0, min(1.0, float(confidence))), 3),
+        "confidence": round(_safe_float_value(confidence, 0.0, minimum=0.0, maximum=1.0), 3),
         "evidence": _safe_text(evidence, 80),
     }
 
@@ -354,7 +597,7 @@ def _dataflow_id(source, definition, use, register, kind="use-def"):
 
 
 def _recover_recursive_paths(decoder, raw, base, entry, family, source,
-                             max_instructions, max_edges):
+                             max_instructions, max_edges, thumb_mode=False):
     """Recover reachable instruction paths without decoding branch-over data.
 
     The original implementation decoded a contiguous window until the first
@@ -364,7 +607,11 @@ def _recover_recursive_paths(decoder, raw, base, entry, family, source,
     fall-through paths. Indirect transfers remain explicit unknown evidence.
     """
     decoded = {}
-    pending = [entry]
+    # Branch-heavy or hostile input can enqueue many reachable block starts.
+    # ``pop(0)`` turns that bounded work-list into an O(n²) queue operation and
+    # needlessly extends request latency.  A deque keeps the same deterministic
+    # FIFO traversal while making each dequeue O(1).
+    pending = deque([entry])
     queued = {entry}
     block_starts = {entry}
     edge_specs = []
@@ -383,7 +630,7 @@ def _recover_recursive_paths(decoder, raw, base, entry, family, source,
             pending.append(address)
 
     while pending and len(decoded) < max_instructions:
-        start = pending.pop(0)
+        start = pending.popleft()
         if start in decoded or not in_window(start):
             continue
         pc = start
@@ -420,9 +667,44 @@ def _recover_recursive_paths(decoder, raw, base, entry, family, source,
             target = record.get("target")
             target_status = record.get("target_status") or "none"
             indirect_register = record.get("indirect_register")
+            if family == "mips" and kind != "normal":
+                # Classic MIPS executes the delay slot before transferring.
+                # Keep the edge on the branch and skip the slot on fallthrough.
+                if next_addr+4 <= window_end and len(decoded) < max_instructions:
+                    slot = next(decoder.disasm(raw[offset+size:offset+size+4], next_addr, count=1), None)
+                    if slot is not None:
+                        slot_row = _instruction_record(slot, source, family)
+                        slot_row["delay_slot_of"] = pc
+                        decoded.setdefault(next_addr, slot_row)
+                    else:
+                        truncated = True
+                else:
+                    truncated = True
+                next_addr += 4
+            elif family == "sh" and record.get("mnemonic", "").lower() in {
+                "rts", "rte", "bra", "braf", "jmp", "bsr", "bsrf", "jsr", "bt/s", "bf/s"
+            }:
+                # Delayed SuperH transfers execute one 2-byte delay-slot instruction.
+                if next_addr + 2 <= window_end and len(decoded) < max_instructions:
+                    slot = next(decoder.disasm(raw[offset + size:offset + size + 2], next_addr, count=1), None)
+                    if slot is not None:
+                        slot_row = _instruction_record(slot, source, family)
+                        slot_row["delay_slot_of"] = pc
+                        decoded.setdefault(next_addr, slot_row)
+                    else:
+                        truncated = True
+                else:
+                    truncated = True
+                next_addr += 2
             if target is None and indirect_register:
                 candidate = local_constants.get(indirect_register)
                 if candidate is not None:
+                    # A Thumb function pointer may carry the mode bit in the
+                    # least-significant address bit.  Normalize only the
+                    # candidate recovered from a register, leaving direct
+                    # decoder targets untouched.
+                    if family == "arm" and thumb_mode:
+                        candidate &= ~1
                     target = candidate
                     target_status = "candidate"
                     record["candidate_target"] = candidate
@@ -431,7 +713,7 @@ def _recover_recursive_paths(decoder, raw, base, entry, family, source,
             if kind == "call":
                 if target is not None:
                     call_kind = "candidate" if target_status == "candidate" else "direct"
-                    calls.append({"source": pc, "target": target, "kind": call_kind,
+                    calls.append({"source": pc, "address": pc, "target": target, "kind": call_kind,
                                   "status": target_status,
                                   "evidence_id": record["evidence_id"],
                                   "confidence": 0.58 if call_kind == "candidate" else 0.86})
@@ -465,6 +747,13 @@ def _recover_recursive_paths(decoder, raw, base, entry, family, source,
                 else:
                     unknown.append({"address": pc, "target": target,
                                     "kind": "candidate_out_of_window" if target_status == "candidate" else "out_of_window",
+                                    # Preserve the transfer class so callers can
+                                    # distinguish a possible tail transfer from
+                                    # a conditional branch that simply leaves the
+                                    # bounded byte window.  Without this field a
+                                    # native caller had to treat every direct
+                                    # out-of-window branch as the same fact.
+                                    "transfer": kind,
                                     "status": target_status,
                                     "register": indirect_register,
                                     "evidence_id": record["evidence_id"],
@@ -654,6 +943,25 @@ _ELF_MACHINE_ARCH = {
 }
 
 
+def is_arm64_image(header):
+    """Linux arm64 Image header, including the optional EFI stub."""
+    return (len(header) >= 64 and header[56:60] == b"ARM\x64"
+            and (header[3] & 0xfc == 0x14 or header[7] & 0xfc == 0x14))
+
+
+def elf_arch(machine, bits, endian, entry):
+    if machine == 40 and entry & 1:
+        return "thumb"
+    if machine == 8:
+        return ("mips64" if bits == 64 else "mips") + ("el" if endian == "little" else "")
+    if machine in (20, 21):
+        return ("ppc64" if machine == 21 else "ppc") + ("le" if endian == "little" else "")
+    if machine == 243:
+        return "riscv64" if bits == 64 else "riscv32"
+    return {22: "s390x", 42: "sh2eb" if endian == "big" else "sh",
+            189: "microblaze"}.get(machine, _ELF_MACHINE_ARCH.get(machine, ""))
+
+
 def discover_entry_points(data, *, base=0, max_bytes=4096):
     """Inspect a bounded native header and discover an ELF entry point.
 
@@ -666,14 +974,9 @@ def discover_entry_points(data, *, base=0, max_bytes=4096):
     """
     cap = _bounded_int(max_bytes, 4096, 64 * 1024)
     try:
-        if isinstance(data, (bytes, bytearray, memoryview)):
-            view = memoryview(data)
-            raw = bytes(view[:cap])
-            truncated = len(view) > cap
-        else:
-            raw = bytes(itertools.islice(iter(data or ()), cap + 1))
-            truncated = len(raw) > cap
-            raw = raw[:cap]
+        raw, truncated, valid_input = _bounded_raw(data, cap)
+        if not valid_input:
+            raise TypeError("input is not byte-like")
     except Exception:
         return {"format": "unknown", "valid": False, "reason": "输入不是字节序列",
                 "entry": None, "runtime_entry": None, "arch": "", "bits": 0,
@@ -703,9 +1006,7 @@ def discover_entry_points(data, *, base=0, max_bytes=4096):
     except Exception:
         result["reason"] = "ELF 头部字段无效"
         return result
-    arch = _ELF_MACHINE_ARCH.get(machine, "")
-    if machine == 243:
-        arch = "riscv64" if bits == 64 else "riscv32"
+    arch = elf_arch(machine, bits, order, entry)
     result.update({"machine": machine, "arch": arch, "entry": entry})
     load_base = _safe_addr(base)
     if load_base is None:
@@ -734,23 +1035,9 @@ def analyze_bytes(data, *, arch="x86-64", base=0, entry=None, source="",
     max_blocks = _bounded_int(max_blocks, MAX_BLOCKS, MAX_BLOCKS)
     max_edges = _bounded_int(max_edges, MAX_EDGES, MAX_EDGES)
     try:
-        # Avoid copying a large bytearray/memoryview before applying the hard
-        # window bound.  Static API callers already provide bytes, while this
-        # fast path keeps direct library use from briefly allocating an
-        # attacker-sized duplicate.
-        if isinstance(data, (bytes, bytearray, memoryview)):
-            view = memoryview(data)
-            truncated_input = len(view) > max_bytes
-            raw = bytes(view[:max_bytes])
-        else:
-            # Do not call ``bytes(data)`` on an arbitrary iterable.  A caller
-            # passing a huge list/generator of integers could otherwise force
-            # an attacker-sized allocation before the max_bytes budget is
-            # applied.  Consume at most one sentinel item past the window.
-            values = itertools.islice(iter(data or ()), max_bytes + 1)
-            raw = bytes(values)
-            truncated_input = len(raw) > max_bytes
-            raw = raw[:max_bytes]
+        raw, truncated_input, valid_input = _bounded_raw(data, max_bytes)
+        if not valid_input:
+            raise TypeError("input is not byte-like")
     except Exception:
         return {"version": 1, "decoder_available": False, "reason": "输入不是字节序列",
                 "arch": _safe_text(arch, 80), "base": None, "entry": None,
@@ -759,7 +1046,7 @@ def analyze_bytes(data, *, arch="x86-64", base=0, entry=None, source="",
                 "dataflow": _build_dataflow([], [], [], source),
                 "decode_error": "", "stats": {"instructions": 0, "blocks": 0,
                 "edges": 0, "direct_calls": 0, "unknown": 1}}
-    base = _safe_addr(base)
+    base = _normalise_code_address(base, arch)
     if base is None:
         base = 0
     if raw and base > _ADDR_MAX - (len(raw) - 1):
@@ -771,7 +1058,7 @@ def analyze_bytes(data, *, arch="x86-64", base=0, entry=None, source="",
                 "dataflow": _build_dataflow([], [], [], source),
                 "decode_error": "", "stats": {"instructions": 0, "blocks": 0,
                 "edges": 0, "direct_calls": 0, "unknown": 1}}
-    entry = _safe_addr(base if entry is None else entry)
+    entry = _normalise_code_address(base if entry is None else entry, arch)
     if entry is None or entry < base or entry >= base + len(raw):
         return {"version": 1, "decoder_available": False,
                 "reason": "入口地址不在提供的字节窗口内", "arch": _safe_text(arch, 80),
@@ -791,10 +1078,13 @@ def analyze_bytes(data, *, arch="x86-64", base=0, entry=None, source="",
                 "dataflow": _build_dataflow([], [], [], source),
                 "stats": {"instructions": 0, "blocks": 0, "edges": 0,
                 "direct_calls": 0, "unknown": 1}}
-    family = _normalise_arch(arch)[1][0]
+    _arch_name, arch_spec = _normalise_arch(arch)
+    family = arch_spec[0]
+    thumb_mode = arch_spec == ("arm", "thumb")
     (instructions, boundaries, edge_specs, calls, unknown,
      decode_error, truncated_decode) = _recover_recursive_paths(
-        decoder, raw, base, entry, family, source, max_instructions, max_edges)
+        decoder, raw, base, entry, family, source, max_instructions, max_edges,
+        thumb_mode=thumb_mode)
     # ``instructions`` may be empty when the first byte is invalid.  Keep the
     # malformed window as an explicit decode result instead of indexing an
     # empty list and turning hostile input into an API 500.
@@ -813,6 +1103,7 @@ def analyze_bytes(data, *, arch="x86-64", base=0, entry=None, source="",
     instruction_index = {item["address"]: index for index, item in enumerate(instructions)}
     blocks = []
     block_for_address = {}
+    block_budget_hit = len(boundaries) > max_blocks
     for idx, start in enumerate(boundaries[:max_blocks]):
         start_index = instruction_index.get(start)
         stop_index = (instruction_index.get(boundaries[idx + 1])
@@ -845,6 +1136,8 @@ def analyze_bytes(data, *, arch="x86-64", base=0, entry=None, source="",
         if not members:
             continue
         last = members[-1]
+        if last.get("delay_slot_of") is not None:
+            continue
         if last.get("kind") in {"return", "unconditional"}:
             continue
         if last.get("address", 0) + last.get("size", 0) == next_block.get("start"):
@@ -853,6 +1146,7 @@ def analyze_bytes(data, *, arch="x86-64", base=0, entry=None, source="",
     block_map = {block["evidence_id"]: block for block in blocks}
     edges = []
     seen_edges = set()
+    edge_budget_hit = False
     for from_addr, target, kind, confidence, evidence in edge_specs:
         src = block_for_address.get(from_addr)
         dst = block_for_address.get(target)
@@ -861,7 +1155,10 @@ def analyze_bytes(data, *, arch="x86-64", base=0, entry=None, source="",
                             "evidence_id": evidence, "confidence": 0.4})
             continue
         key = (src, dst, kind)
-        if key in seen_edges or len(edges) >= max_edges:
+        if key in seen_edges:
+            continue
+        if len(edges) >= max_edges:
+            edge_budget_hit = True
             continue
         seen_edges.add(key)
         edge = _make_edge(src, dst, kind, confidence, evidence)
@@ -885,8 +1182,9 @@ def analyze_bytes(data, *, arch="x86-64", base=0, entry=None, source="",
         "calls": calls[:max_edges],
         "unknown": unknown[:max_edges],
         "dataflow": dataflow,
-        "truncated": bool(truncated_input or truncated_decode or len(blocks) >= max_blocks
-                           or len(edges) >= max_edges or dataflow.get("truncated")),
+        "truncated": bool(truncated_input or truncated_decode or block_budget_hit
+                           or edge_budget_hit or len(calls) > max_edges or len(unknown) > max_edges
+                           or dataflow.get("truncated")),
         "decode_error": decode_error,
         "stats": {"instructions": len(instructions), "blocks": len(blocks),
                   "edges": len(edges), "direct_calls": len(calls),

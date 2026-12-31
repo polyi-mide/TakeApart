@@ -254,10 +254,14 @@ def _add(out, rule, severity, category, title, detail, evidence, confidence="med
 
 # ----------------------------- 上下文索引 -----------------------------
 def _build_ctx(model):
-    nl = model.get("sch_netlist") or {}
+    model = model if isinstance(model, dict) else {}
+    nl_raw = model.get("sch_netlist")
+    nl = nl_raw if isinstance(nl_raw, dict) else {}
     nets = [n for n in (nl.get("nets") or []) if isinstance(n, dict)]
     comps = {}
     for c in model.get("components") or []:
+        if not isinstance(c, dict):
+            continue
         des = str(c.get("designator") or "").strip()
         if not des:
             continue
@@ -284,6 +288,8 @@ def _build_ctx(model):
         nid = id(net)
         dset = net_comps.setdefault(nid, set())
         for p in net.get("pins") or []:
+            if not isinstance(p, dict):
+                continue
             des = str(p.get("designator") or "")
             if not des:
                 continue
@@ -984,7 +990,7 @@ _RULES = (
 
 def audit_schematic(model):
     """对原理图模型做规则审查，返回结构化结果（不写文件）。"""
-    model = model or {}
+    model = model if isinstance(model, dict) else {}
     ctx = _build_ctx(model)
     findings = []
     for fn in _RULES:

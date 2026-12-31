@@ -10,7 +10,7 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from takeapart.agent import ModelHTTPError, _post_json_interruptible
+from takeapart.agent import ModelHTTPError, _is_local_base, _post_json_interruptible
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -68,6 +68,10 @@ def main():
                 time.sleep(0.05)
     try:
         print("[0] SSRF destination policy")
+        assert _is_local_base("http://127.0.0.1:11434/v1")
+        assert _is_local_base("http://[::1]:11434/v1")
+        assert not _is_local_base("http://127.0.0.1.evil.test/v1")
+        assert not _is_local_base("https://127.0.0.1.example/v1")
         for bad in ("http://169.254.169.254/latest/meta-data", "http://10.0.0.1/", "http://127.0.0.1.evil.test/"):
             try:
                 _post_json_interruptible(bad, {}, {}, 1)

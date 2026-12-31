@@ -11,51 +11,74 @@ the caller selected.  ``cfg_core`` remains the instruction decoder and
 from __future__ import annotations
 
 import hashlib
+import itertools
 import math
 import os
 import re
 import struct
+from collections import deque
 from pathlib import Path
 
 from . import cfg_core, reverse_core
+from .safe_text import safe_text as _bounded_safe_text, safe_int as _safe_int_value
 
 MAX_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_SEGMENTS = 128
 MAX_SECTIONS = 256
 MAX_SYMBOLS = 100_000
+MAX_EXPORTS = 32_768
 MAX_STRINGS = 4_000
 MAX_STRING_LEN = 192
 MAX_FUNCTIONS = 512
 MAX_FUNCTION_BYTES = 8 * 1024
 MAX_RELATIONS = 4_000
 MAX_XREF_SCAN_BYTES = 2 * 1024 * 1024
+MAX_SECTION_DATA_BYTES = 8 * 1024 * 1024
 _ADDR_MAX = (1 << 64) - 1
 _PRINTABLE = set(range(0x20, 0x7F))
 _HW_PATH_RE = re.compile(r"/(?:dev|sys/class|sys/bus|proc)/[A-Za-z0-9_@.+:/%=-]{2,192}")
 
 
 def _safe_text(value, limit=256):
-    text = str(value or "").replace("\x00", "")
-    return "".join(ch for ch in text if ord(ch) >= 0x20 or ch in "\t\r\n")[:limit]
+    try:
+        cap = max(0, int(limit))
+    except (TypeError, ValueError, OverflowError):
+        cap = 256
+    return _bounded_safe_text(value, cap, clean=True)
 
 
 def _safe_int(value, default=0, lo=0, hi=_ADDR_MAX):
-    try:
-        value = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    return max(lo, min(value, hi))
+    value = _safe_int_value(value, None, minimum=lo, maximum=hi)
+    return default if value is None else value
 
 
 def _bounded_bytes(value, limit=MAX_IMAGE_BYTES):
+    try:
+        limit = max(0, int(limit))
+    except (TypeError, ValueError, OverflowError):
+        limit = MAX_IMAGE_BYTES
     if isinstance(value, (bytes, bytearray, memoryview)):
         view = memoryview(value)
         return bytes(view[:limit]), len(view) > limit
     try:
-        raw = bytes(value or b"")
+        iterator = iter(value if value is not None else ())
     except Exception:
         return b"", False
-    return raw[:limit], len(raw) > limit
+    # An iterable may be attacker-controlled.  Consume only the byte budget
+    # plus one sentinel instead of calling ``bytes(value)`` and materialising
+    # an unbounded generator before the cap can be applied.
+    out = bytearray()
+    try:
+        for index, item in enumerate(itertools.islice(iterator, limit + 1)):
+            if index >= limit:
+                return bytes(out), True
+            out.append(item)
+    except Exception:
+        # Preserve a useful prefix when a lazy provider fails mid-stream.
+        # The caller must see an incomplete image instead of a clean empty
+        # result that could be mistaken for a valid parse.
+        return bytes(out), True
+    return bytes(out), False
 
 
 def _u(raw, offset, size, order):
@@ -68,16 +91,16 @@ def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def _arch_for_machine(machine, bits):
-    return {
-        3: "x86",
-        40: "arm",
-        62: "x86-64",
-        183: "arm64",
-        243: "riscv64" if bits == 64 else "riscv32",
-        8: "mips64" if bits == 64 else "mips",
-        20: "ppc64" if bits == 64 else "ppc",
-    }.get(machine, "unknown")
+def _is_thumb_arch(arch):
+    text = _safe_text(arch, 80).lower()
+    return "thumb" in text or "v7-m" in text or "v8-m" in text
+
+
+def _normalise_code_address(address, arch):
+    value = _safe_int_value(address, None, minimum=0, maximum=_ADDR_MAX)
+    if value is None:
+        return None
+    return value & ~1 if _is_thumb_arch(arch) else value
 
 
 def _pe_arch(machine):
@@ -142,6 +165,8 @@ def _parse_elf(raw, name, load_base):
         # explicit for every format rather than silently treating it as ASLR.
         pass
     segments = []
+    segment_budget = MAX_IMAGE_BYTES
+    segment_budget_hit = False
     for index in range(phnum):
         off = phoff + index * phentsize
         if bits == 32:
@@ -160,23 +185,31 @@ def _parse_elf(raw, name, load_base):
             p_memsz = _u(raw, off + 40, 8, order) or 0
         if p_type != 1 or not p_filesz:
             continue
-        part = _slice(raw, p_offset, min(p_filesz, MAX_IMAGE_BYTES))
+        if segment_budget <= 0:
+            segment_budget_hit = True
+            break
+        if p_filesz > segment_budget:
+            segment_budget_hit = True
+        part = _slice(raw, p_offset, min(p_filesz, segment_budget))
         if not part:
             continue
+        segment_budget -= len(part)
         segments.append(_segment(p_vaddr + base, part, p_offset, p_flags,
                                  min(p_memsz, MAX_IMAGE_BYTES), f"LOAD_{index}"))
 
     image = {
         "format": "ELF", "valid": True, "name": _safe_text(name, 256),
-        "arch": _arch_for_machine(machine, bits), "bits": bits,
+        "arch": cfg_core.elf_arch(machine, bits, order, entry) or "unknown", "bits": bits,
         "endianness": order, "machine": machine, "type": etype,
         "entry": entry + base if entry else None, "load_base": base,
         "segments": segments, "symbols": [], "sections": [],
         "raw_size": len(raw), "sha256": _sha(raw),
-        "truncated": False, "diagnostics": [],
+        "truncated": segment_budget_hit, "diagnostics": [],
     }
     if not segments:
         image["diagnostics"].append("没有可用的 PT_LOAD 段")
+    if segment_budget_hit:
+        image["diagnostics"].append("PT_LOAD 总大小达到分析预算，后续段已截断")
     _parse_elf_sections(image, raw, bits, order, shoff, shentsize, shnum, shstrndx)
     return image
 
@@ -214,8 +247,14 @@ def _parse_elf_sections(image, raw, bits, order, shoff, shentsize, shnum, shstrn
                          "link": link, "entsize": entsize})
     if not sections:
         return
+    section_data_budget = MAX_SECTION_DATA_BYTES
     if 0 <= shstrndx < len(sections):
-        table = _slice(raw, sections[shstrndx]["offset"], sections[shstrndx]["size"])
+        table_size = min(sections[shstrndx]["size"], section_data_budget)
+        table = _slice(raw, sections[shstrndx]["offset"], table_size)
+        section_data_budget -= len(table)
+        if sections[shstrndx]["size"] > table_size:
+            image["truncated"] = True
+            image["diagnostics"].append("节名称表超出分析预算，已截断")
         for sec in sections:
             no = sec["name_off"]
             if no < len(table):
@@ -231,13 +270,27 @@ def _parse_elf_sections(image, raw, bits, order, shoff, shentsize, shnum, shstrn
                           "flags": s["flags"], "type": s["kind"]}
                          for s in sections[:MAX_SECTIONS]]
     base = image.get("load_base") or 0
+    strtab_cache = {}
     for sec in sections:
         if sec.get("kind") not in (2, 11):  # SHT_SYMTAB / SHT_DYNSYM
             continue
         link = sec.get("link", -1)
         if link < 0 or link >= len(sections):
             continue
-        strtab = _slice(raw, sections[link]["offset"], sections[link]["size"])
+        if link in strtab_cache:
+            strtab = strtab_cache[link]
+        else:
+            if section_data_budget <= 0:
+                image["truncated"] = True
+                image["diagnostics"].append("节字符串表达到分析预算")
+                break
+            table_size = min(sections[link]["size"], section_data_budget)
+            strtab = _slice(raw, sections[link]["offset"], table_size)
+            section_data_budget -= len(strtab)
+            if sections[link]["size"] > table_size:
+                image["truncated"] = True
+                image["diagnostics"].append("符号字符串表超出分析预算，已截断")
+            strtab_cache[link] = strtab
         entsize = sec.get("entsize") or (16 if bits == 32 else 24)
         if entsize < (16 if bits == 32 else 24):
             continue
@@ -272,27 +325,112 @@ def _parse_elf_sections(image, raw, bits, order, shoff, shentsize, shnum, shstrn
                 return
 
 
-def _parse_pe(raw, name, load_base):
+def _pe_rva_read(image, rva, size):
+    """Read a bounded PE RVA from already materialised load segments."""
+    try:
+        rva = int(rva)
+        size = max(0, int(size))
+    except (TypeError, ValueError, OverflowError):
+        return b""
+    if rva < 0 or size <= 0:
+        return b""
+    target = int(image.get("image_base") or 0) + int(image.get("load_base") or 0) + rva
+    for segment in image.get("segments") or ():
+        start = int(segment.get("vaddr") or 0)
+        data = segment.get("data") or b""
+        if start <= target < start + len(data):
+            offset = target - start
+            return data[offset:offset + size]
+    return b""
+
+
+def _parse_pe_exports(image, raw, opt, bits):
+    """Index PE export names without following forwarders or executing code."""
+    directory_offset = 96 if bits == 32 else 112
+    if opt + directory_offset + 8 > len(raw):
+        return
+    export_rva = _u(raw, opt + directory_offset, 4, "little") or 0
+    export_size = _u(raw, opt + directory_offset + 4, 4, "little") or 0
+    if not export_rva or export_size < 40:
+        return
+    directory = _pe_rva_read(image, export_rva, 40)
+    if len(directory) < 40:
+        return
+    fields = [int.from_bytes(directory[offset:offset + 4], "little")
+              for offset in (12, 16, 20, 24, 28, 32, 36)]
+    name_rva, ordinal_base, function_count, name_count, functions_rva, names_rva, ordinals_rva = fields
+    name_count = min(name_count, function_count, MAX_EXPORTS)
+    if not name_count or not functions_rva or not names_rva or not ordinals_rva:
+        return
+    functions = _pe_rva_read(image, functions_rva, min(function_count, MAX_EXPORTS) * 4)
+    names = _pe_rva_read(image, names_rva, name_count * 4)
+    ordinals = _pe_rva_read(image, ordinals_rva, name_count * 2)
+    if len(functions) < 4 or len(names) < 4 or len(ordinals) < 2:
+        return
+    for index in range(name_count):
+        name_off = index * 4
+        ordinal_off = index * 2
+        if name_off + 4 > len(names) or ordinal_off + 2 > len(ordinals):
+            break
+        symbol_name_rva = int.from_bytes(names[name_off:name_off + 4], "little")
+        ordinal = int.from_bytes(ordinals[ordinal_off:ordinal_off + 2], "little")
+        function_index = ordinal
+        function_off = function_index * 4
+        if function_off + 4 > len(functions):
+            continue
+        function_rva = int.from_bytes(functions[function_off:function_off + 4], "little")
+        if not function_rva:
+            continue
+        raw_name = _pe_rva_read(image, symbol_name_rva, 256).split(b"\0", 1)[0]
+        symbol_name = raw_name.decode("utf-8", "replace")
+        if not symbol_name:
+            continue
+        # Forwarders point back into the export directory and are names of
+        # other DLLs, not local code addresses. Keep them as diagnostic data
+        # only by excluding them from the function seed table.
+        if export_rva <= function_rva < export_rva + export_size:
+            continue
+        address = int(image.get("image_base") or 0) + int(image.get("load_base") or 0) + function_rva
+        image.setdefault("symbols", []).append({
+            "name": _safe_text(symbol_name, 256), "address": address,
+            "size": 0, "type": "function", "defined": True,
+            "ordinal": int(ordinal_base) + function_index,
+        })
+        if len(image["symbols"]) >= MAX_SYMBOLS:
+            image.setdefault("diagnostics", []).append("导出符号数量达到上限")
+            return
+
+
+def _parse_pe(raw, name, load_base, *, header_only=False):
     if len(raw) < 0x40 or raw[:2] != b"MZ":
         return None
     pe_off = _u(raw, 0x3C, 4, "little") or 0
     if pe_off > len(raw) - 24 or raw[pe_off:pe_off + 4] != b"PE\0\0":
-        return {"format": "PE", "valid": False, "reason": "PE 头部无效"}
+        return {"format": "PE", "valid": False, "reason": "PE 头部无效"} if header_only else None
     machine = _u(raw, pe_off + 4, 2, "little") or 0
     sec_count = min(_u(raw, pe_off + 6, 2, "little") or 0, MAX_SEGMENTS)
     opt_size = _u(raw, pe_off + 20, 2, "little") or 0
     opt = pe_off + 24
-    if opt + 32 > len(raw):
-        return {"format": "PE", "valid": False, "reason": "PE 可选头不完整"}
+    if opt_size < 32 or opt + 32 > len(raw):
+        return {"format": "PE", "valid": False, "reason": "PE 可选头不完整"} if header_only else None
     magic = _u(raw, opt, 2, "little") or 0
     bits = 32 if magic == 0x10B else 64 if magic == 0x20B else 0
     if not bits:
-        return {"format": "PE", "valid": False, "reason": "PE 可选头类型未知"}
+        return {"format": "PE", "valid": False, "reason": "PE 可选头类型未知"} if header_only else None
     entry_rva = _u(raw, opt + 16, 4, "little") or 0
     image_base = _u(raw, opt + (28 if bits == 32 else 24), 4 if bits == 32 else 8, "little") or 0
     base = _safe_int(load_base)
+    if header_only:
+        entry = image_base + entry_rva
+        if not 0 <= entry + base < (1 << 64) or entry >= (1 << bits):
+            return {"format": "PE", "valid": False, "reason": "PE 入口地址溢出"}
+        return {"format": "PE", "valid": True, "reason": "", "machine": machine,
+                "arch": _pe_arch(machine), "bits": bits, "endianness": "little",
+                "entry": entry, "runtime_entry": entry + base}
     section_table = opt + opt_size
     segments = []
+    segment_budget = MAX_IMAGE_BYTES
+    segment_budget_hit = False
     for index in range(sec_count):
         off = section_table + index * 40
         if off + 40 > len(raw):
@@ -303,29 +441,59 @@ def _parse_pe(raw, name, load_base):
         raw_size = _u(raw, off + 16, 4, "little") or 0
         raw_off = _u(raw, off + 20, 4, "little") or 0
         characteristics = _u(raw, off + 36, 4, "little") or 0
-        part = _slice(raw, raw_off, min(raw_size, MAX_IMAGE_BYTES))
+        if segment_budget <= 0:
+            segment_budget_hit = True
+            break
+        if raw_size > segment_budget:
+            segment_budget_hit = True
+        part = _slice(raw, raw_off, min(raw_size, segment_budget))
         if not part:
             continue
+        segment_budget -= len(part)
         flags = (1 if characteristics & 0x20000000 else 0) | (2 if characteristics & 0x80000000 else 0)
         segments.append(_segment(image_base + base + virtual_addr, part, raw_off, flags,
                                  max(virtual_size, len(part)), sec_name))
-    return {"format": "PE", "valid": True, "name": _safe_text(name, 256),
+    image = {"format": "PE", "valid": True, "name": _safe_text(name, 256),
             "arch": _pe_arch(machine), "bits": bits, "endianness": "little",
             "machine": machine, "type": "PE", "entry": image_base + base + entry_rva,
             "load_base": base, "image_base": image_base, "segments": segments,
             "symbols": [], "sections": [{"name": s["name"], "address": s["vaddr"],
                                            "offset": s["file_offset"], "size": s["size"],
                                            "flags": s["flags"]} for s in segments],
-            "raw_size": len(raw), "sha256": _sha(raw), "truncated": False,
+            "raw_size": len(raw), "sha256": _sha(raw), "truncated": segment_budget_hit,
             "diagnostics": [] if segments else ["没有可用的 PE 节"]}
+    if segment_budget_hit:
+        image["diagnostics"].append("PE 节总大小达到分析预算，后续节已截断")
+    _parse_pe_exports(image, raw, opt, bits)
+    return image
+
+
+def native_header(raw, *, base=0, max_bytes=65536):
+    """Read only fixed ELF/PE fields within the supplied prefix budget."""
+    cap = _safe_int(max_bytes, 65536, 0, MAX_IMAGE_BYTES)
+    result = cfg_core.discover_entry_points(raw, base=base, max_bytes=cap)
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        prefix = bytes(memoryview(raw)[:cap])
+        if cfg_core.is_arm64_image(prefix):
+            result.update(format="Linux Image", arch="arm64", bits=64, valid=True,
+                          reason="", entry=0, runtime_entry=_safe_int(base),
+                          endianness="big" if prefix[24] & 1 else "little",
+                          efi_stub=prefix.startswith(b"MZ"))
+        elif prefix[:2] == b"MZ":
+            result.update(_parse_pe(prefix, "", base, header_only=True)
+                          or {"format": "PE", "valid": False, "reason": "PE 头部不完整"})
+    return result
 
 
 def load_image(data, *, name="blob", arch="", base=0, entry=None):
     """Parse bounded bytes into a JSON-safe native image record."""
     raw, truncated = _bounded_bytes(data)
-    image = _parse_elf(raw, name, base) or _parse_pe(raw, name, base)
+    kernel = cfg_core.is_arm64_image(raw)
+    image = None if kernel else (_parse_elf(raw, name, base) or _parse_pe(raw, name, base))
     if image is None:
         base_value = _safe_int(base)
+        if _is_thumb_arch(arch):
+            base_value &= ~1
         image = {"format": "raw", "valid": bool(raw), "name": _safe_text(name, 256),
                  "arch": _safe_text(arch, 40) or "unknown", "bits": 0,
                  "endianness": "little", "machine": None, "type": "raw",
@@ -333,12 +501,18 @@ def load_image(data, *, name="blob", arch="", base=0, entry=None):
                  "segments": [_segment(base_value, raw, 0, 1, len(raw), "RAW")] if raw else [],
                  "symbols": [], "sections": [], "raw_size": len(raw),
                  "sha256": _sha(raw), "truncated": False, "diagnostics": []}
-        image["diagnostics"].append("原始镜像没有容器头，架构来自调用方")
+        if kernel:
+            image.update(format="Linux Image", arch="arm64", bits=64, type="kernel",
+                         endianness="big" if raw[24] & 1 else "little", efi_stub=raw.startswith(b"MZ"))
+        else:
+            image["diagnostics"].append("原始镜像没有容器头，架构来自调用方")
     if arch and image.get("format") != "ELF" and image.get("format") != "PE":
         image["arch"] = _safe_text(arch, 40)
+    if _is_thumb_arch(image.get("arch")) and image.get("entry") is not None:
+        image["entry"] = _normalise_code_address(image.get("entry"), image.get("arch"))
     if entry not in (None, ""):
-        parsed = _safe_int(entry, -1, 0, _ADDR_MAX)
-        if parsed >= 0:
+        parsed = _normalise_code_address(entry, image.get("arch"))
+        if parsed is not None:
             image["entry"] = parsed
     image["truncated"] = bool(truncated or image.get("truncated"))
     if truncated:
@@ -362,16 +536,31 @@ def _segment_for(image, address, executable=None):
     return None
 
 
-def _strings(image):
+def _evidence_source(image):
+    """Use content identity for evidence IDs so moving a sample is harmless."""
+    digest = _safe_text(image.get("sha256"), 64).lower()
+    if re.fullmatch(r"[0-9a-f]{64}", digest):
+        suffix = ":partial" if image.get("truncated") else ""
+        return f"sha256:{digest}{suffix}"
+    return _safe_text(image.get("name"), 256)
+
+
+def _strings(image, source=None):
+    source = _safe_text(source, 256) or _evidence_source(image)
     rows = []
+    scan_budget = MAX_IMAGE_BYTES
     for segment in image.get("segments") or ():
+        if scan_budget <= 0:
+            break
         data = segment.get("data") or b""
+        data = data[:scan_budget]
+        scan_budget -= len(data)
         for match in re.finditer(rb"[\x20-\x7e]{4,}", data):
             if len(rows) >= MAX_STRINGS:
                 return rows
             value = match.group(0)[:MAX_STRING_LEN].decode("ascii", "replace")
             address = segment["vaddr"] + match.start()
-            rows.append({"evidence_id": reverse_core.stable_function_id(image.get("name"), address, "string"),
+            rows.append({"evidence_id": reverse_core.stable_function_id(source, address, "string"),
                          "address": address, "text": value, "segment": segment.get("name", "")})
     rows.sort(key=lambda row: (row["address"], row["text"]))
     return rows
@@ -380,10 +569,16 @@ def _strings(image):
 def _symbol_functions(image):
     rows = []
     seen = set()
-    for symbol in image.get("symbols") or ():
+    symbols = [symbol for symbol in (image.get("symbols") or ()) if isinstance(symbol, dict)]
+    symbols.sort(key=lambda symbol: (
+        _normalise_code_address(symbol.get("address"), image.get("arch")) is None,
+        _normalise_code_address(symbol.get("address"), image.get("arch")) or 0,
+        _safe_text(symbol.get("name"), 256).casefold()))
+    for symbol in symbols:
         if symbol.get("type") != "function":
             continue
         address = reverse_core.parse_address(symbol.get("address"))
+        address = _normalise_code_address(address, image.get("arch"))
         if address is None or address in seen or _segment_for(image, address, True) is None:
             continue
         seen.add(address)
@@ -392,28 +587,69 @@ def _symbol_functions(image):
     return rows
 
 
-def _function_window(image, address):
+def _function_window(image, address, limit=None):
+    address = _normalise_code_address(address, image.get("arch"))
+    if address is None:
+        return b""
     segment = _segment_for(image, address, True)
     if segment is None:
         return b""
     offset = address - segment["vaddr"]
-    return (segment.get("data") or b"")[offset:offset + MAX_FUNCTION_BYTES]
+    cap = MAX_FUNCTION_BYTES
+    try:
+        requested = int(limit)
+        if requested > 0:
+            cap = min(cap, requested)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return (segment.get("data") or b"")[offset:offset + cap]
+
+
+def _function_limit(seed, address, known_starts):
+    """Choose the safest bounded window from symbol size and next symbol."""
+    try:
+        size = int(seed.get("size") or 0)
+    except (TypeError, ValueError, OverflowError):
+        size = 0
+    limits = [size] if size > 0 else []
+    # Providers do not guarantee symbol order.  Taking the minimum greater
+    # start avoids decoding through an adjacent function even when a caller
+    # supplies an unsorted or incrementally discovered set of addresses.
+    following = [start for start in known_starts
+                 if isinstance(start, int) and start > address]
+    if following:
+        limits.append(min(following) - address)
+    return min(limits) if limits else None
 
 
 def _index_pointer_xrefs(image, strings):
     targets = {row["address"]: row for row in strings[:512]}
+    # Limit the total scan budget across all executable segments. A malformed
+    # ELF can advertise many overlapping PT_LOAD segments, each individually
+    # below ``MAX_XREF_SCAN_BYTES``. Applying the cap per segment would turn a
+    # 16 MiB input into hundreds of MiB of pointer-walk work.
+    remaining = MAX_XREF_SCAN_BYTES
     for segment in image.get("segments") or ():
+        if remaining <= 0:
+            break
         if not segment.get("executable"):
             continue
         data = segment.get("data") or b""
-        scan = data[:MAX_XREF_SCAN_BYTES]
-        for offset in range(max(0, len(scan) - 8)):
+        scan = data[:remaining]
+        remaining -= len(scan)
+        # Include every offset where the smallest supported pointer width can
+        # fit. The previous ``len(scan) - 7`` bound skipped trailing 32-bit
+        # references whenever a scan ended with fewer than eight bytes.
+        order = "big" if _safe_text(image.get("endianness"), 12).casefold() in {"big", "be", "msb"} else "little"
+        bits = _safe_int_value(image.get("bits"), 0, minimum=0, maximum=128) or 0
+        widths = (8,) if bits >= 64 else (4,) if bits == 32 else (8, 4)
+        for offset in range(max(0, len(scan) - 3)):
             address = segment["vaddr"] + offset
             hit = None
-            for width in (8, 4):
+            for width in widths:
                 if offset + width > len(scan):
                     continue
-                value = int.from_bytes(scan[offset:offset + width], "little", signed=False)
+                value = int.from_bytes(scan[offset:offset + width], order, signed=False)
                 if value in targets:
                     hit = targets[value]
                     break
@@ -428,7 +664,7 @@ def _hardware_hints(strings, source):
     rows = []
     seen = set()
     for string_row in strings:
-        text = str(string_row.get("text") or "")
+        text = _safe_text(string_row.get("text"), MAX_STRING_LEN)
         for match in _HW_PATH_RE.finditer(text):
             path = match.group(0).rstrip(".,;)]}\"'")
             if path in seen or len(rows) >= 256:
@@ -465,16 +701,105 @@ def _hardware_hints(strings, source):
     return rows
 
 
+def _startup_candidates(image):
+    """SysV startup passes main in RDI, including musl's _start_c trampoline."""
+    entry = image.get("entry")
+    if image.get("arch") != "x86-64" or image.get("format") != "ELF" or entry is None:
+        return
+    decoder, _ = cfg_core._decoder("x86-64")
+    if not decoder:
+        return
+    start = entry
+    for depth in range(2):
+        raw = _function_window(image, start, 128)
+        candidate = None
+        for ins in decoder.disasm(raw, start, count=24):
+            b = bytes(ins.bytes)
+            if ins.mnemonic in ("call", "jmp"):
+                if candidate is not None and candidate != entry and _segment_for(image, candidate, True):
+                    yield candidate, "startup_argument"
+                    return
+                target = cfg_core._immediate_target(ins)
+                if target is not None and target != entry and start == entry and _segment_for(image, target, True):
+                    start = target
+                    break
+                return
+            if ins.mnemonic.startswith(("ret", "j")):
+                return
+            if ins.op_str.split(",")[0] in ("rdi", "edi", "di", "dil"):
+                candidate = _rdi_value(b, ins.address)
+        else:
+            return
+
+
+def _rdi_value(b, address):
+    if b.startswith(b"\xbf") and len(b) == 5:
+        return int.from_bytes(b[1:], "little")
+    if b.startswith(b"\x48\xc7\xc7") and len(b) == 7:
+        return int.from_bytes(b[3:], "little", signed=True)
+    if b.startswith(b"\x48\x8d\x3d") and len(b) == 7:
+        return address+7+int.from_bytes(b[3:], "little", signed=True)
+
+
+def _fallback_candidates(image):
+    """Bounded secondary seeds for stripped images. Never treat them as symbols."""
+    arch = image.get("arch", "")
+    if image.get("format") != "ELF" or not (arch == "x86-64" or arch.startswith("mips")):
+        return
+    budget = MAX_XREF_SCAN_BYTES
+    for seg in image.get("segments", []):
+        if not seg.get("executable") or budget <= 0:
+            continue
+        raw = seg["data"][:budget]
+        budget -= len(raw)
+        base = seg["vaddr"]
+        if arch == "x86-64":
+            counts = {}
+            for m in itertools.islice(re.finditer(b"\xe8", raw), 65536):
+                i = m.start()
+                if i+5 > len(raw):
+                    break
+                dst = i+5+struct.unpack_from("<i", raw, i+1)[0]
+                if 0 <= dst < len(raw) and raw[dst] not in (0, 0xcc, 0xff):
+                    counts[dst] = counts.get(dst, 0)+1
+            for dst, n in sorted(counts.items(), key=lambda pair: (-pair[1], pair[0])):
+                if n < 2:
+                    break
+                yield base+dst, "repeated_call_candidate"
+        else:
+            # addiu/daddiu sp,sp,-frame followed by sw/sd ra,offset(sp).
+            order = "<I" if image["endianness"] == "little" else ">I"
+            for i in range(0, len(raw)-4, 4):
+                op = struct.unpack_from(order, raw, i)[0]
+                if op >> 16 not in (0x27bd, 0x67bd) or not op & 0x8000 or op & 7:
+                    continue
+                frame = 65536-(op & 65535)
+                for j in range(i+4, min(i+40, len(raw)-3), 4):
+                    store = struct.unpack_from(order, raw, j)[0]
+                    if store >> 16 in (0xafbf, 0xffbf) and (store & 65535) < frame:
+                        yield base+i, "frame_candidate"
+                        break
+
+
 def analyze_image(data, *, name="blob", arch="", base=0, entry=None,
-                  max_functions=MAX_FUNCTIONS):
+                  max_functions=MAX_FUNCTIONS, source_truncated=False):
     """Load and analyze a local image with bounded call-target discovery."""
     image = load_image(data, name=name, arch=arch, base=base, entry=entry)
-    strings = _strings(image)
+    if source_truncated:
+        image["truncated"] = True
+    evidence_source = _evidence_source(image)
+    strings = _strings(image, evidence_source)
     _index_pointer_xrefs(image, strings)
-    hardware_hints = _hardware_hints(strings, image.get("name") or "")
+    hardware_hints = _hardware_hints(strings, evidence_source)
     seed_rows = _symbol_functions(image)
     if image.get("entry") is not None and _segment_for(image, image["entry"], True) is not None:
-        seed_rows.insert(0, {"address": image["entry"], "name": "entry", "size": 0, "source": "entry"})
+        existing = next((r for r in seed_rows if r["address"] == image["entry"]), None)
+        if existing:
+            seed_rows.remove(existing)
+        seed_rows.insert(0, existing or {"address": image["entry"], "name": "entry", "size": 0, "source": "entry"})
+        for target, source in _startup_candidates(image):
+            if not any(r["address"] == target for r in seed_rows):
+                seed_rows.insert(1, dict(address=target, name=f"sub_{target:x}", size=0, source=source))
     if not seed_rows:
         for segment in image.get("segments") or ():
             if segment.get("executable") and segment.get("size"):
@@ -482,36 +807,92 @@ def analyze_image(data, *, name="blob", arch="", base=0, entry=None,
                                   "size": 0, "source": "segment"})
                 break
     cap = _safe_int(max_functions, MAX_FUNCTIONS, 1, MAX_FUNCTIONS)
-    queue = list(seed_rows[:cap])
+    # Symbol sizes and the next known symbol boundary keep a function window
+    # from decoding into an adjacent symbol when the provider supplied a
+    # sparse or missing return instruction. Discovered call targets without a
+    # symbol retain the normal bounded preview window.
+    known_starts = {row.get("address") for row in seed_rows
+                    if isinstance(row.get("address"), int)}
+
+    # The call-target work-list is bounded by ``cap`` but can still contain
+    # hundreds of discovered functions. Keep FIFO discovery deterministic
+    # without paying list ``pop(0)``'s O(n) shift on every function.
+    queue = deque(seed_rows[:cap])
     queued = {row["address"] for row in queue}
     functions = []
     function_map = {}
     relations = []
-    cfg_truncated = False
-    while queue and len(functions) < cap:
-        seed = queue.pop(0)
+    cfg_truncated = len(seed_rows) > cap
+    fallback = _fallback_candidates(image)
+    while len(functions) < cap:
+        if not queue:
+            candidate = next(((a, src) for a, src in fallback if a not in queued), None)
+            if not candidate:
+                break
+            addr, src = candidate
+            queued.add(addr)
+            known_starts.add(addr)
+            queue.append(dict(address=addr, name=f"sub_{addr:x}", source=src, size=0))
+        seed = queue.popleft()
         address = seed["address"]
         if address in function_map:
             continue
-        raw = _function_window(image, address)
+        raw = _function_window(image, address, _function_limit(seed, address, known_starts))
         if not raw:
             continue
+        # Use the content identity for instruction/edge evidence as well as
+        # functions and strings. A moved copy of the same binary must not
+        # invalidate CFG evidence references merely because its path changed.
         cfg = cfg_core.analyze_bytes(raw, arch=image.get("arch") or arch or "unknown",
-                                     base=address, entry=address, source=image.get("name") or "",
+                                     base=address, entry=address, source=evidence_source,
                                      max_bytes=MAX_FUNCTION_BYTES, max_instructions=8_000,
                                      max_blocks=2_000, max_edges=4_000)
-        cfg_truncated = cfg_truncated or bool(cfg.get("truncated"))
+        if not cfg.get("decoder_available"):
+            image.setdefault("diagnostics", []).append(cfg.get("reason") or "解码器不可用")
+            cfg_truncated = True
+            break
+        cfg_truncated = cfg_truncated or bool(cfg.get("truncated")) or bool(cfg.get("decode_error"))
         insns = cfg.get("instructions") or []
         end = max((int(row.get("address", address)) + int(row.get("size", 0) or 0)
                    for row in insns if isinstance(row, dict)), default=address)
+        # A direct unconditional transfer that leaves this bounded function
+        # window is a common tail-call shape.  CFG cannot prove the callee's
+        # ABI or whether the jump reaches a shared epilogue, so retain it as a
+        # low-confidence candidate instead of silently dropping the relation.
+        # Conditional branches and register-indirect transfers remain unknown.
+        tail_call_candidates = []
+        for transfer in (cfg.get("unknown") or ()):
+            if not isinstance(transfer, dict):
+                continue
+            transfer_kind = _safe_text(transfer.get("transfer"), 32).casefold()
+            status = _safe_text(transfer.get("status"), 32).casefold()
+            if transfer_kind != "unconditional" or status not in {"", "direct", "resolved"}:
+                continue
+            target = reverse_core.parse_address(transfer.get("target"))
+            if target is None or target == address or _segment_for(image, target, True) is None:
+                continue
+            if len(tail_call_candidates) >= MAX_RELATIONS:
+                break
+            tail_call_candidates.append({
+                "source": transfer.get("address"),
+                "target": target,
+                "kind": "tail_call_candidate",
+                "status": "inferred",
+                "evidence_id": transfer.get("evidence_id"),
+                "confidence": 0.46,
+                "note": "函数窗口外的直接无条件跳转，可能是尾调用或共享尾部",
+            })
         name_value = _safe_text(seed.get("name"), 256) or f"sub_{address:x}"
-        fn = {"evidence_id": reverse_core.stable_function_id(image.get("name"), address, name_value),
+        fn = {"evidence_id": reverse_core.stable_function_id(evidence_source, address, name_value),
               "address": address, "name": name_value, "size": max(0, end - address),
               "end": end if end >= address else address, "source": seed.get("source", "discovered"),
-              "coverage": "partial" if cfg.get("truncated") else "complete",
-              "cfg": {"stats": cfg.get("stats") or {}, "truncated": bool(cfg.get("truncated")),
-                      "unknown": (cfg.get("unknown") or [])[:64]},
-              "confidence": 0.95 if seed.get("source") in ("symbol", "entry") else 0.72}
+              "coverage": "partial" if cfg.get("truncated") or cfg.get("decode_error") else "complete",
+              "cfg": {"evidence_source": evidence_source, "stats": cfg.get("stats") or {},
+                      "truncated": bool(cfg.get("truncated")),
+                      "unknown": (cfg.get("unknown") or [])[:64],
+                      "tail_call_candidates": tail_call_candidates[:64]},
+              "confidence": 0.95 if seed.get("source") in ("symbol", "entry") else
+                            0.5 if seed.get("source", "").endswith("_candidate") else 0.72}
         functions.append(fn)
         function_map[address] = fn
         for call in (cfg.get("calls") or [])[:MAX_RELATIONS]:
@@ -520,23 +901,56 @@ def analyze_image(data, *, name="blob", arch="", base=0, entry=None,
             target = reverse_core.parse_address(call.get("target"))
             if target is None:
                 continue
+            if len(relations) >= MAX_RELATIONS:
+                cfg_truncated = True
+                break
             relations.append({"caller": {"ea": address, "name": name_value},
                               "callee": {"ea": target, "name": f"sub_{target:x}"},
                               "kind": "call", "confidence": call.get("confidence", 0.82),
-                              "ref": call.get("address")})
+                              "ref": call.get("address", call.get("source"))})
             if target not in queued and len(queued) < cap and _segment_for(image, target, True) is not None:
+                known_starts.add(target)
                 queued.add(target)
                 queue.append({"address": target, "name": f"sub_{target:x}", "size": 0, "source": "call"})
-    if len(functions) >= cap and queue:
+        for tail in tail_call_candidates:
+            target = tail.get("target")
+            if target is None:
+                continue
+            if len(relations) >= MAX_RELATIONS:
+                cfg_truncated = True
+                break
+            relations.append({"caller": {"ea": address, "name": name_value},
+                              "callee": {"ea": target, "name": f"sub_{target:x}"},
+                              "kind": "tail_call_candidate", "confidence": tail.get("confidence", 0.46),
+                              "ref": tail.get("source") or tail.get("evidence_id")})
+            if target not in queued and len(queued) < cap and _segment_for(image, target, True) is not None:
+                known_starts.add(target)
+                queued.add(target)
+                queue.append({"address": target, "name": f"sub_{target:x}", "size": 0, "source": "tail_call_candidate"})
+    if len(functions) >= cap:
         cfg_truncated = True
-    graph = reverse_core.build_function_dossiers(functions, relations, source=image.get("name") or "",
+    graph = reverse_core.build_function_dossiers(functions, relations, source=evidence_source,
                                                  max_functions=cap, max_edges=MAX_RELATIONS)
-    coverage_status = "partial" if image.get("truncated") or cfg_truncated else "complete"
+    entry_only = (image.get("format") in ("ELF", "PE") and len(functions) == 1
+                  and functions[0].get("source") == "entry")
+    has_unresolved_flow = any(bool((fn.get("cfg") or {}).get("unknown")) for fn in functions)
+    exec_bytes = sum(int(seg.get("size") or 0) for seg in (image.get("segments") or ()) if seg.get("executable"))
+    fn_bytes = sum(int(fn.get("size") or 0) for fn in functions)
+    stripped_uncovered = (image.get("format") in ("ELF", "PE") and not image.get("symbols")
+                          and exec_bytes > 4096 and fn_bytes * 2 < exec_bytes)
+    coverage_status = ("partial" if image.get("truncated") or cfg_truncated or entry_only
+                       or has_unresolved_flow or stripped_uncovered or not functions else "complete")
     limitations = ["仅分析已读入的本地字节窗口", "调用目标和符号发现受数量上限约束"]
+    if entry_only or not functions:
+        limitations.append("仅识别入口，未确认其他函数" if entry_only else "未识别函数")
+    if has_unresolved_flow:
+        limitations.append("存在未解析的间接调用/跳转或解码中断，函数发现未覆盖全部控制流")
+    if stripped_uncovered:
+        limitations.append("目标无符号表，可执行段仍有大量未遍历代码")
     if image.get("format") == "raw":
         limitations.append("裸镜像没有容器元数据，架构和基址必须由调用方提供")
     if cfg_truncated:
-        limitations.append("至少一个函数的 CFG 达到边界")
+        limitations.append("函数发现或指令解码未覆盖全部目标")
     graph["coverage"] = {"status": coverage_status, "discovery": True,
                           "limited_directions": ["indirect_calls", "unmapped_data_refs"],
                           "limitations": limitations, "diagnostics": image.get("diagnostics") or []}
@@ -545,6 +959,7 @@ def analyze_image(data, *, name="blob", arch="", base=0, entry=None,
                          for segment in image.get("segments") or ()],
             "symbols": image.get("symbols") or [], "strings": strings,
             "hardware_hints": hardware_hints,
+            "evidence_source": evidence_source,
             "functions": functions, "function_graph": graph,
             "coverage": graph["coverage"], "stats": {
                 "functions": len(functions), "symbols": len(image.get("symbols") or []),
@@ -556,18 +971,26 @@ def analyze_image(data, *, name="blob", arch="", base=0, entry=None,
 def analyze_path(path, *, arch="", base=0, entry=None, max_bytes=MAX_IMAGE_BYTES,
                  max_functions=MAX_FUNCTIONS):
     """Read at most ``max_bytes`` from one existing local file and analyze it."""
-    p = Path(str(path or "")).expanduser()
     try:
+        # Keep the direct API safe as well as the HTTP boundary.  A caller can
+        # invoke this function with a hostile str/PathLike subclass, so never
+        # call its overloaded conversion before the bounded scalar policy.
+        if type(path) not in (str, type(Path())):
+            raise ValueError("路径类型无效")
+        raw_path = str(path)
+        if len(raw_path) > 4096 or any(ord(c) < 32 for c in raw_path):
+            raise ValueError("路径无效")
+        p = Path(raw_path).expanduser()
         size = p.stat().st_size
         if not p.is_file():
             raise ValueError("目标不是普通文件")
         cap = _safe_int(max_bytes, MAX_IMAGE_BYTES, 1, MAX_IMAGE_BYTES)
         with p.open("rb") as fh:
             raw = fh.read(cap + 1)
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RuntimeError, UnicodeError) as exc:
         raise RuntimeError(f"无法读取原生目标: {exc}") from exc
-    result = analyze_image(raw[:cap], name=str(p), arch=arch, base=base, entry=entry,
-                           max_functions=max_functions)
+    result = analyze_image(raw[:cap], name=_safe_text(p, 4096), arch=arch, base=base, entry=entry,
+                           max_functions=max_functions, source_truncated=size > cap)
     result["image"]["file_size"] = size
     result["image"]["truncated"] = bool(size > cap or result["image"].get("truncated"))
     if size > cap and "文件超过本地分析窗口" not in result["coverage"]["limitations"]:

@@ -14,6 +14,8 @@ import ntpath
 import os
 import posixpath
 import re
+from .safe_text import (safe_text as _bounded_safe_text,
+                        safe_int as _safe_int_value, safe_float as _safe_float_value)
 
 MAX_NODES = 600
 MAX_EDGES = 800
@@ -21,14 +23,75 @@ MAX_LOCATIONS_PER_FINDING = 128
 _ADDR_RE = re.compile(r"(?<![0-9A-Za-z_])0x[0-9a-fA-F]{1,16}(?![0-9a-fA-F])")
 
 
+def _safe_text(value, limit=1024):
+    """Convert hostile report scalars without letting ``__str__`` escape."""
+    try:
+        cap = _safe_int_value(limit, 1024, minimum=0)
+    except Exception:
+        cap = 1024
+    return _bounded_safe_text(value, cap, clean=True)
+
+
 def _bounded_rows(value, cap):
     """Return at most ``cap`` iterable rows, treating scalar/mapping input as empty."""
     if isinstance(value, (str, bytes, bytearray, dict)) or value is None:
-        return ()
+        return iter(())
     try:
-        return itertools.islice(iter(value), max(0, int(cap)))
-    except (TypeError, ValueError, OverflowError):
-        return ()
+        limit = _safe_int_value(cap, 0, minimum=0)
+        iterator = iter(value)
+    except Exception:
+        return iter(())
+
+    def safe_rows():
+        # ``islice`` is lazy, so exceptions from a hostile generator used to
+        # escape the boundary later, while the graph was being built.  Consume
+        # only the bounded prefix and turn any iterator failure into a clean
+        # end-of-input marker.
+        for _ in range(limit):
+            try:
+                yield next(iterator)
+            except StopIteration:
+                return
+            except Exception:
+                return
+
+    return safe_rows()
+
+
+def _bounded_rows_with_flag(value, cap):
+    """Return bounded rows plus whether another row was dropped.
+
+    ``islice`` deliberately hides overflow, which made the graph report
+    ``truncated: false`` after silently dropping narrative chains.  The
+    pipeline uses JSON lists, but this helper also handles one-shot iterators
+    without materialising an untrusted collection.
+    """
+    if isinstance(value, (str, bytes, bytearray, dict)) or value is None:
+        return (), False
+    try:
+        limit = _safe_int_value(cap, 0, minimum=0)
+        iterator = iter(value)
+    except Exception:
+        # A non-iterable or broken iterator is incomplete untrusted input.
+        return (), True
+    rows = []
+    for _ in range(limit):
+        try:
+            rows.append(next(iterator))
+        except StopIteration:
+            return rows, False
+        except Exception:
+            # We cannot know whether more rows exist after an iterator error.
+            # Mark the result incomplete so callers never present it as an
+            # exhaustive graph.
+            return rows, True
+    try:
+        next(iterator)
+    except StopIteration:
+        return rows, False
+    except Exception:
+        return rows, True
+    return rows, True
 
 
 def _mapping(value):
@@ -37,7 +100,7 @@ def _mapping(value):
 
 
 def _norm_path(value: str) -> str:
-    raw = str(value or "").strip()
+    raw = _safe_text(value).strip()
     text = raw.replace("\\", "/")
     if not text:
         return ""
@@ -65,34 +128,31 @@ def _identity_token(value):
     directory move while the displayed source path remains navigable.
     """
     if isinstance(value, dict):
-        digest = str(value.get("digest") or value.get("sha256") or "").strip().lower()
+        digest = _safe_text(value.get("digest") or value.get("sha256"), 128).strip().lower()
         if re.fullmatch(r"[0-9a-f]{32,128}", digest):
-            algorithm = str(value.get("algorithm") or "sha256").strip().lower()[:16]
+            algorithm = _safe_text(value.get("algorithm") or "sha256", 16).strip().lower()
             complete = "full" if value.get("complete", True) else "sampled"
             return f"{algorithm}:{digest}:{complete}"
         return ""
-    text = str(value or "").strip().lower()
+    text = _safe_text(value, 180).strip().lower()
     return text[:180] if re.fullmatch(r"[a-z0-9_.:-]{8,180}", text) else ""
 
 
 def _node_id(layer: str, path: str, label: str, source_identity="") -> str:
     identity = _identity_token(source_identity)
     source_key = f"identity:{identity}" if identity else f"path:{_norm_path(path)}"
-    key = "|".join((str(layer or "").strip().lower(), source_key,
-                    str(label or "").strip().lower()))
+    key = "|".join((_safe_text(layer, 64).strip().lower(), source_key,
+                    _safe_text(label, 400).strip().lower()))
     digest = hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:16]
-    safe_layer = re.sub(r"[^a-z0-9_]+", "_", str(layer or "evidence").lower()).strip("_") or "evidence"
+    safe_layer = re.sub(r"[^a-z0-9_]+", "_", _safe_text(layer, 64).lower()).strip("_") or "evidence"
     return f"ev-{safe_layer}-{digest}"
 
 
 def _confidence(hop: dict, layer_index: int) -> float:
     raw = hop.get("confidence")
-    try:
-        value = float(raw)
-        if math.isfinite(value) and 0 <= value <= 1:
-            return round(value, 3)
-    except (TypeError, ValueError):
-        pass
+    value = _safe_float_value(raw, None, minimum=0.0, maximum=1.0)
+    if value is not None:
+        return round(value, 3)
     # 直接带 action 的跳转有明确定位，纯文本描述属于推断。
     value = 0.9 if isinstance(hop.get("action"), dict) and hop.get("action") else 0.68
     if layer_index > 0:
@@ -101,13 +161,10 @@ def _confidence(hop: dict, layer_index: int) -> float:
 
 
 def _safe_confidence(value, default=0.68) -> float:
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        number = float(default)
-    if not math.isfinite(number):
-        number = float(default)
-    return round(max(0.0, min(1.0, number)), 3)
+    number = _safe_float_value(value, _safe_float_value(default, 0.68,
+                                                        minimum=0.0, maximum=1.0),
+                               minimum=0.0, maximum=1.0)
+    return round(number if number is not None else 0.68, 3)
 
 
 _PROVENANCE_ALIASES = {
@@ -124,7 +181,7 @@ _PROVENANCE_ALIASES = {
 
 def _provenance(value=None, *, confidence=None, default="inferred") -> str:
     """Normalize untrusted provenance labels to four reviewable categories."""
-    raw = str(value or "").strip()
+    raw = _safe_text(value, 80).strip()
     key = raw.casefold().replace("-", "_").replace(" ", "_")
     if not key:
         try:
@@ -141,7 +198,7 @@ def _provenance(value=None, *, confidence=None, default="inferred") -> str:
 def _edge_provenance(relation, explicit=None, confidence=None) -> str:
     if explicit:
         return _provenance(explicit, confidence=confidence, default="inferred")
-    rel = str(relation or "").strip().casefold()
+    rel = _safe_text(relation, 120).strip().casefold()
     if rel.endswith("unknown") or rel in {"cfg_dataflow_unknown", "cfg_unknown"}:
         return "unknown"
     if rel.startswith("cfg_") or rel in {"contains", "contains_partition", "routes", "declares"}:
@@ -158,6 +215,8 @@ def build(report: dict) -> dict:
                 "nodes": [], "edges": [], "truncated": False}
     nodes: dict[str, dict] = {}
     edges: dict[tuple[str, str, str], dict] = {}
+    node_budget_hit = False
+    edge_budget_hit = False
     source_identities = _mapping(report.get("source_identities"))
 
     def identity_for(path, extra=None):
@@ -175,14 +234,17 @@ def build(report: dict) -> dict:
 
     def add_node(layer, path, label, *, confidence=None, extra=None, provenance=None,
                  source_identity=None):
-        label = str(label or "").strip()[:400]
-        path = str(path or "").strip()[:1024]
-        layer = str(layer or "unknown").strip()[:64] or "unknown"
+        nonlocal node_budget_hit
+        label = _safe_text(label, 400).strip()
+        path = _safe_text(path, 1024).strip()
+        layer = _safe_text(layer or "unknown", 64).strip() or "unknown"
         if not label and not path:
             return ""
         extra_map = extra if isinstance(extra, dict) else {}
         identity = source_identity if source_identity is not None else identity_for(path, extra_map)
         eid = _node_id(layer, path, label, identity)
+        if eid not in nodes and len(nodes) >= MAX_NODES:
+            node_budget_hit = True
         if eid not in nodes and len(nodes) < MAX_NODES:
             addr = _ADDR_RE.search(label)
             node_provenance = _provenance(
@@ -218,6 +280,8 @@ def build(report: dict) -> dict:
                     "offset", "partition", "designator", "net", "node",
                     "address", "base", "peripheral", "register", "format",
                     "size", "stage", "status", "source_evidence_id",
+                    "validation_status", "source_offset", "source_size",
+                    "next_scan_offset", "next_scan_size",
                 ):
                     if key not in extra or extra[key] in (None, ""):
                         continue
@@ -241,11 +305,15 @@ def build(report: dict) -> dict:
         return eid if eid in nodes else ""
 
     def add_edge(source, target, relation, *, confidence=None, chain_id="", provenance=None):
-        if not source or not target or source == target or len(edges) >= MAX_EDGES:
+        nonlocal edge_budget_hit
+        if not source or not target or source == target:
             return
-        relation = str(relation or "related").strip()[:120] or "related"
+        relation = _safe_text(relation or "related", 120).strip() or "related"
         key = (source, target, relation)
         if key in edges:
+            return
+        if len(edges) >= MAX_EDGES:
+            edge_budget_hit = True
             return
         confidence = confidence if confidence is not None else min(
             nodes.get(source, {}).get("confidence", 0.68),
@@ -259,7 +327,7 @@ def build(report: dict) -> dict:
             "provenance": _edge_provenance(relation, provenance, confidence),
         }
         if chain_id:
-            edges[key]["chain_id"] = str(chain_id)[:120]
+            edges[key]["chain_id"] = _safe_text(chain_id, 120)
 
     # Reserve the durable layer and firmware-container anchors before free-form
     # chains and findings consume the bounded node budget.  Reports are
@@ -279,8 +347,10 @@ def build(report: dict) -> dict:
         if (_stage_name not in _reserved_labels or not isinstance(_stage, dict)
                 or not _stage.get("present")):
             continue
-        _path = _stage.get("path") or _stage.get("firmware_path") or _stage.get("static_path") or ""
-        _label = _stage.get("name") or _stage.get("title") or _reserved_labels[_stage_name]
+        _path = _safe_text(_stage.get("path") or _stage.get("firmware_path")
+                           or _stage.get("static_path"), 1024)
+        _label = _safe_text(_stage.get("name") or _stage.get("title")
+                            or _reserved_labels[_stage_name], 240)
         add_node(_stage_name, _path, f"{_reserved_labels[_stage_name]}: {_label}",
                  confidence=0.95, extra={"stage": _stage_name}, provenance="provider")
     _reserved_fw = reserved_stages.get("firmware")
@@ -289,21 +359,29 @@ def build(report: dict) -> dict:
         for _part in _bounded_rows(_reserved_fw.get("partitions"), 32):
             if not isinstance(_part, dict):
                 continue
-            _name = str(_part.get("name") or "partition").strip()[:160]
+            _name = _safe_text(_part.get("name") or "partition", 160).strip()
             try:
-                _offset = int(_part.get("offset") or 0)
-                _size = int(_part.get("size") or 0)
-            except (TypeError, ValueError, OverflowError):
+                _offset = _safe_int_value(_part.get("offset"), 0, minimum=0)
+                _size = _safe_int_value(_part.get("size"), 0, minimum=0)
+                if _offset is None or _size is None:
+                    continue
+            except Exception:
                 continue
             add_node(
                 "firmware", _fw_path,
                 f"分区 {_name} @ 0x{max(0, _offset):x}", confidence=0.94,
                 extra={"partition": _name, "offset": max(0, _offset),
-                       "size": max(0, _size), "format": _part.get("format") or ""},
+                       "size": max(0, _size), "format": _part.get("format") or "",
+                       "validation_status": _part.get("validation_status") or "not_provided",
+                       "source_offset": _part.get("source_offset", _offset),
+                       "source_size": _part.get("source_size", _size),
+                       "next_scan_offset": _part.get("next_scan_offset", _offset),
+                       "next_scan_size": _part.get("next_scan_size", _size)},
                 provenance="provider",
             )
 
-    for chain in _bounded_rows(report.get("chains"), 80):
+    chains, chains_truncated = _bounded_rows_with_flag(report.get("chains"), 80)
+    for chain in chains:
         if not isinstance(chain, dict):
             continue
         previous = ""
@@ -328,7 +406,8 @@ def build(report: dict) -> dict:
                 add_edge(previous, eid, "causal", chain_id=chain.get("id") or "")
             previous = eid
 
-    for finding in _bounded_rows(report.get("findings"), MAX_EDGES):
+    findings, findings_truncated = _bounded_rows_with_flag(report.get("findings"), MAX_EDGES)
+    for finding in findings:
         if not isinstance(finding, dict):
             continue
         for loc in _bounded_rows(finding.get("locations"), MAX_LOCATIONS_PER_FINDING):
@@ -367,12 +446,12 @@ def build(report: dict) -> dict:
     for pin in _bounded_rows(hw.get("pin_map"), 80):
         if not isinstance(pin, dict):
             continue
-        periph = str(pin.get("peripheral") or "").strip()
+        periph = _safe_text(pin.get("peripheral"), 160).strip()
         periph_id = add_node("hardware", hw.get("path") or "", periph or "板图接口",
                              confidence=0.82, extra={"peripheral": periph})
         add_edge(board_id, periph_id, "contains")
         for net in _bounded_rows(pin.get("nets"), 8):
-            net_name = str(net or "").strip()
+            net_name = _safe_text(net, 160).strip()
             if not net_name:
                 continue
             net_id = add_node("hardware", hw.get("path") or "", f"网络 {net_name}",
@@ -386,9 +465,9 @@ def build(report: dict) -> dict:
     for periph in _bounded_rows(hm.get("peripherals"), 120):
         if not isinstance(periph, dict):
             continue
-        name = str(periph.get("name") or "peripheral").strip()
-        node = str(periph.get("node") or "").strip()
-        base = str(periph.get("base") or "").strip()
+        name = _safe_text(periph.get("name") or "peripheral", 160).strip()
+        node = _safe_text(periph.get("node"), 240).strip()
+        base = _safe_text(periph.get("base"), 80).strip()
         label = f"{name}"
         if base:
             label += f" @ {base}"
@@ -396,6 +475,27 @@ def build(report: dict) -> dict:
                        extra={"node": node, "base": base})
         periph_ids[name.casefold()] = pid
         add_edge(hwmap_id, pid, "declares")
+        # Keep pinctrl references and decoded pin names as first-class,
+        # reviewable nodes.  A plain list on the peripheral record is easy to
+        # lose in a report diff and gives the UI no cross-layer hop to follow.
+        for ref in _bounded_rows(periph.get("pinctrl"), 4):
+            ref_text = _safe_text(ref, 160).strip()
+            if not ref_text:
+                continue
+            pinctrl_id = add_node("hwmap", hwmap_path, f"pinctrl {ref_text}",
+                                  confidence=0.86,
+                                  extra={"node": ref_text, "stage": "pinctrl"},
+                                  provenance="provider")
+            add_edge(pid, pinctrl_id, "configures", confidence=0.84)
+        for pin in _bounded_rows(periph.get("pins"), 16):
+            pin_text = _safe_text(pin, 160).strip()
+            if not pin_text:
+                continue
+            pin_id = add_node("hwmap", hwmap_path, f"引脚 {pin_text}",
+                              confidence=0.82,
+                              extra={"node": pin_text, "stage": "pin"},
+                              provenance="provider")
+            add_edge(pid, pin_id, "routes_pin", confidence=0.8)
 
     # Board-correlation records expose the designator -> net -> DT node chain.
     for item in _bounded_rows(hm.get("correlation_items"), 120):
@@ -429,25 +529,32 @@ def build(report: dict) -> dict:
     for part in _bounded_rows(fw.get("partitions"), 32):
         if not isinstance(part, dict):
             continue
-        name = str(part.get("name") or "partition").strip()[:160]
+        name = _safe_text(part.get("name") or "partition", 160).strip()
         try:
-            offset = int(part.get("offset") or 0)
-            size = int(part.get("size") or 0)
-        except (TypeError, ValueError, OverflowError):
+            offset = _safe_int_value(part.get("offset"), 0, minimum=0)
+            size = _safe_int_value(part.get("size"), 0, minimum=0)
+            if offset is None or size is None:
+                continue
+        except Exception:
             continue
         label = f"分区 {name} @ 0x{max(0, offset):x}"
         pid = add_node(
             "firmware", fw.get("firmware_path") or static_path, label,
             confidence=0.94,
             extra={"partition": name, "offset": max(0, offset),
-                   "size": max(0, size), "format": part.get("format") or ""},
+                   "size": max(0, size), "format": part.get("format") or "",
+                   "validation_status": part.get("validation_status") or "not_provided",
+                   "source_offset": part.get("source_offset", offset),
+                   "source_size": part.get("source_size", size),
+                   "next_scan_offset": part.get("next_scan_offset", offset),
+                   "next_scan_size": part.get("next_scan_size", size)},
         )
         if pid:
             partition_ids[name.casefold()] = pid
             add_edge(fw_id, pid, "contains_partition", confidence=0.94)
 
     def _partition_for_path(source_path):
-        source_name = os.path.basename(str(source_path or "").replace("\\", "/")).casefold()
+        source_name = os.path.basename(_safe_text(source_path, 1024).replace("\\", "/")).casefold()
         if not source_name:
             return ""
         for name, pid in partition_ids.items():
@@ -459,50 +566,91 @@ def build(report: dict) -> dict:
     for mmio in _bounded_rows(fw.get("mmio_items"), 120):
         if not isinstance(mmio, dict):
             continue
-        reg = str(mmio.get("register") or "MMIO").strip()
-        addr = str(mmio.get("mmio_hex") or "").strip()
+        reg = _safe_text(mmio.get("register") or "MMIO", 160).strip()
+        addr = _safe_text(mmio.get("mmio_hex"), 80).strip()
         rid = add_node("firmware", static_path, f"{reg} {addr}".strip(),
                        confidence=0.88, extra={"address": addr, "register": reg})
         add_edge(fw_id, rid, "references")
         for fn in _bounded_rows(mmio.get("functions"), 8):
             if not isinstance(fn, dict):
                 continue
-            name = str(fn.get("name") or "subroutine").strip()
+            name = _safe_text(fn.get("name") or "subroutine", 160).strip()
             ea = fn.get("ea")
-            ea_text = f"0x{int(ea):x}" if isinstance(ea, int) else str(ea or "")
+            parsed_ea = _safe_int_value(ea, None, minimum=0)
+            ea_text = f"0x{parsed_ea:x}" if parsed_ea is not None else _safe_text(ea, 80)
             fid = add_node("firmware", static_path, f"函数 {name} {ea_text}".strip(),
                            confidence=0.92, extra={"address": ea_text})
             add_edge(rid, fid, "mmio_xref", confidence=0.86)
             add_edge(_partition_for_path(static_path), fid, "contains_function", confidence=0.82)
 
+    # The function index is intentionally separate from MMIO xrefs.  A
+    # function can be relevant to a peripheral through a call chain even when
+    # the current decoder did not recover a direct register access.  Keeping a
+    # bounded index makes that uncertainty explicit and gives the UI a stable
+    # function-level target for later cross-layer enrichment.
+    for fn in _bounded_rows(fw.get("function_index"), 256):
+        if not isinstance(fn, dict):
+            continue
+        name = _safe_text(fn.get("name") or "subroutine", 160).strip()
+        try:
+            ea = _safe_int_value(fn.get("ea"), None, minimum=0)
+            if ea is None:
+                raise ValueError("invalid address")
+            ea_text = f"0x{ea:x}"
+        except Exception:
+            continue
+        size = fn.get("size")
+        fid = add_node(
+            "firmware", static_path, f"函数索引 {name} {ea_text}",
+            confidence=0.9,
+            extra={"address": ea_text, "size": size, "stage": "function_index"},
+            provenance="provider",
+        )
+        add_edge(fw_id, fid, "contains_function", confidence=0.9)
+        add_edge(_partition_for_path(static_path), fid, "contains_function", confidence=0.82)
+
     # The independent CFG decoder adds a reviewable second hop below each
     # MMIO-referenced function.  Block IDs and edge IDs come from cfg_core,
     # while graph IDs remain owned by this module so exports use one namespace.
-    for anchor in _bounded_rows(fw.get("cfg_anchors"), 12):
+    # CFG anchors are a high-value reverse-engineering input.  They used to be
+    # consumed through the silent bounded iterator, which meant a report with
+    # more functions/blocks than the graph budget could look complete even
+    # though the tail had been dropped.  Keep the bounded prefix, but retain an
+    # explicit truncation bit for the graph and session manifest.
+    cfg_anchors, cfg_anchors_truncated = _bounded_rows_with_flag(fw.get("cfg_anchors"), 12)
+    cfg_blocks_truncated = False
+    cfg_edges_truncated = False
+    cfg_dataflow_truncated = False
+    for anchor in cfg_anchors:
         if not isinstance(anchor, dict):
             continue
-        name = str(anchor.get("function_name") or "subroutine").strip()[:160]
+        name = _safe_text(anchor.get("function_name") or "subroutine", 160).strip()
         ea = anchor.get("function_ea")
         try:
-            ea_text = f"0x{int(ea):x}" if ea is not None else ""
-        except (TypeError, ValueError, OverflowError):
-            ea_text = str(ea or "")[:40]
+            parsed_ea = _safe_int_value(ea, None, minimum=0)
+            ea_text = f"0x{parsed_ea:x}" if parsed_ea is not None else ""
+        except Exception:
+            ea_text = _safe_text(ea, 40)
         fid = add_node("firmware", static_path, f"函数 {name} {ea_text}".strip(),
                        confidence=0.92, extra={"address": ea_text, "stage": "function"})
         add_edge(_partition_for_path(static_path), fid, "contains_function", confidence=0.82)
         block_ids = {}
-        for block in _bounded_rows(anchor.get("blocks"), 128):
+        blocks, blocks_truncated = _bounded_rows_with_flag(anchor.get("blocks"), 128)
+        cfg_blocks_truncated = cfg_blocks_truncated or blocks_truncated
+        for block in blocks:
             if not isinstance(block, dict):
                 continue
             start = block.get("start")
             end = block.get("end")
             try:
-                start_text = f"0x{int(start):x}" if start is not None else "?"
-                end_text = f"0x{int(end):x}" if end is not None else "?"
-            except (TypeError, ValueError, OverflowError):
-                start_text, end_text = str(start or "?")[:40], str(end or "?")[:40]
+                parsed_start = _safe_int_value(start, None, minimum=0)
+                parsed_end = _safe_int_value(end, None, minimum=0)
+                start_text = f"0x{parsed_start:x}" if parsed_start is not None else "?"
+                end_text = f"0x{parsed_end:x}" if parsed_end is not None else "?"
+            except Exception:
+                start_text, end_text = _safe_text(start or "?", 40), _safe_text(end or "?", 40)
             label = f"CFG 基本块 {start_text}-{end_text}"
-            raw_id = str(block.get("evidence_id") or "")[:80]
+            raw_id = _safe_text(block.get("evidence_id"), 80)
             bid = add_node(
                 "firmware", static_path, label,
                 confidence=block.get("confidence") if isinstance(block.get("confidence"), (int, float)) else 0.7,
@@ -512,63 +660,68 @@ def build(report: dict) -> dict:
             if raw_id and bid:
                 block_ids[raw_id] = bid
             add_edge(fid, bid, "cfg_contains", confidence=0.78)
-        for edge in _bounded_rows(anchor.get("edges"), 256):
+        edges_for_anchor, edges_truncated = _bounded_rows_with_flag(anchor.get("edges"), 256)
+        cfg_edges_truncated = cfg_edges_truncated or edges_truncated
+        for edge in edges_for_anchor:
             if not isinstance(edge, dict):
                 continue
-            src = block_ids.get(str(edge.get("source") or "")[:80])
-            dst = block_ids.get(str(edge.get("target") or "")[:80])
+            src = block_ids.get(_safe_text(edge.get("source"), 80))
+            dst = block_ids.get(_safe_text(edge.get("target"), 80))
             if not src or not dst:
                 continue
-            kind = str(edge.get("kind") or "flow")[:40]
+            kind = _safe_text(edge.get("kind") or "flow", 40)
             confidence = edge.get("confidence") if isinstance(edge.get("confidence"), (int, float)) else 0.6
             add_edge(src, dst, f"cfg_{kind}", confidence=confidence)
         instruction_blocks = {}
-        for block in _bounded_rows(anchor.get("blocks"), 128):
+        for block in blocks:
             if not isinstance(block, dict):
                 continue
-            bid = block_ids.get(str(block.get("evidence_id") or "")[:80])
+            bid = block_ids.get(_safe_text(block.get("evidence_id"), 80))
             if not bid:
                 continue
             for instruction_id in _bounded_rows(block.get("instructions"), 128):
-                instruction_blocks[str(instruction_id)[:80]] = bid
+                instruction_blocks[_safe_text(instruction_id, 80)] = bid
         dataflow = _mapping(anchor.get("dataflow"))
-        for link in _bounded_rows(dataflow.get("links"), 256):
+        links, links_truncated = _bounded_rows_with_flag(dataflow.get("links"), 256)
+        unknown_rows, unknown_truncated = _bounded_rows_with_flag(dataflow.get("unknown"), 32)
+        cfg_dataflow_truncated = cfg_dataflow_truncated or links_truncated or unknown_truncated
+        for link in links:
             if not isinstance(link, dict):
                 continue
-            source_block = instruction_blocks.get(str(link.get("source") or "")[:80])
-            target_block = instruction_blocks.get(str(link.get("target") or "")[:80])
-            register = str(link.get("register") or "reg")[:32]
-            definition = str(link.get("definition_address") or "?")[:40]
-            use = str(link.get("use_address") or "?")[:40]
+            source_block = instruction_blocks.get(_safe_text(link.get("source"), 80))
+            target_block = instruction_blocks.get(_safe_text(link.get("target"), 80))
+            register = _safe_text(link.get("register") or "reg", 32)
+            definition = _safe_text(link.get("definition_address") or "?", 40)
+            use = _safe_text(link.get("use_address") or "?", 40)
             fact = add_node(
                 "firmware", static_path,
                 f"数据流 {register} {definition}->{use}",
                 confidence=link.get("confidence") if isinstance(link.get("confidence"), (int, float)) else 0.5,
                 extra={"address": use, "stage": "dataflow", "register": register,
-                       "source_evidence_id": str(link.get("evidence_id") or "")[:80]},
+                       "source_evidence_id": _safe_text(link.get("evidence_id"), 80)},
             )
             if source_block and fact:
                 add_edge(source_block, fact, "cfg_dataflow_def", confidence=link.get("confidence", 0.5))
             if fact and target_block:
                 add_edge(fact, target_block, "cfg_dataflow_use", confidence=link.get("confidence", 0.5))
-        for item in _bounded_rows(dataflow.get("unknown"), 32):
+        for item in unknown_rows:
             if not isinstance(item, dict):
                 continue
-            target_block = instruction_blocks.get(str(item.get("use") or "")[:80])
+            target_block = instruction_blocks.get(_safe_text(item.get("use"), 80))
             if not target_block:
                 continue
-            register = str(item.get("register") or "reg")[:32]
-            address = str(item.get("address") or "?")[:40]
+            register = _safe_text(item.get("register") or "reg", 32)
+            address = _safe_text(item.get("address") or "?", 40)
             unknown_flow = add_node(
                 "firmware", static_path, f"数据流未解析 {register} @ {address}",
                 confidence=0.28, extra={"address": address, "stage": "dataflow",
                                        "register": register,
-                                       "source_evidence_id": str(item.get("evidence_id") or "")[:80]},
+                                       "source_evidence_id": _safe_text(item.get("evidence_id"), 80)},
                 provenance="unknown",
             )
             add_edge(target_block, unknown_flow, "cfg_dataflow_unknown", confidence=0.28)
         if not anchor.get("decoder_available") and fid:
-            reason = str(anchor.get("reason") or "自研解码器不可用")[:120]
+            reason = _safe_text(anchor.get("reason") or "自研解码器不可用", 120)
             unknown = add_node("firmware", static_path, f"CFG 未解析 {ea_text}: {reason}",
                                confidence=0.35, extra={"address": ea_text, "stage": "cfg"},
                                provenance="unknown")
@@ -590,7 +743,22 @@ def build(report: dict) -> dict:
         "provenance_schema": ["observed", "provider", "inferred", "unknown"],
         "nodes": list(nodes.values()),
         "edges": list(edges.values()),
-        "truncated": len(nodes) >= MAX_NODES or len(edges) >= MAX_EDGES,
+        "truncated": bool(chains_truncated or findings_truncated
+                           or bool(fw.get("function_index_truncated"))
+                           or bool(fw.get("partitions_truncated"))
+                           or cfg_anchors_truncated or cfg_blocks_truncated
+                           or cfg_edges_truncated or cfg_dataflow_truncated
+                           or node_budget_hit or edge_budget_hit),
+        "input_truncated": {
+            "chains": bool(chains_truncated),
+            "findings": bool(findings_truncated),
+            "functions": bool(fw.get("function_index_truncated")),
+            "partitions": bool(fw.get("partitions_truncated")),
+            "cfg_anchors": bool(cfg_anchors_truncated),
+            "cfg_blocks": bool(cfg_blocks_truncated),
+            "cfg_edges": bool(cfg_edges_truncated),
+            "cfg_dataflow": bool(cfg_dataflow_truncated),
+        },
     }
     return graph
 
@@ -607,18 +775,19 @@ _DIFF_NODE_FIELDS = (
     "evidence_id", "layer", "source_path", "source_name", "label", "address",
     "confidence", "confidence_basis", "provenance", "offset", "partition",
     "designator", "net", "node", "base", "peripheral", "register", "format",
-    "size", "stage", "status", "source_evidence_id",
+    "size", "stage", "status", "source_evidence_id", "validation_status",
+    "source_offset", "source_size", "next_scan_offset", "next_scan_size",
 )
 _DIFF_EDGE_FIELDS = ("source", "target", "relation", "confidence", "provenance", "chain_id")
 
 
 def _diff_scalar(value, *, limit=1024):
     """Return a bounded JSON scalar for a diff payload."""
-    if value is None or isinstance(value, bool):
+    if value is None or type(value) is bool:
         return value
-    if isinstance(value, int):
+    if type(value) is int:
         return max(-(1 << 64), min(value, (1 << 64) - 1))
-    if isinstance(value, float):
+    if type(value) is float:
         return value if math.isfinite(value) else None
     if isinstance(value, str):
         return value.replace("\x00", "")[:limit]
@@ -667,18 +836,18 @@ def diff(left, right, *, max_items=256):
     and edges are matched by their stable IDs and endpoints respectively.
     """
     try:
-        cap = max(1, min(int(max_items), 1000))
-    except (TypeError, ValueError, OverflowError):
+        cap = _safe_int_value(max_items, 256, minimum=1, maximum=1000)
+    except Exception:
         cap = 256
     left_graph = _diff_graph_payload(left)
     right_graph = _diff_graph_payload(right)
-    left_nodes = _index_diff_rows(left_graph, "nodes", lambda row: str(row.get("evidence_id") or "")[:160], MAX_NODES)
-    right_nodes = _index_diff_rows(right_graph, "nodes", lambda row: str(row.get("evidence_id") or "")[:160], MAX_NODES)
+    left_nodes = _index_diff_rows(left_graph, "nodes", lambda row: _safe_text(row.get("evidence_id"), 160), MAX_NODES)
+    right_nodes = _index_diff_rows(right_graph, "nodes", lambda row: _safe_text(row.get("evidence_id"), 160), MAX_NODES)
 
     def edge_key(row):
-        source = str(row.get("source") or "")[:160]
-        target = str(row.get("target") or "")[:160]
-        relation = str(row.get("relation") or "related")[:120]
+        source = _safe_text(row.get("source"), 160)
+        target = _safe_text(row.get("target"), 160)
+        relation = _safe_text(row.get("relation") or "related", 120)
         return "|".join((source, target, relation)) if source and target else ""
 
     left_edges = _index_diff_rows(left_graph, "edges", edge_key, MAX_EDGES)
@@ -700,7 +869,14 @@ def diff(left, right, *, max_items=256):
         "edges": {"added": [], "removed": [], "changed": []},
         "summary": {"nodes_added": 0, "nodes_removed": 0, "nodes_changed": 0,
                     "edges_added": 0, "edges_removed": 0, "edges_changed": 0},
-        "truncated": False,
+        # A diff of an already-truncated graph is necessarily incomplete even
+        # when this comparison itself fits under max_items. Preserve that
+        # signal so callers do not present a partial comparison as exhaustive.
+        "truncated": bool(left_graph.get("truncated") or right_graph.get("truncated")),
+        "input_truncated": {
+            "left": bool(left_graph.get("truncated")),
+            "right": bool(right_graph.get("truncated")),
+        },
     }
 
     def append(bucket, item):

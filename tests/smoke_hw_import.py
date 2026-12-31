@@ -10,7 +10,7 @@ BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
 from takeapart.hardware import HardwareEngine
 from takeapart import lifecycle
-from takeapart.pdf_pins import _rows
+from takeapart.pdf_pins import _rows, _explicit_rows, _pin_pages
 from takeapart.pdf_ocr import _layout
 
 
@@ -87,6 +87,24 @@ with tempfile.TemporaryDirectory() as tmp:
         net = next(n for n in nets if n["name"] == "IO" + str(i))
         assert {(p["designator"], p["pin"]) for p in net["pins"]} == {("U1", str(i+1)), ("U2", str(i+1))}
     assert len([n for n in nets if "PRIVATE" in n["aliases"]]) == 2
+    # An alias declared on a later sibling is visible in both earlier instances.
+    (root.parent / "defs.kicad_sch").write_text(
+        '(kicad_sch (bus_alias "PAIR" (members "A" "B")))', encoding="utf8")
+    original = root.read_text(encoding="utf8")
+    alias = root.with_name("alias.kicad_sch")
+    alias.write_text(original.replace("DATA[0..1]", "DATA{PAIR}")[:-1] +
+                     '(sheet (property "Sheetfile" "defs.kicad_sch")))', encoding="utf8")
+    child_text = child.read_text(encoding="utf8")
+    child.write_text(child_text.replace("DATA[0..1]", "DATA{PAIR}").replace(
+        "DATA0", "DATA.A").replace("DATA1", "DATA.B"), encoding="utf8")
+    other = HardwareEngine(tmp)
+    result = other.open(alias)
+    assert not any("宽度不一致" in msg for msg in result["warnings"])
+    for i in range(2):
+        net = next(n for n in other.model["sch_netlist"]["nets"] if "IO"+str(i) in n["aliases"])
+        assert len(net["pins"]) == 2, net
+    other.reset()
+    child.write_text(child_text, encoding="utf8")
     for view in state["views"]:
         hw.select_view(view["id"])
         ElementTree.fromstring(hw.svg())
@@ -179,6 +197,21 @@ with tempfile.TemporaryDirectory() as tmp:
     hw.reset()
     assert not lifecycle._tracked
     print("kicad_pro + extends + cross-probe OK")
+class LongManual:
+    class Bookmark:
+        title = "Pin Definitions"
+
+    outline = [[Bookmark()]]
+
+    def get_destination_page_number(self, item):
+        return 588
+
+
+pages = _pin_pages(LongManual(), 615)
+assert 590 in pages and len(pages) <= 80
+physical = list(_explicit_rows("1 SPI0\n2 SPI1\nName Number Type\nGPIO26 / ADC0 38 Digital\n"
+                               "Table 2.\nName Number(s) Description\nIOVDD 1, 10 Supply"))
+assert [(r["number"], r["name"]) for r in physical] == [("38", "GPIO26/ADC0"), ("1", "IOVDD"), ("10", "IOVDD")]
 packages = list(_rows("""                 PIN
  NAME         DIP       QFN       I/O     DESCRIPTION
  IN–           5         2         I      Input

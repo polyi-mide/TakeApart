@@ -458,6 +458,10 @@ class Worker:
 
         self.seq += 1
         src = os.path.abspath(path)
+        from takeapart.cfg_core import is_arm64_image
+        with open(src, "rb") as stream:
+            header = stream.read(64)
+        kernel = is_arm64_image(header)
         raw = self._is_raw(src)
         proc = str(args.get("proc") or "").strip()
         try:
@@ -469,6 +473,8 @@ class Worker:
         except (TypeError, ValueError):
             want_entry = 0
 
+        if kernel and raw and not proc:
+            proc = "arm64"
         lang_id = self._pick_language(proc, raw)
         self.requested_proc = proc
         self.lang_id = lang_id
@@ -542,7 +548,18 @@ class Worker:
 
         from pyghidra import analyze
         try:
-            analyze(program)
+            if kernel and not args.get("proc"):
+                # Full recursive auto-analysis of a Linux Image can take hours.
+                # Follow the boot branch, leaving explicit processor opens unrestricted.
+                offset = 0 if header[3] & 0xfc == 0x14 else 4
+                branch = int.from_bytes(header[offset:offset+4], "little") & 0x3ffffff
+                if branch & 0x2000000:
+                    branch -= 0x4000000
+                boot = int(program.getImageBase().getOffset()) + offset + branch * 4
+                if not want_entry and program.getMemory().contains(self._addr(boot)):
+                    want_entry = boot
+            else:
+                analyze(program)
         except Exception as e:
             msg = str(e)
             # 失败后释放半成品工程，避免把已损坏的分析状态留在内存里
@@ -561,7 +578,7 @@ class Worker:
         self.open_path = path
         self.source_path = src
         self.entry_hint = want_entry
-        self.format = self._format_name(program)
+        self.format = "Linux Image (ARM64)" if kernel else self._format_name(program)
         if isinstance(hwmap_arg, dict) and hwmap_arg.get("peripherals"):
             try:
                 self._link_hwmap_references(program, self._applied_hwmap or hwmap_arg)
@@ -570,6 +587,8 @@ class Worker:
         meta = self._meta()
         meta["db_path"] = path
         meta["fw_entry"] = want_entry
+        if kernel and not args.get("proc"):
+            meta.update(analysis_partial=True, analysis_note="仅分析内核启动入口，指定 ARM64 处理器可执行完整自动分析")
         return meta
 
     def _mark_entry(self, ea):
@@ -647,6 +666,7 @@ class Worker:
             "path": self.open_path or "",
             "format": self.format or self._format_name(program),
             "proc": self._proc_name(),
+            "endian": "big" if program.getLanguage().isBigEndian() else "little",
             "bits": 64,
             "base": 0,
             "entry": 0,
@@ -954,7 +974,16 @@ class Worker:
                 step = 1
             cur += step
             guard += 1
-        return {"name": name or self._name_at(start), "start": start,
+        thumb = None
+        try:
+            context = program.getProgramContext()
+            reg = context.getRegister("TMode")
+            value = context.getValue(reg, self._addr(start), False) if reg is not None else None
+            if value is not None:
+                thumb = bool(value.intValue())
+        except Exception:
+            pass
+        return {"name": name or self._name_at(start), "start": start, "thumb": thumb,
                 "end": end if end is not None else cur, "lines": lines,
                 "truncated": guard >= max_lines and (end is None or cur < end)}
 
@@ -1005,8 +1034,8 @@ class Worker:
         return f
 
     def cmd_decompile(self, args):
-        from ghidra.util.task import ConsoleTaskMonitor
         self._require()
+        from ghidra.util.task import ConsoleTaskMonitor
         ea = int(args.get("ea", 0))
         func = self._function_at(ea, create=bool(args.get("create")))
         if func is None:
@@ -1087,7 +1116,6 @@ class Worker:
                     text = text[:MAX_DECOMP_FUNCTION_TEXT]
                 if not text:
                     source = "pseudo"
-                    failed += 1
                     try:
                         text = self.cmd_pseudo({"ea": start, "max": 4000})["text"].rstrip()
                     except Exception as e:
@@ -1097,6 +1125,7 @@ class Worker:
                     truncated = True
                     break
                 total_text += len(text)
+                failed += source == "pseudo"
                 items.append({"ea": start, "name": _clip_text(name), "source": source, "text": text})
                 f = None
         finally:
@@ -2325,6 +2354,11 @@ class Worker:
         hint = str(args.get("family") or self.requested_proc or "")
         base = int(program.getImageBase().getOffset())
         prof = mmio_db.profile_for(hint, self.lang_id, base)
+        generic = False
+        if not prof and not hint and str(program.getLanguage().getProcessor()).lower() == "arm" and program.getDefaultPointerSize() == 4:
+            # Query existing xrefs only. Never install speculative device mappings.
+            generic = True
+            prof = {"family": "Cortex-M (候选)", "regs": mmio_db._CORTEX_M_SCS_REGS}
         if not prof:
             return {"supported": False, "source": "builtin", "family": "", "items": []}
         items = []
@@ -2346,7 +2380,10 @@ class Worker:
                 "functions": funcs[:12],
                 "ref_count": ref_count,
             })
-        return {"supported": True, "source": "builtin", "family": prof["family"], "items": items}
+        result = {"supported": True, "source": "builtin", "family": prof["family"], "items": items}
+        if generic:
+            result.update(confidence="low", note="未确认芯片型号，仅查询 Cortex-M 通用系统寄存器候选引用，请加载匹配的 SVD 核实")
+        return result
 
     def cmd_quit(self, args):
         self._close_program(save=False)
@@ -2362,7 +2399,8 @@ def _start_parent_watchdog(parent_pid: int, worker: "Worker", log):
     sys.path.insert(0, str(BASE_DIR))
     try:
         from takeapart import lifecycle
-        lifecycle.install_job_object()
+        lifecycle.install_job_object(
+            process_memory_limit=lifecycle.configured_job_memory_limit())
     except Exception:
         return
     if parent_pid <= 0:

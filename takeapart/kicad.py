@@ -254,13 +254,16 @@ def _schematic(root, path, size):
     stats = dict(components=len(comps), wires=len(wires), labels=len(visible), nets=len(nets),
                  pins=nl["stats"]["pins"], texts=len(texts))
     pcb_files = []
+    from .hw_import import MAX_BOARD
     sibling_pcb = path.with_suffix(".kicad_pcb")
     try:
-        if sibling_pcb.is_file() and 0 < sibling_pcb.stat().st_size <= (64 << 20):
+        if sibling_pcb.is_file() and 0 < sibling_pcb.stat().st_size <= MAX_BOARD:
             pcb_files.append(dict(name=sibling_pcb.name, path=str(sibling_pcb),
                                   size=sibling_pcb.stat().st_size))
-    except OSError:
-        pass
+        elif sibling_pcb.is_file():
+            warnings.append("跳过同名 PCB：文件为空或超过 128 MiB")
+    except OSError as exc:
+        warnings.append("无法读取同名 PCB：" + str(exc))
     is_proj = len(sheets) > 1 or bool(pcb_files)
     stats.update(sheets=len(sheets), buses=bus_count, pcbs=len(pcb_files),
                  wires=sum(len(s["wires"]) for s in sheets),
@@ -279,7 +282,7 @@ _LAYERS = {"F.Cu": 1, "B.Cu": 32, "F.SilkS": 33, "B.SilkS": 34,
            "Edge.Cuts": 57, "*.Cu": 74, **{"In%d.Cu" % i: i + 1 for i in range(1, 31)}}
 
 
-def _arc(a, b, c):
+def _arc(a, b, c, steps=32):
     # Three points determine both the center and which sweep to take.
     x, y = a
     u, v = b[0] - x, b[1] - y
@@ -293,11 +296,11 @@ def _arc(a, b, c):
     start = math.atan2(y - cy, x - cx)
     end = math.atan2(c[1] - cy, c[0] - cx)
     sweep = (end - start) % math.copysign(math.tau, det)
-    return [(cx + radius * math.cos(start + sweep*i/32),
-             cy + radius * math.sin(start + sweep*i/32)) for i in range(33)]
+    return [(cx + radius * math.cos(start + sweep*i/steps),
+             cy + radius * math.sin(start + sweep*i/steps)) for i in range(steps+1)]
 
 
-def _board(root):
+def _board(root, arc_steps=32):
     names = {_str(n): _str(n, 2) for n in _children(root, "net")}
     nets = {n: [] for n in names.values() if n}
     comps, pads, tracks, vias, polygons, edges, points = [], [], [], [], [], [], []
@@ -388,7 +391,7 @@ def _board(root):
             a, b = (_xy(_one(item, key)) for key in ("start", "end"))
             pts = [a, b]
             if kind.endswith("arc"):
-                pts = _arc(a, _xy(_one(item, "mid")), b)
+                pts = _arc(a, _xy(_one(item, "mid")), b, arc_steps)
             elif kind == "gr_rect":
                 pts = [a, (b[0], a[1]), b, (a[0], b[1]), a]
             elif kind == "gr_circle":
@@ -452,6 +455,55 @@ def _board(root):
     # Draw outline/silkscreen strokes without reporting them as routed copper.
     model["graphics"] = graphics
     return model, hw._render_pcb(dict(model, tracks=tracks + graphics))
+
+
+def large_board(stream, limit):
+    """Parse one top-level expression at a time, omitting cached copper fills."""
+    import mmap
+    import os
+    if os.fstat(stream.fileno()).st_size > limit:
+        raise ValueError("KiCad PCB 超过 128 MiB")
+    tokens = re.compile(rb';[^\n]*|[()]|"(?:[^"\\]|\\.)*"|"')
+    root = ["kicad_pcb"]
+    with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        header = re.match(rb'(?:\xef\xbb\xbf)?\s*\(kicad_pcb\b', data)
+        if not header:
+            raise ValueError("KiCad PCB 文件头错误")
+        depth, kept = 1, 0
+        for m in tokens.finditer(data, header.end()):
+            if m[0] == b"(":
+                if depth == 1:
+                    start = m.start()
+                    chunks, mark = [], start
+                elif depth == 2:
+                    sub = m.start()
+                depth += 1
+                if depth > 96:
+                    raise ValueError("KiCad 嵌套过深")
+            elif m[0] == b")":
+                depth -= 1
+                if depth == 2 and re.match(rb'\(\s*(fp_line|render_cache|model|embedded_files)\b', data[sub:sub+64]):
+                    chunks.append(data[mark:sub])
+                    mark = m.end()
+                if depth == 1:
+                    if re.match(rb'\(\s*(zone|generated|setup|embedded_files)\b', data[start:start+64]):
+                        continue
+                    chunks.append(data[mark:m.end()])
+                    kept += sum(map(len, chunks))
+                    if kept > 48 << 20 or len(root) > 100000:
+                        raise ValueError("PCB 有效图元超过解析上限")
+                    root.append(_tree(b"".join(chunks)))
+                if depth == 0:
+                    if data[m.end():].strip():
+                        raise ValueError("KiCad 结尾异常")
+                    break
+            elif m[0] == b'"':
+                raise ValueError("KiCad 字符串未闭合")
+        if depth:
+            raise ValueError("KiCad 文件不完整")
+    model, svg = _board(root, arc_steps=12)
+    model["warnings"].append("大型 PCB 简化视图，省略铺铜、封装线条和生成器缓存")
+    return model, svg
 
 
 def parse(raw, path):

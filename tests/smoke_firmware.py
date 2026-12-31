@@ -13,12 +13,17 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+# Embeddable Python ignores PYTHONPATH and does not add the script directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from smoke_rootfs import build_tiny_squashfs
+
 _vendor_py = ROOT / "vendor" / "python" / "python.exe"
 PY = _vendor_py if _vendor_py.exists() else Path(sys.executable)
 SAMPLE = ROOT / "samples" / "keygenme.exe"
@@ -85,6 +90,42 @@ def has_char_A(text):
     return "'a'" in low or "0x41" in low or "65" in low
 
 
+def expect_status(status, method, path, body=None):
+    try:
+        req(method, path, body, timeout=10)
+    except urllib.error.HTTPError as exc:
+        with exc:
+            detail = exc.read()
+            assert exc.code == status, (path, exc.code, detail)
+    else:
+        raise AssertionError(path)
+
+
+def boundary_checks(tmp):
+    for name in ("functions disasm lookup pseudo xrefs strings imports entries segments "
+                 "hex search names decompile").split():
+        expect_status(404, "GET", f"/api/static/{name}?ea=4096&name=test&pattern=abcd")
+    expect_status(404, "POST", "/api/static/rename", {"ea": 4096, "name": "test"})
+    expect_status(404, "POST", "/api/static/comment", {"ea": 4096, "text": "test"})
+    for value, status in [("", 400), ('"  "', 400), ("bad\npath", 400), ("x"*4097, 400),
+                          (str(tmp/"absent"), 404), (str(SAMPLE), 400)]:
+        expect_status(status, "POST", "/api/fw/health", {"path": value})
+        for a, b in [(value, str(tmp)), (str(tmp), value)]:
+            expect_status(status, "POST", "/api/fw/diff", {"path_a": a, "path_b": b})
+    for kind in ("../../evil", "squshfs"):
+        expect_status(400, "POST", "/api/fw/extract", {"path": str(SAMPLE), "offset": 0, "kind": kind})
+    from urllib.parse import urlencode
+    expect_status(400, "GET", "/api/model/hex?" + urlencode(dict(path=str(SAMPLE), offset=-5)))
+    for size in (-10, 0, 65537):
+        expect_status(400, "GET", "/api/model/hex?" + urlencode(dict(path=str(SAMPLE), size=size)))
+    header = req("POST", "/api/static/native-header", {"path": str(SAMPLE)})
+    assert header["format"] == "PE" and header["valid"] and header["bits"] in (32, 64)
+    for action in ("edit", "patch"):
+        body = {"path": str(SAMPLE), "out_path": str(ROOT / (tmp.name + ".out"))}
+        expect_status(400, "POST", "/api/model/" + action, body)
+    req("POST", "/api/fw/scan", {"path": str(SAMPLE)})
+
+
 def static_checks(tmp):
     """依赖内置 Ghidra 的多架构反编译检查；CI 环境没有 vendor/ghidra 时跳过。"""
     if not (ROOT / "vendor" / "ghidra").exists():
@@ -98,8 +139,10 @@ def static_checks(tmp):
         "10402de90040a0e10010d4e5410051e30000a0030100a0131080bde8")
     raw.write_bytes(bytes(blob))
 
-    meta = wait_job_after({"path": str(raw), "proc": "ARM:ARMv7",
-                           "base": "0x08000000", "entry": "0x08000100"})
+    body = {"path": str(raw), "proc": "ARM:ARMv7", "base": "0x08000000", "entry": "0x08000100"}
+    req("POST", "/api/static/open", body)
+    expect_status(409, "POST", "/api/static/open", body)
+    meta = wait_job()
     print("arm meta:", meta["proc"], meta["bits"], hex(meta["base"]), "entry", hex(meta["entry"]))
     assert meta["proc"] == "ARM" and meta["bits"] == 32
     assert meta["base"] == 0x08000000 and meta["entry"] == 0x08000100
@@ -180,13 +223,35 @@ def run_checks(tmp):
             assert str(ROOT) in health["gdb"], health["gdb"]
         print("bundled gdb:", health["gdb"])
 
+        boundary_checks(tmp)
         static_checks(tmp)
 
         # Extraction targets are derived from the input stem under the isolated state root.
         pkg = tmp / f"{tmp.name}_pkg.bin"
         payload = SAMPLE.read_bytes()
-        pkg.write_bytes(b"\x00" * 0x100 + gzip.compress(payload) + b"\x00" * 0x80 + b"hsqs" + b"\x00" * 0x100)
+        pkg.write_bytes(b"\x00" * 0x100 + gzip.compress(payload) + b"\x00" * 0x80 + build_tiny_squashfs())
 
+        # Expected file errors must never be reported as server failures.
+        for route, path, params, status in [
+                ("fw/scan", tmp, {}, 400),
+                ("fw/scan", tmp/"missing", {}, 404),
+                ("fw/scan", "", {}, 400),
+                ("hw/open", tmp/"missing", {}, 404),
+                ("hw/open", pkg, {}, 400),
+                ("fw/extract", pkg, dict(offset=-1, size=16, kind="raw"), 422),
+                ("fw/extract", pkg, dict(offset=0, kind="ubi"), 400),
+                ("fw/extract", pkg, dict(offset=pkg.stat().st_size), 400),
+                ("fw/uimage", pkg, {}, 400),
+                ("fw/dtb", pkg, {}, 400)]:
+            try:
+                req("POST", "/api/"+route, dict(path=str(path), **params))
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    detail = exc.read()
+                    assert exc.code == status, (route, exc.code, detail)
+            else:
+                raise AssertionError(route)
+        assert not list((data_root/"fw").glob("*"))
         scan = req("POST", "/api/fw/scan", {"path": str(pkg)})
         kinds = {h["kind"] for h in scan["hits"]}
         print("scan hits:", [(hex(h["offset"]), h["kind"]) for h in scan["hits"]])

@@ -32,6 +32,38 @@ def main():
     assert parse_address("16") == 16
     assert parse_address("-1") is None
     assert parse_address(True) is None
+    class HostileValue:
+        def __str__(self):
+            raise RuntimeError("bad scalar")
+
+    assert parse_address(HostileValue()) is None
+    hostile_graph = build_function_dossiers(
+        [{"ea": HostileValue(), "name": HostileValue()}], (), source=HostileValue())
+    assert hostile_graph["stats"]["functions"] == 0, hostile_graph
+    class HostileEquality:
+        def __eq__(self, _other):
+            raise RuntimeError("bad equality")
+
+    hostile_equality = build_function_dossiers(
+        [{"ea": HostileEquality(), "name": HostileEquality()}], (), source="safe")
+    assert hostile_equality["stats"]["functions"] == 1, hostile_equality
+    class BrokenMapping(dict):
+        def __contains__(self, key):
+            raise RuntimeError("bad mapping")
+
+    broken_mapping = build_function_dossiers([BrokenMapping()], (), source="safe")
+    assert broken_mapping["stats"]["functions"] == 0, broken_mapping
+
+    class BrokenGetMapping(dict):
+        def get(self, *_args, **_kwargs):
+            raise RuntimeError("bad get")
+
+        def __getitem__(self, _key):
+            raise RuntimeError("bad item")
+
+    broken_relation = build_function_dossiers(
+        [{"ea": 0x100, "name": "caller"}], [BrokenGetMapping()], source="safe")
+    assert broken_relation["stats"]["edges"] == 0, broken_relation
     assert stable_function_id("C:\\bin\\a.elf", "0x100", "main") == stable_function_id(
         "c:/BIN/a.elf", 256, "main")
     assert stable_function_id("C:\\bin\\a.elf", 0x100, "old_name") == stable_function_id(
@@ -78,6 +110,16 @@ def main():
     assert any(edge["source"] == uart_id and edge["target"] == leaf_id
                and edge["confidence"] == 0.41 for edge in graph["edges"])
 
+    # Providers may serialize a one-neighbor func_rel endpoint as a scalar.
+    # It must remain a bounded graph edge instead of being silently discarded.
+    scalar_relation = build_function_dossiers(
+        [{"ea": 0x2000, "name": "caller"}, {"ea": 0x2100, "name": "callee"}],
+        [{"func": {"ea": 0x2000, "name": "caller"},
+          "callees": "callee"}],
+        source="scalar-rel.bin",
+    )
+    assert scalar_relation["stats"]["edges"] == 1, scalar_relation
+
     # Generator input and hard caps must not be materialised without bounds.
     huge = ({"ea": i, "name": f"f{i}"} for i in range(10_000))
     bounded = build_function_dossiers(huge, (), max_functions=32)
@@ -85,6 +127,20 @@ def main():
     assert bounded["truncated"] is True
     fallback_caps = build_function_dossiers(functions, (), max_functions="bad", max_edges=None)
     assert fallback_caps["stats"]["functions"] == 3
+    class FailingRows:
+        def __iter__(self):
+            yield {"ea": 0x3000, "name": "safe"}
+            raise RuntimeError("provider disconnected")
+
+    failing_provider = build_function_dossiers(FailingRows(), (), max_functions=8)
+    assert failing_provider["stats"]["functions"] == 1, failing_provider
+    assert failing_provider["truncated"] is True, failing_provider
+    class BrokenRows:
+        def __iter__(self):
+            raise ValueError("provider setup failed")
+
+    broken_provider = build_function_dossiers(BrokenRows(), (), max_functions=8)
+    assert broken_provider["stats"]["functions"] == 0, broken_provider
 
     covered = build_function_dossiers(
         functions,

@@ -20,6 +20,8 @@ import time
 import tracemalloc
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -513,6 +515,59 @@ def test_writer_safety(tmp):
     print("  SafeWriter 文件/截止时间/链接边界：ok")
 
 
+def test_ext4_variants():
+    """Exercise safe bigalloc address conversion and inline xattr data."""
+    fs = object.__new__(rootfs.ExtFS)
+    fs.bigalloc = True
+    fs.cluster_ratio = 4
+    fs.block_size = 1024
+    fs._extent_cache = {}
+    fs._extent_budget = 100
+    fs.d = bytearray(16 * 1024)
+    extent = bytearray(60)
+    struct.pack_into("<HHHHI", extent, 0, rootfs.EXT4_EXTENT_MAGIC, 1, 4, 0, 0)
+    struct.pack_into("<IHHI", extent, 12, 0, 1, 0, 2)
+    inode = {"ino": 1, "flags": rootfs.EXT4_EXTENTS_FL,
+             "block": struct.unpack("<15I", extent)}
+    assert fs._block_at(inode, 0) == 8
+    assert fs._block_at(inode, 3) == 11
+    assert fs._block_at(inode, 4) == 0
+
+    raw = bytearray(256)
+    raw[40:100] = b"A" * 60
+    struct.pack_into("<I", raw, 128, rootfs.EXT4_XATTR_MAGIC)
+    struct.pack_into("<BBHIII", raw, 160, 4, rootfs.EXT4_XATTR_INDEX_SYSTEM,
+                     64, 0, 4, 0)
+    raw[176:180] = b"data"
+    raw[192:196] = b"WXYZ"
+    inline = {"size": 64, "flags": rootfs.EXT4_INLINE_DATA_FL,
+              "kind": "file", "raw": bytes(raw)}
+    assert fs._inline_data(inline) == b"A" * 60 + b"WXYZ"
+    bad = dict(inline)
+    bad["raw"] = bytes(raw[:128])
+    try:
+        fs._inline_data(bad)
+    except rootfs.UnsupportedRootfs:
+        pass
+    else:
+        raise AssertionError("malformed inline_data xattr was accepted")
+    print("  ext4 bigalloc / inline_data：ok")
+
+
+def test_disk_reservation(tmp):
+    """Concurrent extraction reservations must share one free-space budget."""
+    rootfs._INFLIGHT_RESERVATIONS.clear()
+    with mock.patch.object(rootfs.shutil, "disk_usage",
+                           return_value=SimpleNamespace(free=4 * 1024**3)):
+        assert rootfs._reserve_disk(tmp, 2 * 1024**3)
+        assert not rootfs._reserve_disk(tmp, 2 * 1024**3)
+        assert rootfs.image_budget(tmp) == 1 * 1024**3
+        rootfs._release_disk(tmp, 2 * 1024**3)
+        assert rootfs._reserve_disk(tmp, 2 * 1024**3)
+        rootfs._release_disk(tmp, 2 * 1024**3)
+    assert not rootfs._INFLIGHT_RESERVATIONS
+
+
 def test_real_sample(tmp):
     sample = os.environ.get("TAKEAPART_FW_SAMPLE", "").strip()
     if not sample or not Path(sample).is_file():
@@ -544,6 +599,8 @@ def main():
         test_decompress_bounds()
         test_lz4_bomb()
         test_writer_safety(tmp)
+        test_ext4_variants()
+        test_disk_reservation(tmp)
         test_health_metadata()
         print("[5] 真实固件样本")
         test_real_sample(tmp)

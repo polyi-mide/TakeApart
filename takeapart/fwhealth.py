@@ -241,7 +241,8 @@ def _scan_text_creds(text, rel, limit=200000):
 def analyze_rootfs(root: str, reveal: bool = False):
     """体检解包目录。硬编码凭据默认打码（避免明文进入云端模型上下文）；
     reveal=True 时才返回明文，界面与 Agent 调用该模式都需要用户显式操作/确认。"""
-    p = Path(str(root or "").strip().strip('"'))
+    from .runtime_paths import rootfs_path
+    p = rootfs_path(root)
     if not p.exists():
         raise RuntimeError(f"目录不存在: {p}")
     if not p.is_dir():

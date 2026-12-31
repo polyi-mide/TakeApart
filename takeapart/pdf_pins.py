@@ -91,12 +91,18 @@ def _rows(text):
         line = re.sub(r"[\x00-\x08\x0b-\x1f]", " ", line).strip(" \t|│")
         if not line or len(line) > 1024:
             continue
+        if re.match(r"^Name\s+Number\s+(?:Type|Description|Function|Power)\b", line, re.I):
+            reverse = True
+            pending = None
+            continue
         num = _HEADER.search(line) or re.search(r"\b(?:pin|ball|no\.)\s|^(?:管脚|引脚)\s", line, re.I)
         name = _NAME.search(line)
         if num and name and not _NUMBER.fullmatch(line.split()[0]):
             reverse = name.start() < num.start()
             pending = None
             continue
+        if reverse:
+            line = re.sub(r"^(\S+)\s+/\s+(\S+)\s+", r"\1/\2 ", line)
         fields = re.split(r"[\s|│]+", line, maxsplit=2)
         if len(fields) < 2:
             pending = None
@@ -123,6 +129,49 @@ def _rows(text):
                 pending = (prefix, index, None if follows else row)
 
 
+def _explicit_rows(text):
+    """Physical pin tables only. Ignore peripheral mux and register tables."""
+    active = False
+    for line in text.splitlines():
+        line = line.strip()
+        if re.match(r"^Name\s+Number(?:\(s\))?\s+(?:Type|Description|Function|Power)\b", line, re.I):
+            active = True
+        elif re.match(r"^(?:Table\s+\d|[0-9]+\.[0-9]+\.)", line):
+            active = False
+        elif active and len(line) <= 1024:
+            match = re.fullmatch(r"(\S+(?:\s+/\s+\S+)?)\s+(\d+(?:,\s*\d+)*)(?:\s+(.+))?", line)
+            if match:
+                signal = match[1].replace(" ", "")
+                if _SIGNAL.fullmatch(signal):
+                    for number in match[2].split(","):
+                        yield dict(name=signal, number=number.strip(), detail=(match[3] or "")[:512])
+
+
+def _pin_pages(reader, count):
+    if count <= 500:
+        return range(count)
+    # Limit content decoding even when a long datasheet has many bookmarks.
+    selected = set()
+    try:
+        stack = [iter(reader.outline)]
+        for _ in range(8192):
+            if not stack or len(selected) >= 80:
+                break
+            item = next(stack[-1], None)
+            if item is None:
+                stack.pop()
+            elif isinstance(item, list):
+                stack.append(iter(item))
+            elif re.search(r"\b(?:pin|ball)\s*(?:definition|assignment|description|list|table|function|configuration|map|mapping|layout|information)s?\b|\b(?:pinout|pinouts|pinning|signal\s*description)s?\b|引脚|管脚",
+                           str(item.title)[:256], re.I):
+                start = reader.get_destination_page_number(item)
+                if start is not None and 0 <= start < count:
+                    selected.update(range(start, min(count, start + 6)))
+    except (AttributeError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+        pass
+    return sorted(selected or set(range(40)) | set(range(count - 40, count)))
+
+
 def extract(raw):
     from pypdf import PdfReader
 
@@ -131,19 +180,27 @@ def extract(raw):
         if reader.is_encrypted and not reader.decrypt(""):
             raise ValueError("PDF 已加密，请使用解密后的副本")
         pages = len(reader.pages)
-        if pages > 500:
-            raise ValueError("PDF 超过 500 页，请截取引脚表所在页")
-        for page_no, page in enumerate(reader.pages, 1):
+        indices = _pin_pages(reader, pages)
+        for index in indices:
+            page_no, page = index + 1, reader.pages[index]
             try:
-                text = page.extract_text(extraction_mode="layout", layout_mode_space_vertically=False)
-                rows = list(_rows(text))
+                text = page.extract_text() if pages > 500 else ""
+                rows = list(_explicit_rows(text)) if text else []
+                if not rows and (pages <= 500 or (_HEADER.search(text) and _NAME.search(text))):
+                    text = page.extract_text(extraction_mode="layout", layout_mode_space_vertically=False)
+                    rows = list(_rows(text))
+                elif not rows and re.search(r"^\s*NAME\b", text, re.I | re.M) and re.search(r"\bPIN\b", text, re.I) and re.search(r"\bDESCRIPTION\b", text, re.I):
+                    text = page.extract_text(extraction_mode="layout", layout_mode_space_vertically=False)
+                    rows = list(_package_rows(text))
             except (ValueError, KeyError, TypeError, IndexError, ZeroDivisionError):
                 try:
                     text = page.extract_text()
-                    rows = list(_rows(text))
+                    rows = list(_explicit_rows(text) if pages > 500 else _rows(text))
                 except (ValueError, KeyError, TypeError, IndexError, ZeroDivisionError):
                     text, rows = "", []
             if not rows:
+                if pages > 500 and text.strip():
+                    continue
                 # Include image scans with searchable headers/footers. Do not rasterize
                 # ordinary text-only pages or empty separators in a long datasheet.
                 try:
@@ -177,6 +234,8 @@ def extract(raw):
                 comps.append(dict(page=page_no, designator="P%d · %s · #%d" % (
                     page_no, pin["number"], len(comps)+1), comment=pin["name"], pins=[pin]))
     warnings = ["请按 PDF 页码核对引脚，不推断电气连接"]
+    if len(indices) < pages:
+        warnings.append(f"长文档仅抽查目录相关页或首尾页（{len(indices)}/{pages}），请核对遗漏")
     if scans:
         from .pdf_ocr import recognize
         try:

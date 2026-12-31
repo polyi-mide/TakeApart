@@ -17,20 +17,44 @@ def crc_ok(record):
     return zlib.crc32(record[:-4]) ^ 0xffffffff == struct.unpack_from(">I", record, len(record)-4)[0]
 
 
+def layout_index(record):
+    """Identify a CRC-checked layout VID, not just a valid erase counter."""
+    if (len(record) == 64 and record[:5] == b"UBI!\x01" and crc_ok(record)
+            and struct.unpack_from(">I", record, 8)[0] == LAYOUT):
+        return struct.unpack_from(">I", record, 12)[0]
+    return None
+
+
+def layout_pair(v, base, step, vid, start, seq):
+    """A new 0/1 layout pair after user data can begin a concatenated image."""
+    if base + 2 * step > v.length:
+        return False
+    for index in (0, 1):
+        off = base + index * step
+        ec = v.read(off, 64)
+        if (ec[:5] != b"UBI#\x01" or not crc_ok(ec)
+                or struct.unpack_from(">III", ec, 16) != (vid, start, seq)
+                or layout_index(v.read(off + vid, 64)) != index):
+            return False
+    return True
+
+
 def geometry(v):
     """Infer a power-of-two PEB size from two CRC-checked EC headers; strip OOB first."""
     ec = v.read(0, 64)
     check(ec[:5] == b"UBI#\x01" and crc_ok(ec), "UBI 擦除计数头 CRC 无效")
     vid, start, seq = struct.unpack_from(">III", ec, 16)
     check(64 <= vid <= start - 64 and start < 2**24, "UBI 头位置异常")
-    probe = v.read(0, min(v.length, 2**24 + 64))
     # Normal NAND/NOR dumps use a power-of-two PEB size, without OOB bytes.
     for shift in range(10, 25):
         step = 1 << shift
         if step <= start:
             continue
-        other = probe[step:step + 64]
-        if len(other) == 64 and other.startswith(b"UBI#") and crc_ok(other):
+        if step + 64 > v.length:
+            break
+        other = v.read(step, 64)
+        if (other[:5] == b"UBI#\x01" and crc_ok(other)
+                and struct.unpack_from(">III", other, 16) == (vid, start, seq)):
             return step, vid, start, seq
     raise RuntimeError("找不到第二个有效 UBI 擦除块，请使用已去除 OOB 的完整镜像")
 
@@ -76,6 +100,9 @@ def _collect_volumes(v, budget):
         vol, num, n, used, pad, crc, sq = struct.unpack_from(">II4xIIII4xQ", h, 8)
         pos = base + start
         if vol == LAYOUT:
+            if (num == 0 and layouts and chosen and layout_pair(v, base, step, vid, start, seq)
+                    and layout_pair(v, 0, step, vid, start, seq)):
+                break
             records = table(v, pos, width)
             if records:
                 layouts.append((sq, records))
@@ -95,7 +122,10 @@ def _collect_volumes(v, budget):
             if chosen[key][0] > sq:
                 continue
         chosen[key] = (sq, kind, used, pad, pos, n)
-    check(layouts and chosen, "UBI 卷表或数据缺失")
+    if chosen and not layouts:
+        raise RuntimeError("当前范围只有 UBI 数据块，缺少有效卷表。请从扫描结果中的 UBI 卷表入口提取完整逻辑卷")
+    check(layouts, "未找到有效 UBI 卷表，请检查镜像起始位置和完整性")
+    check(chosen, "UBI 卷表之后没有用户数据块，请检查提取范围是否完整")
     records = max(layouts, key=lambda x: x[0])[1]
     volumes = {}
     for (vol, num), entry in chosen.items():
@@ -153,15 +183,33 @@ def unpack(v, folder, writer):
         span = item["span"]
         mapping = item["mapping"]
         ubifs = item["ubifs"]
-        name = writer._rel("", f"{vol}-{label}" + (".ubifs" if ubifs else ".img"))
-        check(name, "UBI 卷名无效")
-        with (folder / name).open("xb") as out:
+        label_name = f"{vol}-{label}" + (".ubifs" if ubifs else ".img")
+
+        def chunks():
             for i in range(count):
                 if i in mapping:
                     pos, n = mapping[i][-2:]
-                    out.write(v.read(pos, span if kind == 1 else n))
+                    remaining = span if kind == 1 else n
+                    for offset in range(0, remaining, 2**20):
+                        yield v.read(pos + offset, min(remaining - offset, 2**20))
                 else:
-                    for j in range(0, span, len(ERASED)):
-                        out.write(ERASED[:min(len(ERASED), span-j)])
-        images.append(dict(name=name, size=item["size"], volume=vol, holes=item["holes"]))
+                    remaining = span
+                    for j in range(0, remaining, len(ERASED)):
+                        yield ERASED[:min(len(ERASED), remaining-j)]
+        name = writer.stream_file("", label_name, chunks(), item["size"], item,
+                                  max_file=MAX_IMAGE_BYTES)
+        check(name, "UBI 卷名无效")
+        source_offset = v.base + item["offset"]
+        images.append({
+            "name": name,
+            "size": item["size"],
+            "volume": vol,
+            "holes": item["holes"],
+            "offset": source_offset,
+            "parent": {"kind": "ubi", "offset": v.base, "size": v.length},
+            "source_range": {"offset": source_offset, "size": item["size"]},
+            "validation_status": "structural",
+            "validation": [{"algorithm": "ubi-header", "status": "ok"}],
+            "next_scan": {"offset": source_offset, "size": item["size"]},
+        })
     return images

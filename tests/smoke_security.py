@@ -90,6 +90,64 @@ def unit_checks():
     from takeapart import secretstore
     from takeapart.agent import AgentManager, _split_cmd, _wrap_tool_content, TOOL_RESULT_MAX
     from takeapart.local_llm import _validate_download_override
+    from takeapart.safe_text import safe_text
+
+    print("[0] hostile text coercion does not invoke custom __str__")
+    class HostileText:
+        called = False
+
+        def __str__(self):
+            HostileText.called = True
+            return "X" * (64 * 1024 * 1024)
+
+    hostile = HostileText()
+    assert safe_text(hostile, 64) == ""
+    assert not HostileText.called
+    assert safe_text(ValueError("bounded message"), 64) == "bounded message"
+    assert len(safe_text(object(), 1)) <= 1 and len(safe_text(object(), 2)) <= 2
+    assert len(safe_text(1 << 200000, 4096)) <= 4096
+    class HostileStr(str):
+        called = False
+
+        def __str__(self):
+            HostileStr.called = True
+            return "X" * (64 * 1024 * 1024)
+
+        def __getitem__(self, _key):
+            HostileStr.called = True
+            return "X" * (64 * 1024 * 1024)
+
+    hostile_str = HostileStr("safe")
+    assert safe_text(hostile_str, 4) == "safe"
+    assert not HostileStr.called
+    class HostileBytes(bytes):
+        called = False
+
+        def __getitem__(self, _key):
+            HostileBytes.called = True
+            return b"X" * (64 * 1024 * 1024)
+    assert len(safe_text(HostileBytes(b"ok"), 32)) <= 32
+    assert not HostileBytes.called
+    class HostileInt(int):
+        def bit_length(self):
+            raise AssertionError("bit_length override called")
+
+        def __str__(self):
+            raise AssertionError("str override called")
+
+    class HostileFloat(float):
+        def __repr__(self):
+            raise AssertionError("repr override called")
+
+    class HostileException(Exception):
+        @property
+        def args(self):
+            raise AssertionError("args override called")
+
+    assert len(safe_text(HostileInt(7), 16)) <= 16
+    assert len(safe_text(HostileFloat(1.5), 16)) <= 16
+    assert safe_text(HostileException("bounded"), 16) == "bounded"
+    print("    custom __str__ skipped; exception args retained")
 
     print("[1] DPAPI roundtrip")
     cipher = secretstore.protect("sk-unit-secret-9876")
@@ -390,6 +448,35 @@ def server_checks(backup):
     code, r = req("POST", "/api/agent/config", {"confirm_writes": True})
     assert code == 200 and r["config"]["confirm_writes"] is True, (code, r)
     print("    rejected without ack, accepted with ack, restored")
+    print("[8b] full remote tool results require privacy acknowledgement")
+    code, _ = req("POST", "/api/agent/config",
+                  {"provider": "openai", "base_url": "https://api.example.invalid/v1"})
+    assert code == 200, code
+    code, _ = req("POST", "/api/agent/config", {"share_full_results": True})
+    assert code == 400, code
+    code, r = req("POST", "/api/agent/config",
+                  {"share_full_results": True, "ack_share_full_results": True})
+    assert code == 200 and r["config"]["share_full_results"] is True, (code, r)
+    code, r = req("POST", "/api/agent/config", {"share_full_results": False})
+    assert code == 200 and r["config"]["share_full_results"] is False, (code, r)
+    print("    rejected without ack, accepted with ack, restored summary-only mode")
+    code, r = req("POST", "/api/agent/config", {
+        "provider": "openai", "base_url": "http://127.0.0.1:11434/v1",
+        "share_full_results": True,
+    })
+    assert code == 200 and r["config"]["share_full_results"] is True, (code, r)
+    code, r = req("POST", "/api/agent/config", {
+        "provider": "openai", "base_url": "https://api.example.invalid/v1",
+    })
+    assert code == 200 and r["config"]["share_full_results"] is False, (code, r)
+    print("    local OpenAI-compatible endpoint may keep full context; remote switch resets it")
+    print("[8c] local full context does not carry into a newly selected remote provider")
+    code, r = req("POST", "/api/agent/config",
+                  {"provider": "local", "share_full_results": True})
+    assert code == 200 and r["config"]["share_full_results"] is True, (code, r)
+    code, r = req("POST", "/api/agent/config", {"provider": "openai"})
+    assert code == 200 and r["config"]["share_full_results"] is False, (code, r)
+    print("    local opt-in reset when switching to remote")
 
     print("[9] API key stored with DPAPI and not leaked by /api/health")
     secret = "sk-smoke-secret-1234"

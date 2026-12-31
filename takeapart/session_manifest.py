@@ -17,6 +17,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from .safe_text import safe_text as _bounded_safe_text
 
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_SESSIONS = 64
@@ -26,15 +27,15 @@ _ID_RE = re.compile(r"^[0-9a-f]{16}$")
 
 
 def _text(value, limit=MAX_PATH):
-    return str(value or "").replace("\x00", "").strip()[:limit]
+    return _bounded_safe_text(value, limit, strip=True, clean=True)
 
 
 def _scalar(value):
-    if value is None or isinstance(value, bool):
+    if value is None or type(value) is bool:
         return value
-    if isinstance(value, int):
+    if type(value) is int:
         return max(-(1 << 63), min(value, (1 << 63) - 1))
-    if isinstance(value, float):
+    if type(value) is float:
         return round(value, 6) if value == value and abs(value) != float("inf") else None
     if isinstance(value, str):
         return _text(value, 512)
@@ -43,31 +44,58 @@ def _scalar(value):
 
 def _rows(value, cap=MAX_ROWS):
     if isinstance(value, (str, bytes, bytearray, dict)) or value is None:
-        return ()
+        return []
     try:
-        return list(itertools.islice(iter(value), max(0, int(cap))))
-    except (TypeError, ValueError, OverflowError):
-        return ()
+        limit = max(0, int(cap))
+        iterator = iter(value)
+    except Exception:
+        return []
+    rows = []
+    for _ in range(limit):
+        try:
+            rows.append(next(iterator))
+        except StopIteration:
+            break
+        except Exception:
+            break
+    return rows
 
 
 def _items(value, cap=MAX_ROWS):
     if not isinstance(value, dict):
-        return ()
+        return []
     try:
-        return itertools.islice(value.items(), max(0, int(cap)))
-    except (TypeError, ValueError, OverflowError):
-        return ()
+        limit = max(0, int(cap))
+        iterator = iter(value.items())
+    except Exception:
+        return []
+    rows = []
+    for _ in range(limit):
+        try:
+            rows.append(next(iterator))
+        except StopIteration:
+            break
+        except Exception:
+            break
+    return rows
 
 
-def _bounded_count(value, cap=1_000_000):
+def _bounded_count(value, cap=MAX_ROWS * 16):
     if isinstance(value, (str, bytes, bytearray, dict)) or value is None:
         return 0
     try:
         count = 0
-        for _ in itertools.islice(iter(value), max(0, int(cap))):
+        iterator = iter(value)
+        for _ in range(max(0, int(cap))):
+            try:
+                next(iterator)
+            except StopIteration:
+                break
+            except Exception:
+                break
             count += 1
         return count
-    except (TypeError, ValueError, OverflowError):
+    except Exception:
         return 0
 
 
@@ -84,7 +112,7 @@ def _safe_request(request):
     return out
 
 
-def manifest_from_report(report, *, request=None, session_id="", error=""):
+def manifest_from_report(report, *, request=None, session_id="", error="", resumed_from=""):
     """Return a small JSON-safe manifest from a completed or failed report."""
     report = report if isinstance(report, dict) else {}
     summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
@@ -101,6 +129,7 @@ def manifest_from_report(report, *, request=None, session_id="", error=""):
             if stage.get(key) not in (None, "")
         }
     graph = report.get("evidence_graph") if isinstance(report.get("evidence_graph"), dict) else {}
+    graph_truncation = graph.get("input_truncated") if isinstance(graph.get("input_truncated"), dict) else {}
     identities = report.get("source_identities") if isinstance(report.get("source_identities"), dict) else {}
     identity_rows = []
     for path, identity in _items(identities, MAX_ROWS):
@@ -114,6 +143,7 @@ def manifest_from_report(report, *, request=None, session_id="", error=""):
     sid = _text(session_id, 32).lower()
     if not _ID_RE.fullmatch(sid):
         sid = uuid.uuid4().hex[:16]
+    resumed = _text(resumed_from, 32).lower()
     return {
         "format": 1,
         "session_id": sid,
@@ -130,8 +160,14 @@ def manifest_from_report(report, *, request=None, session_id="", error=""):
             "nodes": _bounded_count(graph.get("nodes")),
             "edges": _bounded_count(graph.get("edges")),
             "truncated": bool(graph.get("truncated")),
+            "input_truncated": {
+                key: bool(graph_truncation.get(key))
+                for key in ("chains", "findings")
+                if key in graph_truncation
+            },
         },
         "error": _text(error, 512),
+        "resumed_from": resumed if _ID_RE.fullmatch(resumed) else "",
     }
 
 
@@ -185,8 +221,9 @@ class SessionManifestStore:
             raise ValueError("会话 ID 无效")
         return self.root / f"session_{sid}.json"
 
-    def save(self, report, *, request=None, session_id="", error=""):
-        doc = manifest_from_report(report, request=request, session_id=session_id, error=error)
+    def save(self, report, *, request=None, session_id="", error="", resumed_from=""):
+        doc = manifest_from_report(report, request=request, session_id=session_id,
+                                   error=error, resumed_from=resumed_from)
         path = self._path(doc["session_id"])
         payload = json.dumps(doc, ensure_ascii=False, indent=1, allow_nan=False).encode("utf-8")
         if len(payload) > MAX_MANIFEST_BYTES:

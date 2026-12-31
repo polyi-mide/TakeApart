@@ -142,6 +142,7 @@ def start_wrapper(tmpdir, token, tag):
         script.write_text(WRAPPER, encoding="utf-8")
     env = os.environ.copy()
     env["TAKEAPART_TOKEN"] = token
+    env["TAKEAPART_DATA_DIR"] = str(tmpdir / "data")
     log = open(tmpdir / f"wrapper_{tag}.log", "wb")
     proc = subprocess.Popen([str(PY), str(script), str(ROOT), str(port), str(stop_file)],
                             cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -187,7 +188,7 @@ def wait_debug(port, token, timeout=30):
 def prepare_session(tmpdir, port, token, tag):
     # The debug API intentionally accepts stdin only from the project/data or
     # current target directory. Keep this lifecycle fixture inside data/ too.
-    stdin_file = ROOT / "data" / f"smoke_release_stdin_{os.getpid()}_{tag}.txt"
+    stdin_file = tmpdir / "data" / f"smoke_release_stdin_{os.getpid()}_{tag}.txt"
     stdin_file.parent.mkdir(parents=True, exist_ok=True)
     stdin_file.write_text("takeapart\n", encoding="utf-8")
     api(port, token, "POST", "/api/static/open", {"path": str(SAMPLE)})
@@ -222,7 +223,7 @@ def case_hard_kill(tmpdir, token):
         kids, gdb, dbg, worker = describe_children(proc.pid, debuggee)
         print("    children:", ", ".join(f"{k['name']}#{k['pid']}" for k in kids))
         outs = list(Path(tempfile.gettempdir()).glob(f"takeapart_out_{proc.pid}_*.txt"))
-        projs = list((ROOT / "data" / "db" / "projects").glob(f"p{worker['pid']}_*"))
+        projs = list((tmpdir / "data" / "db" / "projects").glob(f"p{worker['pid']}_*"))
         assert outs, "stdin output temp file was not created"
         assert projs, "Ghidra project dir was not created"
         print("    force-killing main process pid", proc.pid)
@@ -252,7 +253,7 @@ def case_graceful(tmpdir, token, stale):
         kids, gdb, dbg, worker = describe_children(proc.pid, debuggee)
         print("    children:", ", ".join(f"{k['name']}#{k['pid']}" for k in kids))
         outs = list(Path(tempfile.gettempdir()).glob(f"takeapart_out_{proc.pid}_*.txt"))
-        projs = list((ROOT / "data" / "db" / "projects").glob(f"p{worker['pid']}_*"))
+        projs = list((tmpdir / "data" / "db" / "projects").glob(f"p{worker['pid']}_*"))
         assert outs and projs, "temp output / project dir missing while session active"
         t0 = time.time()
         stop_file.write_text("stop", encoding="utf-8")

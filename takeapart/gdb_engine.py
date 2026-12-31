@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+from pathlib import Path
 import threading
 import time
 from collections import deque
@@ -652,10 +653,12 @@ class GdbSession:
                 with self._io_cv:
                     self._awaiting = None
                 raise RuntimeError(f"向 GDB 发送命令失败: {e}")
-            deadline = time.time() + timeout
+            # Wall-clock adjustments must not extend or shorten a command's
+            # total budget.  Use the monotonic clock for every wait deadline.
+            deadline = time.monotonic() + timeout
             with self._io_cv:
                 while token not in self._results:
-                    remaining = deadline - time.time()
+                    remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         self._results.pop(token, None)
                         self._awaiting = None
@@ -697,9 +700,17 @@ class GdbSession:
             if probe:
                 argv += ["-nx", "-iex", "set auto-load off"]
             argv += ["--interpreter=mi2", "-q"]
+            env = None
+            bundled = Path(__file__).resolve().parents[1] / "vendor" / "gdb"
+            if Path(argv[0]).resolve().is_relative_to(bundled):
+                # The bundled MinGW debugger embeds its own Python version.
+                # An inherited host search path can abort it before MI starts.
+                env = os.environ.copy()
+                env.pop("PYTHONHOME", None)
+                env.pop("PYTHONPATH", None)
             try:
                 self.proc = subprocess.Popen(
-                    argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT, text=True, bufsize=1,
                     encoding="utf-8", errors="replace",
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -807,6 +818,12 @@ class GdbSession:
             self._require()
             if self.running:
                 raise RuntimeError("程序正在运行，请先暂停")
+            if os.name == "nt" and not self.remote and (self.exited or not self.stopped):
+                target = getattr(self, "_ascii_path", "")
+                if target and os.path.isfile(target):
+                    with open(target, "rb") as stream:
+                        if stream.read(4) == b"\x7fELF":
+                            raise RuntimeError("Windows 无法直接运行 ELF，请连接 Linux GDB Server 或使用兼容的模拟器")
             if stdin_file:
                 if self.remote:
                     self._log("[takeapart] 远程调试模式忽略 stdin 文件")
@@ -828,7 +845,33 @@ class GdbSession:
                 if base and os.path.isdir(base) and _is_ascii(base):
                     cwd = base
             if cwd:
-                self.send(f"-environment-cd {_mi_cstr(cwd)}", timeout=10)
+                if os.name == "nt" and not _is_ascii(str(cwd)) and os.path.isdir(cwd):
+                    candidates = []
+                    short = _win_short_path(cwd)
+                    if _is_ascii(short) and os.path.isdir(short):
+                        candidates.append(short)
+                    try:
+                        alias = str(directory_alias(cwd))
+                        if alias not in candidates:
+                            candidates.append(alias)
+                    except (OSError, RuntimeError):
+                        pass
+                    if not candidates:
+                        candidates.append(cwd)
+                    last_exc = None
+                    for cand in candidates:
+                        try:
+                            self.send(f"-environment-cd {_mi_cstr(cand)}", timeout=10)
+                            last_exc = None
+                            break
+                        except RuntimeError as exc:
+                            last_exc = exc
+                            if "no such file" not in str(exc).lower():
+                                raise
+                    if last_exc is not None:
+                        raise last_exc
+                else:
+                    self.send(f"-environment-cd {_mi_cstr(cwd)}", timeout=10)
             self.send(f"-exec-arguments {_mi_cstr(args or '')}", timeout=10)
             self._owns_inferior = True
             self.exited = False
@@ -1133,8 +1176,8 @@ class GdbSession:
                     self.send("-exec-interrupt", timeout=5)
                 except Exception:
                     pass
-            deadline = time.time() + 8
-            while time.time() < deadline:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
                 if self.stop_seq != stopped_before and self.stopped:
                     return {"was_running": True}
                 time.sleep(0.1)
@@ -1145,11 +1188,29 @@ class GdbSession:
             self._require()
             if not self.stopped or self.exited:
                 raise RuntimeError("目标未暂停，无法单步")
-            cmd = {"in": "-exec-step", "over": "-exec-next", "out": "-exec-finish"}[mode]
-            self.send(cmd, timeout=15)
+            cmd = {
+                "in": "-exec-step",
+                "over": "-exec-next",
+                "out": "-exec-finish",
+                "stepi": "-exec-step-instruction",
+                "nexti": "-exec-next-instruction",
+            }[mode]
+            try:
+                self.send(cmd, timeout=15)
+            except RuntimeError as exc:
+                low = str(exc).lower()
+                fallback = {"in": "-exec-step-instruction", "over": "-exec-next-instruction"}.get(mode)
+                if fallback and ("cannot find bounds of current function" in low or "no line number" in low):
+                    self.send(fallback, timeout=15)
+                    cmd = fallback
+                elif mode == "out" and ("not meaningful in the outermost frame" in low
+                                        or "cannot find bounds of current function" in low):
+                    raise RuntimeError("当前位于最外层帧或目标缺少函数边界符号，无法跳出函数，请使用单步指令或设断点继续") from exc
+                else:
+                    raise
             self.running = True
             self.stopped = False
-            return {"mode": mode}
+            return {"mode": mode, "instruction": cmd.endswith("-instruction")}
 
     def cont(self):
         with self._lock:
@@ -1355,7 +1416,12 @@ class GdbSession:
                 arg = "*" + spec
             elif spec.startswith("*"):
                 arg = spec
-            payload = self.send(f"-break-insert {_mi_cstr(arg)}", timeout=15)
+            try:
+                payload = self.send(f"-break-insert {_mi_cstr(arg)}", timeout=15)
+            except RuntimeError as exc:
+                if "no symbol table" in str(exc).lower():
+                    raise RuntimeError(f"{exc} 目标缺少调试符号，请使用 0x 开头的指令地址设置断点") from exc
+                raise
             bp = payload.get("bkpt") or {}
             # MI 不保证为 -break-insert 发 =breakpoint-created 通知，直接把结果记进状态，
             # 否则界面要等到下一次 -break-list 才看得到新断点。
@@ -1426,8 +1492,8 @@ class GdbSession:
                         bp = val
                         break
             if not isinstance(bp, dict) or not bp.get("number"):
-                deadline = time.time() + 1.5
-                while time.time() < deadline:
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline:
                     new = [v for n, v in self.breakpoints.items() if n not in before]
                     if new:
                         return new[0]
@@ -1501,8 +1567,8 @@ class GdbSession:
             self._owns_inferior = False
             self._log(f"[takeapart] 附加进程 pid={pid}")
             self.send(f"-target-attach {pid}", timeout=30)
-            deadline = time.time() + 8
-            while time.time() < deadline:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
                 if self.stopped and self.stop_seq != before:
                     break
                 time.sleep(0.1)

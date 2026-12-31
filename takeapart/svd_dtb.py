@@ -677,7 +677,9 @@ _RE_CPP_DIRECTIVE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef|elif|else|endif|defi
 
 
 def _find_include(cur_file: Path, rel: str, root_dirs: list[Path]) -> Path | None:
-    rel_clean = rel.replace("\\", "/").lstrip("/")
+    rel_clean = rel.replace("\\", "/")
+    if not rel_clean or rel_clean.startswith("/") or ":" in rel_clean:
+        return None
     cands = [cur_file.parent / rel_clean]
     for rd in root_dirs:
         cands.append(rd / rel_clean)
@@ -686,8 +688,16 @@ def _find_include(cur_file: Path, rel: str, root_dirs: list[Path]) -> Path | Non
         try:
             if c.is_file():
                 return c.resolve()
-        except OSError:
+        except (OSError, RuntimeError):
             continue
+    # Flattened bundles may omit vendor include directories.
+    if "/" in rel_clean and ".." not in rel_clean.split("/") and rel_clean.lower().endswith(".dtsi"):
+        try:
+            local = (cur_file.parent / Path(rel_clean).name).resolve()
+            if local.parent == cur_file.parent.resolve() and local.is_file():
+                return local
+        except (OSError, RuntimeError):
+            pass
     return None
 
 
@@ -784,6 +794,24 @@ def _eval_int_expr(expr: str, macros: dict[str, int], bits64: bool = False) -> i
 def _parse_dts_cells(inner: str, macros: dict[str, int], ref_to_phandle: dict[str, int],
                      bits64: bool = False) -> list[int]:
     """解析 < ... > 单元数组，支持 0x...、十进制、(&label) 引用、(1 << 3) 括号算术、/bits/ 64 与宏名。"""
+    # Each Zephyr size/frequency/bit macro expression occupies a single value.
+    def expand_size(match):
+        value = _eval_int_expr(match[2], macros, bits64=bits64)
+        scale = {"K": 1024, "M": 1024**2, "G": 1024**3}[match[1]]
+        return str(value * scale if value is not None else 0)
+
+    def expand_freq(match):
+        value = _eval_int_expr(match[2], macros, bits64=bits64)
+        scale = {"K": 1000, "M": 1000**2, "G": 1000**3}[match[1]]
+        return str(value * scale if value is not None else 0)
+
+    def expand_bit(match):
+        value = _eval_int_expr(match[1], macros, bits64=bits64)
+        return str((1 << value) if (value is not None and 0 <= value < (64 if bits64 else 32)) else 0)
+
+    inner = re.sub(r"\bDT_SIZE_([KMG])\s*\(([^()]{1,96})\)", expand_size, inner)
+    inner = re.sub(r"\bDT_FREQ_([KMG])\s*\(([^()]{1,96})\)", expand_freq, inner)
+    inner = re.sub(r"\bBIT\s*\(([^()]{1,96})\)", expand_bit, inner)
     cells: list[int] = []
     i = 0
     n = len(inner)
@@ -832,6 +860,8 @@ def _parse_dts_cells(inner: str, macros: dict[str, int], ref_to_phandle: dict[st
             j = i
             while j < n and inner[j] not in " \t\r\n,()":
                 j += 1
+            if j == i:
+                raise ValueError("设备树单元含未配对的右括号")
             tok = inner[i:j]
             _emit_num(_eval_int_expr(tok, macros, bits64=bits64))
             i = j
@@ -1274,6 +1304,8 @@ def _extract_dt_hwmap(root: _DTNode, aliases: dict[str, str], phandle_map: dict[
         "pcie", "usb", "wdt", "watchdog", "saradc", "tsadc", "adc", "gpio",
     )
 
+    notes = list(extra_notes or [])
+
     def _walk_mmio(nd: _DTNode, mmio_valid: bool, addr_mapper):
         # IEEE 1275 / Devicetree 规范：当前节点 nd 的 #address-cells / #size-cells 定义其直接子节点 ch 的 reg 格式
         my_ac = _prop_u32(nd, "#address-cells", 2)
@@ -1282,6 +1314,24 @@ def _extract_dt_hwmap(root: _DTNode, aliases: dict[str, str], phandle_map: dict[
             my_ac = 2
         if my_sc is None:
             my_sc = 1
+        # Infer only for source fragments with consistent unit addresses.
+        if kind == "dts" and "#address-cells" not in nd.props and my_sc == 1:
+            for child in nd.children.values():
+                if "reg" not in child.props:
+                    continue
+                pair = _prop_cells(child.props["reg"])
+                unit = child.name.partition("@")[2]
+                if (len(pair) < 2 or (len(pair) % 2) != 0
+                        or not all(pair[k] > 0 for k in range(1, len(pair), 2))
+                        or not re.fullmatch(r"[0-9a-fA-F]{1,8}", unit)
+                        or int(unit, 16) != pair[0]
+                        or (len(pair) > 2 and pair[0] == 0)):
+                    break
+            else:
+                if any("reg" in child.props for child in nd.children.values()):
+                    my_ac = 1
+                    if len(notes) < 32:
+                        notes.append(f"{nd.path or '/'} 缺少 #address-cells，按 reg 与单元地址推断为 1")
 
         for ch in nd.children.values():
             base_nm = ch.name.split("@", 1)[0].lower()
@@ -1302,7 +1352,7 @@ def _extract_dt_hwmap(root: _DTNode, aliases: dict[str, str], phandle_map: dict[
                     if msize > 0 and len(memory_regions) < 16:
                         memory_regions.append({
                             "name": ch.label or ch.name,
-                            "kind": "DRAM",
+                            "kind": "SRAM" if ch.label.lower().startswith("sram") else "DRAM",
                             "base": mbase,
                             "base_hex": f"0x{mbase:x}",
                             "size": msize,
@@ -1612,7 +1662,7 @@ def _extract_dt_hwmap(root: _DTNode, aliases: dict[str, str], phandle_map: dict[
             "partitions": len(partitions),
             "memory_regions": len(memory_regions),
         },
-        "notes": list(extra_notes or []),
+        "notes": notes,
     }
 
 
@@ -1697,6 +1747,9 @@ def _preflight_svd_xml(raw_bytes: bytes) -> None:
     except ValueError:
         raise
     except expat.ExpatError as exc:
+        if exc.code in (expat.errors.codes[expat.errors.XML_ERROR_UNCLOSED_TOKEN],
+                        expat.errors.codes[expat.errors.XML_ERROR_NO_ELEMENTS]):
+            raise ValueError(f"SVD XML 格式异常：{exc}。文件可能被截断，请提供完整 SVD，未注入寄存器") from exc
         raise ValueError(f"SVD XML 格式异常：{exc}") from exc
 
 
@@ -2079,6 +2132,42 @@ def board_pins_for_hwmap(hwmap: dict | None, hw_model: dict | None) -> dict[str,
         if hits:
             out[pname] = hits
     return out
+
+
+def correlate_svd_dt(first, second):
+    """Compare an SVD and a device tree (.dtb/.dts/.dtsi) by physical base address, without merging injection data."""
+    if not first or not second:
+        return None
+    svd, dt = (first, second) if first.get("kind") == "svd" else (second, first)
+    if svd.get("kind") != "svd" or dt.get("kind") not in ("dts", "dtb"):
+        return None
+    by_base = {}
+    svd_periphs = svd.get("peripherals") or []
+    for p in svd_periphs:
+        if isinstance(p.get("base"), int):
+            by_base.setdefault(p["base"], []).append(p["name"])
+    items = []
+    unmatched_dt = []
+    dt_periphs = dt.get("peripherals") or []
+    for node in dt_periphs:
+        base = node.get("base")
+        if base not in by_base:
+            if isinstance(base, int) and len(unmatched_dt) < 32:
+                unmatched_dt.append({
+                    "name": node.get("name") or "",
+                    "base": base,
+                    "base_hex": f"0x{base:08x}",
+                    "status": node.get("status"),
+                })
+            continue
+        items.append({"base": base, "base_hex": f"0x{base:08x}", "dt": node["name"],
+                      "svd": by_base[base][:8], "aliases": len(by_base[base]),
+                      "status": node.get("status")})
+    return {"svd": svd.get("name"), "dt": dt.get("name"), "items": items,
+            "unmatched_dt": unmatched_dt,
+            "matched": len(items), "dt_total": len(dt_periphs),
+            "svd_total": len(svd_periphs),
+            "notes": list(dt.get("notes") or [])}
 
 
 def correlate_with_board(hwmap: dict | None, hw_model: dict | None, hw_debug: dict | None = None) -> dict:

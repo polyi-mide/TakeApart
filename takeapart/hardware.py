@@ -1771,10 +1771,6 @@ class HardwareEngine:
             prim["net_name"] = net_names[raw + 1] if isinstance(raw, int) and 0 <= raw + 1 < len(net_names) else ""
 
         layers = self._pcb_layers(board_props, tracks + vias + arcs + fills + pads + regions + texts + polygons)
-        if not outline:
-            outline = self._bbox_outline(tracks + vias + arcs + fills + pads + regions)
-            if outline:
-                warnings.append("未找到板框，使用图元包围盒作为视图范围")
         ext_points = list(outline or [])
         for t in tracks:
             ext_points.extend([(t["x1"], t["y1"]), (t["x2"], t["y2"])])
@@ -1788,6 +1784,9 @@ class HardwareEngine:
             ext_points.extend([(a["x"] - a["r"], a["y"] - a["r"]),
                                (a["x"] + a["r"], a["y"] + a["r"])])
         extents = _bbox([ext_points])
+        if not outline and extents:
+            outline = _bbox_outline(extents)
+            warnings.append("未找到板框，使用图元包围盒作为视图范围")
         if not extents:
             extents = {"x1": 0, "y1": 0, "x2": 100, "y2": 100}
         stats = {
@@ -2195,16 +2194,7 @@ def _bbox_to_ext(b):
     return b
 
 
-def _bbox_outline(prims):
-    pts = []
-    for p in prims:
-        for key in ("x", "x1", "x2"):
-            if key in p:
-                pts.append((p[key], p.get("y", p.get("y1", p.get("y2", 0)))))
-                break
-    b = _bbox([pts])
-    if not b:
-        return []
+def _bbox_outline(b):
     return [(b["x1"], b["y1"]), (b["x2"], b["y1"]), (b["x2"], b["y2"]), (b["x1"], b["y2"])]
 
 
@@ -3567,15 +3557,11 @@ def _load_project_impl(path):
                         continue
                     seen_docs.add(v)
                     docs.append(v)
-    if not docs:
-        try:
-            candidates = [p.name for p in sorted(base.iterdir())
-                          if p.suffix.lower() in (".schdoc", ".pcbdoc", ".pcblib", ".schlib")]
-            docs_truncated = len(candidates) > MAX_PROJECT_DOCUMENTS
-            docs = candidates[:MAX_PROJECT_DOCUMENTS]
-        except OSError:
-            docs = []
     warnings = []
+    if not docs:
+        docs = [project_path.with_suffix(ext).name for ext in (".SchDoc", ".PcbDoc")
+                if project_path.with_suffix(ext).is_file()]
+        warnings.append("工程缺少 DocumentPath，仅尝试加载同名原理图和 PCB")
     if docs_truncated:
         warnings.append("工程文档超过 %d 份，仅处理前 %d 份" % (MAX_PROJECT_DOCUMENTS, MAX_PROJECT_DOCUMENTS))
     parsed = []

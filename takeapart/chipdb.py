@@ -10,12 +10,17 @@
 
 import re
 
+from .safe_text import safe_text
+
 # 统一归一化：只保留大写字母与数字（"I.MX6" -> "IMX6"，"ESP32-C3" -> "ESP32C3"）
 _NORM_RE = re.compile(r"[^A-Z0-9]+")
 
 
 def _norm(text):
-    return _NORM_RE.sub("", str(text or "").upper())
+    # Chip names often originate in untrusted schematic/provider fields. Use
+    # the shared scalar boundary so a hostile __str__ or huge object cannot
+    # execute or allocate before the short lookup key is formed.
+    return _NORM_RE.sub("", safe_text(text, 256, strip=True, clean=True).upper())
 
 
 def _p(family, vendor, core, arch_label, proc, base="", debug="", qemu="", note=""):
@@ -347,7 +352,7 @@ def _decode_nor(match):
 
 def decode_flash(text):
     """从 Flash 型号/注释解码容量；识别不到返回 None。"""
-    raw = str(text or "").strip().upper()
+    raw = safe_text(text, 256, strip=True, clean=True).upper()
     if not raw:
         return None
     # 1) SPI NOR（W25Q64 / GD25Q128 / MX25L256 / S25FL / N25Q / SST25VF016B ...）

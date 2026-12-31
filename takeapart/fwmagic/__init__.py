@@ -40,9 +40,13 @@ DESC_KIND = (
     ("lzma compressed", "lzma"),
     ("cpio", "cpio"),
     ("tar archive", "tar"),
-    ("zip archive", "zip"),
     ("7-zip", "7z"),
+    ("zip archive", "zip"),
+    ("arcadyan", "arcadyan"),
+    ("yaffs", "yaffs2"),
+    ("pdf document", "pdf"),
     ("rar archive", "rar"),
+    ("ar archive", "ar"),
     ("png image", "png"),
     ("iso 9660", "iso"),
     ("fat", "fat"),
@@ -172,15 +176,42 @@ def _declared_ok(desc, data_len, off):
     return True
 
 
+def _tar_header_ok(data, off):
+    """Validate a POSIX tar header before walking a candidate span.
+
+    The scanner can encounter the five-byte ``ustar`` marker inside arbitrary
+    model weights or compressed data.  Checking the header checksum prevents a
+    random marker from turning a large mapped file into a sequential archive
+    walk during container de-duplication.
+    """
+    if off < 0 or off + 512 > len(data):
+        return False
+    hdr = bytes(data[off:off + 512])
+    if hdr[257:262] != b"ustar":
+        return False
+    raw = hdr[148:156].strip(b" \0")
+    if not raw:
+        return False
+    try:
+        expected = int(raw, 8)
+    except ValueError:
+        return False
+    check_hdr = bytearray(hdr)
+    check_hdr[148:156] = b"        "
+    return expected == sum(check_hdr)
+
+
 def _tar_end(data, off):
+    if not _tar_header_ok(data, off):
+        return off
     pos = off
-    for _ in range(200000):
+    for _ in range(65536):
         if pos + 512 > len(data):
             return len(data)
         hdr = data[pos:pos + 512]
         if hdr == b"\x00" * 512:
             return pos + 512
-        if hdr[257:262] != b"ustar":
+        if hdr[257:262] != b"ustar" or not _tar_header_ok(data, pos):
             return pos if pos > off else off
         try:
             size = int((hdr[124:136].split(b"\x00", 1)[0].strip() or b"0"), 8)
@@ -226,7 +257,28 @@ def _zip_end(data, off):
     return min(len(data), idx + 22 + comment)
 
 
-_CONTAINERS = {"tar": _tar_end, "cpio": _cpio_end, "zip": _zip_end}
+def _ar_end(data, off):
+    if off < 0 or data[off:off + 8] != b"!<arch>\n":
+        return off
+    pos = off + 8
+    for _ in range(65536):
+        if pos + 60 > len(data):
+            return pos if pos > off + 8 else off
+        hdr = data[pos:pos + 60]
+        if hdr[58:60] != b"\x60\n":
+            return pos if pos > off + 8 else off
+        size = hdr[48:58].strip()
+        if not size.isdigit():
+            return pos if pos > off + 8 else off
+        n = int(size)
+        nxt = pos + 60 + n + (n & 1)
+        if nxt > len(data):
+            return len(data)
+        pos = nxt
+    return min(pos, len(data))
+
+
+_CONTAINERS = {"tar": _tar_end, "cpio": _cpio_end, "zip": _zip_end, "ar": _ar_end}
 
 
 def _dedupe_containers(hits, data, base_offset):
@@ -251,7 +303,20 @@ def dedupe_containers(hits, data, base_offset=0):
     return _dedupe_containers(hits, data, base_offset)
 
 
-def scan(data, base_offset=0, max_hits=400):
+def ar_header_ok(data, start, read_abs=None):
+    if start < 0 or data[start:start+8] != b"!<arch>\n":
+        return False
+    header = data[start+8:start+68]
+    if len(header) != 60 or header[58:] != b"\x60\n" or not header[:16].strip():
+        return False
+    size = header[48:58].strip()
+    if not size.isdigit():
+        return False
+    end = start + 68 + int(size)
+    return end <= len(data) or bool(read_abs and read_abs(end - 1, 1))
+
+
+def scan(data, base_offset=0, max_hits=400, *, exclude=None):
     """Scan bytes with the binwalk signature database.
 
     Returns a list of dicts: offset, kind, label, size, src. Offsets are absolute
@@ -267,13 +332,19 @@ def scan(data, base_offset=0, max_hits=400):
         results = m.scan(data.decode("latin-1"))
     out = []
     seen = set()
+    # The bundled signature database omits Unix ar (including Debian packages).
+    pos = data.find(b"!<arch>\n")
+    while pos >= 0 and len(out) < max_hits:
+        if ar_header_ok(data, pos) and not (exclude and exclude(base_offset + pos)):
+            out.append(dict(offset=base_offset + pos, kind="ar", label="ar archive", size=0, src="header"))
+        pos = data.find(b"!<arch>\n", pos + 8)
     for r in results:
         desc = (r.description or "").replace("\x00", " ").replace("\r", " ").replace("\n", " ")
         desc = " ".join(desc.split())
         if not desc:
             continue
         off = int(r.offset)
-        if off < 0 or off >= len(data):
+        if off < 0 or off >= len(data) or (exclude and exclude(base_offset + off)):
             continue
         kind = _kind(desc)
         low = desc.lower()

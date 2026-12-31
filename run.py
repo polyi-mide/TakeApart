@@ -35,7 +35,8 @@ def main():
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args()
 
-    lifecycle.install_job_object()
+    lifecycle.install_job_object(
+        process_memory_limit=lifecycle.configured_job_memory_limit())
     lifecycle.cleanup_stale_temp()
     port = pick_port(args.port)
     token = session_auth.get_token()

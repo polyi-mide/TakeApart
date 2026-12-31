@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import weakref
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -28,6 +29,27 @@ _job_lock = threading.Lock()
 # exits through an unexpected path. Active owners still keep their process
 # object alive, and kill_tracked() snapshots the live entries before cleanup.
 _tracked = weakref.WeakSet()
+
+
+def configured_job_memory_limit():
+    """Return an optional Job Object memory cap from the environment.
+
+    The default is zero, preserving the existing deployment behavior.  When a
+    deployment sets ``TAKEAPART_JOB_MEMORY_LIMIT_MB``, reject malformed or
+    unsafe values before they reach the Windows API.  The lower bound avoids a
+    cap that kills the launcher during ordinary startup, while the upper bound
+    keeps a typo from becoming a multi-terabyte limit.
+    """
+    raw = os.environ.get("TAKEAPART_JOB_MEMORY_LIMIT_MB", "")
+    if not str(raw).strip():
+        return 0
+    try:
+        megabytes = int(str(raw).strip(), 10)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not 256 <= megabytes <= 65536:
+        return 0
+    return megabytes * 1024 * 1024
 _tracked_lock = threading.Lock()
 _last_cleanup = {
     "attempted": 0, "alive_before": 0, "killed": 0, "failed": 0,
@@ -38,6 +60,114 @@ _k32 = None
 _k32_lock = threading.Lock()
 _stale_temp_cleaned = False
 _stale_temp_lock = threading.Lock()
+
+# A small process-local task registry gives the UI one bounded view of work
+# owned by the static analyser, debugger, probe bridge, MCP providers and
+# local model.  It deliberately stores labels and counters only.  Paths,
+# commands, prompts and provider payloads never enter this registry.
+MAX_TASK_RECORDS = 256
+MAX_TASK_TEXT = 256
+_TASK_STATES = frozenset(("queued", "running", "succeeded", "failed", "cancelled", "timeout", "idle"))
+_tasks_lock = threading.RLock()
+_tasks = {}
+_external_task_ids = {}
+
+
+def _task_text(value, limit=MAX_TASK_TEXT):
+    if type(value) is not str:
+        return ""
+    return value[:max(0, min(int(limit), MAX_TASK_TEXT))]
+
+
+def _task_state(value, default="idle"):
+    text = _task_text(value, 32).lower()
+    return text if text in _TASK_STATES else default
+
+
+def task_start(kind, label="", *, task_id="", metadata=None):
+    """Register a bounded task and return its opaque identifier."""
+    kind = _task_text(kind, 48) or "task"
+    label = _task_text(label)
+    ident = _task_text(task_id, 80) or f"{kind}-{uuid.uuid4().hex[:16]}"
+    now = time.time()
+    row = {"task_id": ident, "kind": kind, "label": label,
+           "state": "running", "started": now, "updated": now,
+           "finished": 0.0, "error": "", "progress": 0}
+    if isinstance(metadata, dict):
+        # Metadata is intentionally restricted to a handful of numeric flags.
+        for key in ("pid", "total", "current"):
+            value = metadata.get(key)
+            if type(value) is int and 0 <= value <= 2_000_000_000:
+                row[key] = value
+    with _tasks_lock:
+        _tasks[ident] = row
+        if len(_tasks) > MAX_TASK_RECORDS:
+            terminal = [key for key, item in _tasks.items()
+                        if item.get("state") not in ("running", "queued")]
+            for key in terminal[:max(1, len(_tasks) - MAX_TASK_RECORDS)]:
+                _tasks.pop(key, None)
+            while len(_tasks) > MAX_TASK_RECORDS:
+                _tasks.pop(next(iter(_tasks)), None)
+    return ident
+
+
+def task_update(task_id, state=None, *, label=None, error=None, progress=None, **fields):
+    """Update a task without allowing unbounded or sensitive fields."""
+    ident = _task_text(task_id, 80)
+    with _tasks_lock:
+        row = _tasks.get(ident)
+        if row is None:
+            return False
+        if state is not None:
+            row["state"] = _task_state(state, row.get("state", "running"))
+        if label is not None:
+            row["label"] = _task_text(label)
+        if error is not None:
+            row["error"] = _task_text(error)
+        if progress is not None:
+            try:
+                row["progress"] = max(0, min(100, int(progress)))
+            except (TypeError, ValueError, OverflowError):
+                pass
+        for key in ("pid", "total", "current"):
+            value = fields.get(key)
+            if type(value) is int and 0 <= value <= 2_000_000_000:
+                row[key] = value
+        row["updated"] = time.time()
+        if row.get("state") in ("succeeded", "failed", "cancelled", "timeout"):
+            row["finished"] = row["updated"]
+        return True
+
+
+def task_finish(task_id, state="succeeded", *, error="", progress=None):
+    return task_update(task_id, state, error=error, progress=100 if progress is None and state == "succeeded" else progress)
+
+
+def sync_external_task(key, kind, state="idle", *, label="", error="", progress=None, **fields):
+    """Upsert a status owned by an existing subsystem using a stable opaque key."""
+    raw_key = _task_text(key, 96) or "external"
+    with _tasks_lock:
+        ident = _external_task_ids.get(raw_key)
+        if not ident:
+            ident = task_start(kind, label, task_id=f"external-{uuid.uuid5(uuid.NAMESPACE_URL, raw_key).hex[:16]}")
+            _external_task_ids[raw_key] = ident
+            # External providers may rotate arbitrary keys. Keep the lookup
+            # table bounded independently of task rows so repeated provider
+            # reconnects cannot create an unbounded memory leak.
+            while len(_external_task_ids) > MAX_TASK_RECORDS:
+                _external_task_ids.pop(next(iter(_external_task_ids)), None)
+        task_update(ident, state, label=label, error=error, progress=progress, **fields)
+        return ident
+
+
+def task_snapshot(include_terminal=True):
+    """Return a bounded, copy-on-read task list for local status APIs."""
+    with _tasks_lock:
+        rows = [dict(row) for row in _tasks.values()]
+    if not include_terminal:
+        rows = [row for row in rows if row.get("state") in ("queued", "running")]
+    rows.sort(key=lambda row: (float(row.get("updated") or 0.0), str(row.get("task_id") or "")), reverse=True)
+    return {"tasks": rows[:MAX_TASK_RECORDS], "truncated": len(rows) > MAX_TASK_RECORDS}
 
 # Keep both the parent PID and a per-process marker.  PID reuse can otherwise
 # make an old file look live when the recycled PID belongs to another process.
@@ -224,8 +354,8 @@ def kill_pid_tree(pid, timeout=4.0):
                         k32.CloseHandle(h)
             except Exception:
                 pass
-        deadline = time.time() + min(2.0, timeout)
-        while time.time() < deadline:
+        deadline = time.monotonic() + min(2.0, timeout)
+        while time.monotonic() < deadline:
             if not is_pid_alive(pid):
                 return True
             time.sleep(0.05)
@@ -538,7 +668,8 @@ def kill_children(parent_pid=None, names=None, timeout=2.5):
 
 def cleanup_stale_temp():
     """删除已退出进程遗留的 stdin 重定向输出文件（按 pid 判断是否仍存活）。"""
-    removed = 0
+    from .runtime_paths import cleanup_dead_aliases
+    removed = cleanup_dead_aliases()
     # A force-killed Windows process can release its file handles a few
     # milliseconds after the process wait completes.  Retry only failed
     # removals, with a small fixed budget, so startup never turns into an

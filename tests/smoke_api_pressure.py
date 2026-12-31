@@ -35,9 +35,12 @@ def worker(_index):
     for _ in range(REQUESTS):
         health = call("/api/health")
         resources = call("/api/resources")
+        tasks = call("/api/tasks")
         context = call("/api/agent/context?scope=current_target")
         if not health.get("ok") or int(resources.get("total_rss") or 0) < int(resources.get("rss") or 0):
             raise AssertionError("health/resource invariant failed")
+        if not isinstance(tasks.get("tasks"), list):
+            raise AssertionError("task snapshot shape mismatch")
         if context.get("scope") != "current_target":
             raise AssertionError("context scope mismatch")
 

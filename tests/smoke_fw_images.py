@@ -1,6 +1,7 @@
 """Small reproducible images, including nested firmware and broken indexes."""
 import struct
 import os
+import hashlib
 import sys
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from takeapart import firmware, rootfs, flashfs
+from takeapart import firmware, rootfs, flashfs, fwmagic
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from smoke_rootfs import build_tiny_ext, build_tiny_squashfs
 
@@ -52,6 +53,27 @@ def fit():
             + pack(">I", 9))
     head = pack(">10I", 0xd00dfeed, 512, 56, 56 + len(tree), 40, 17, 16, 0, len(names), len(tree))
     return (head + bytes(16) + tree + names).ljust(512, b"\0") + b"DTB!RAM!"
+
+
+def fit_with_hash(expected_ok=True):
+    """Minimal inline-data FIT with a verifiable sha256 child node."""
+    names = b"data\0algo\0value\0"
+    def begin(name):
+        return pack(">I", 1) + name + bytes(4 - len(name) % 4)
+    def prop(key, value):
+        return pack(">III", 3, len(value), names.index(key + b"\0")) + value + bytes(-len(value) % 4)
+    payload = b"HASH"
+    digest = hashlib.sha256(payload).digest() if expected_ok else bytes(32)
+    tree = (begin(b"") + begin(b"images") + begin(b"kernel") + prop(b"data", payload)
+            + begin(b"hash@1") + prop(b"algo", b"sha256\0") + prop(b"value", digest)
+            + pack(">I", 2) + pack(">I", 2) + pack(">I", 2) + pack(">I", 2)
+            + pack(">I", 9))
+    tree_offset = 56
+    strings_offset = tree_offset + len(tree)
+    total = (strings_offset + len(names) + 3) & ~3
+    head = pack(">10I", 0xd00dfeed, total, tree_offset, strings_offset,
+                40, 17, 16, 0, len(names), len(tree))
+    return (head + bytes(16) + tree + names).ljust(total, b"\0")
 
 
 def jffs(e):
@@ -209,6 +231,31 @@ def wrap_ubi(payload):
 
 
 class Images(unittest.TestCase):
+    def test_deep_kernel_keeps_non_arm64_formats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / "linux.bin"
+            image.write_bytes(bytes.fromhex("b8c0078ed8b800908ec0b9000129f629")
+                              + bytes(498) + b"HdrS" + bytes(1024))
+            hits = firmware.deep_scan_firmware(str(image))["hits"]
+            self.assertTrue(any(h["offset"] == 0 and h["kind"] == "kernel" for h in hits))
+
+    def test_archive_and_kernel_headers(self):
+        from takeapart import native_core
+        ar = b"!<arch>\n" + b"debian-binary/".ljust(48) + b"4".ljust(10) + b"\x60\n2.0\n"
+        self.assertTrue(fwmagic.ar_header_ok(ar, 0))
+        self.assertFalse(fwmagic.ar_header_ok(ar[:-1], 0))
+        self.assertEqual(fwmagic.scan(ar)[0]["kind"], "ar")
+        self.assertEqual(fwmagic._kind("RAR archive"), "rar")
+        image = bytearray(64)
+        image[:2], image[7], image[56:60] = b"MZ", 0x14, b"ARMd"
+        result = native_core.native_header(image, base=4096)
+        self.assertEqual(result["format"], "Linux Image")
+        self.assertEqual(result["runtime_entry"], 4096)
+        self.assertFalse(result["reason"])
+        self.assertFalse(firmware._candidate_ok("pe", image, 0))
+        image[7] = 0
+        self.assertFalse(firmware._candidate_ok("kernel", image, 0))
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -233,6 +280,129 @@ class Images(unittest.TestCase):
         hits = firmware.scan_firmware(str(src))["hits"]
         h = next(h for h in hits if h["offset"] == 4 and h["kind"] == kind)
         return firmware.extract_firmware(str(src), 4, kind, h["size"])
+
+    def test_tables_and_corruption(self):
+        import zlib
+        src = self.folder / "disk.bin"
+        disk = bytearray(10 * 512)
+        disk[510:512] = b"\x55\xaa"
+        disk[446:462] = pack("<B3xB3xII", 0x80, 0x83, 2, 3)
+        src.write_bytes(disk)
+        self.assertEqual(firmware.scan_firmware(src)["hits"][0]["kind"], "mbr")
+        self.assertEqual(firmware.extract_firmware(src, 0, "mbr")["size"], 1536)
+        disk[450] = 0xee
+        disk[1024:1040] = b"A"*16
+        disk[1056:1072] = pack("<QQ", 3, 4)
+        disk[512:604] = pack("<8sIIIIQQQQ16sQIII", b"EFI PART", 65536, 92, 0, 0,
+                             1, 9, 3, 7, b"x"*16, 2, 1, 128, zlib.crc32(disk[1024:1152]))
+        disk[528:532] = pack("<I", zlib.crc32(disk[512:604]))
+        src.write_bytes(disk)
+        self.assertEqual(firmware.extract_firmware(src, 0, "gpt")["size"], 1024)
+        disk[1024] ^= 1
+        src.write_bytes(disk)
+        with self.assertRaisesRegex(RuntimeError, "CRC"):
+            firmware.extract_firmware(src, 0, "gpt")
+        src.write_bytes(pack("<IIQ", 0xaa640001, 1, 0) +
+                        pack("<16sQQQ", b"a"*16, 96, 4, 0) +
+                        pack("<16sQQQ", bytes(16), 100, 0, 0) + b"test")
+        item = firmware.extract_firmware(src, 0, "fip")["images"][0]
+        self.assertEqual(Path(item["path"]).read_bytes(), b"test")
+
+    def test_weak_headers_and_reuse(self):
+        import gzip
+        import lzma
+        src = self.folder / "data.bin"
+        src.write_bytes(b"hsqs"+bytes(5000)+b"UBI#"+bytes(64))
+        for fn in (firmware.scan_firmware, firmware.deep_scan_firmware, firmware.extract_firmware):
+            with self.assertRaises(ValueError):
+                fn(src, -1)
+        self.assertFalse(firmware.scan_firmware(src)["hits"])
+        for kind in ("ext", "squashfs", "ubi"):
+            with self.assertRaises(RuntimeError):
+                firmware.extract_firmware(src, 0, kind)
+        self.assertFalse((self.folder / "data/fw").exists())
+        embedded = lzma.compress(b"abc")
+        payload = gzip.compress(embedded, compresslevel=0)
+        src.write_bytes(payload+embedded)
+        hits = firmware.scan_firmware(src)["hits"]
+        self.assertEqual([(h["kind"],h["offset"]) for h in hits], [("gzip",0),("xz",len(payload))])
+        out = firmware.extract_firmware(src, 0, "gzip")
+        self.assertEqual(firmware.extract_firmware(src, 0, "gzip")["path"], out["path"])
+        Path(out["path"]).write_bytes(bytes(len(embedded)))
+        fresh = firmware.extract_firmware(src, 0, "gzip")
+        self.assertNotEqual(fresh["path"], out["path"])
+        self.assertEqual(Path(fresh["path"]).read_bytes(), embedded)
+
+    def test_ubi_scan_and_directory_reuse(self):
+        import lzma
+        path = self.folder / "flash.bin"
+        stream = lzma.compress(b"fragment")
+        wrapped = wrap_ubi(stream)
+        path.write_bytes(wrapped + stream)
+        for scan in (firmware.scan_firmware, firmware.deep_scan_firmware):
+            hits = scan(path)["hits"]
+            self.assertEqual([h["offset"] for h in hits if h["kind"] == "ubi"], [0])
+            self.assertFalse(any(h["kind"] == "xz" and h["offset"] < len(wrapped) for h in hits))
+        self.assertIn(len(wrapped), [h["offset"] for h in firmware.scan_firmware(path)["hits"]])
+        with self.assertRaisesRegex(RuntimeError, "UBI 卷表入口"):
+            firmware.extract_firmware(path, 2 * 32768, "ubi", len(wrapped) - 2 * 32768)
+        a = firmware.extract_firmware(path, 0, "ubi")
+        b = firmware.extract_firmware(path, 0)
+        self.assertTrue(b["reused"])
+        self.assertEqual(a["path"], b["path"])
+        target = Path(b["images"][0]["path"])
+        target.write_bytes(bytes(target.stat().st_size))
+        fresh = firmware.extract_firmware(path, 0, "ubi")
+        self.assertNotEqual(a["path"], fresh["path"])
+        self.assertTrue(Path(fresh["images"][0]["path"]).read_bytes().startswith(stream))
+
+    def test_adjacent_ubi_images_and_scan_isolation(self):
+        import lzma
+        first = wrap_ubi(lzma.compress(b"inner") * 120)
+        second = wrap_ubi(b"second")
+        path = self.folder / "joined.bin"
+        path.write_bytes(first + second + lzma.compress(b"standalone"))
+        for scan in (firmware.scan_firmware, firmware.deep_scan_firmware):
+            hits = scan(path)["hits"]
+            self.assertEqual([h["offset"] for h in hits if h["kind"] == "ubi"], [0, len(first)])
+            self.assertIn(len(first + second), [h["offset"] for h in hits if h["kind"] == "xz"])
+            hits[0]["kind"] = "changed"
+            hits.clear()
+            self.assertEqual(scan(path)["hits"][0]["kind"], "ubi")
+        for offset, expected in ((0, b"\xfd7z"), (len(first), b"second")):
+            result = firmware.extract_firmware(path, offset, "ubi")
+            self.assertTrue(Path(result["images"][0]["path"]).read_bytes().startswith(expected))
+        with patch.object(firmware, "MAX_SCAN", len(first)):
+            a = firmware.extract_firmware(path, 0, "ubi", len(first))
+            b = firmware.extract_firmware(path, 0, "ubi", len(first))
+            self.assertEqual(a["path"], b["path"])
+            self.assertTrue(b["reused"])
+
+    def test_clear_during_decompression(self):
+        import gzip
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        path = self.folder / "paused.gz"
+        path.write_bytes(gzip.compress(b"payload"))
+        entered, resume = threading.Event(), threading.Event()
+        decompress = firmware._stream_decompress
+
+        def pause(*args):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            return decompress(*args)
+
+        with ThreadPoolExecutor(2) as pool, patch.object(firmware, "_stream_decompress", pause):
+            task = pool.submit(firmware.extract_firmware, path, 0, "gzip")
+            try:
+                self.assertTrue(entered.wait(5))
+                pool.submit(firmware.clear_caches).result(timeout=2)
+            finally:
+                resume.set()
+            first = task.result(timeout=5)
+        second = firmware.extract_firmware(path, 0, "gzip")
+        self.assertNotEqual(first["path"], second["path"])
+        self.assertEqual(Path(first["path"]).read_bytes(), b"payload")
 
     def test_ubi_and_journal(self):
         raw = dirty_volume()
@@ -333,6 +503,65 @@ class Images(unittest.TestCase):
         from takeapart.fwmagic import _os9_ok
         self.assertFalse(_os9_ok("Revision: -2390, Size: 12", 4096, 0))
 
+    def test_compressed_extraction_honors_declared_window(self):
+        import gzip
+        payload = gzip.compress(b"window-boundary")
+        path = self.folder / "bounded.gz"
+        path.write_bytes(payload)
+        result = firmware.extract_firmware(str(path), 0, "gzip", len(payload) - 4)
+        self.assertTrue(result["truncated"], result)
+        self.assertIn("截断", result["note"])
+
+    def test_stream_cache_preserves_request_bounds(self):
+        import gzip
+        from concurrent.futures import ThreadPoolExecutor
+
+        path = self.folder / "shared.gz"
+        payload = gzip.compress(b"same payload")
+        path.write_bytes(payload)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: firmware.extract_firmware(path, 0, "gzip"), range(8)))
+        self.assertEqual(len({r["path"] for r in results}), 1)
+        self.assertEqual(sum(bool(r.get("reused")) for r in results), 7)
+        over = firmware.extract_firmware(path, 0, "gzip", len(payload) + 1)
+        self.assertTrue(over["truncated"])
+        self.assertIn("截断", over["note"])
+        self.assertEqual(over["path"], results[0]["path"])
+        exact = firmware.extract_firmware(path, 0, "gzip", len(payload))
+        self.assertFalse(exact["truncated"])
+        self.assertNotIn("截断", exact["note"])
+        firmware.clear_caches()
+        fresh = firmware.extract_firmware(path, 0, "gzip")
+        self.assertNotEqual(fresh["path"], exact["path"])
+        self.assertEqual(Path(exact["path"]).read_bytes(), b"same payload")
+
+    def test_uimage_stream_and_remaining_budget(self):
+        import struct
+        import zlib
+
+        path = self.folder / "image.bin"
+        body = b"payload" * 160000
+        header = bytearray(64)
+        struct.pack_into(">IIII", header, 0, 0x27051956, 0, 0, len(body))
+        struct.pack_into(">I", header, 24, zlib.crc32(body))
+        struct.pack_into(">I", header, 4, zlib.crc32(header))
+        path.write_bytes(b"HEAD" + header + body + b"TAIL")
+        with patch.object(firmware, "MAX_FW_OUTPUT_TOTAL", len(body) + 3):
+            out = firmware.extract_firmware(path, 4, "uimage")
+            self.assertEqual(Path(out["path"]).read_bytes(), body)
+            self.assertFalse(out["truncated"])
+            for kind in ("raw", "uimage"):
+                with self.assertRaisesRegex(RuntimeError, "全局预算"):
+                    firmware.extract_firmware(path, 4, kind)
+            piece = firmware.extract_firmware(path, 4, "uimage", 67)
+            self.assertTrue(piece["truncated"])
+            self.assertEqual(Path(piece["path"]).read_bytes(), body[:3])
+            self.assertEqual(len(list(Path(out["path"]).parent.iterdir())), 2)
+        header[8] ^= 1
+        path.write_bytes(header + body)
+        with self.assertRaisesRegex(RuntimeError, "CRC"):
+            firmware.extract_firmware(path, 0, "uimage")
+
     def test_raw_limits(self):
         import gzip
         path = self.folder / "raw.bin"
@@ -346,6 +575,80 @@ class Images(unittest.TestCase):
                 self.assertEqual(r["size"], 128)
         path.write_bytes(gzip.compress(b"fixture")[:-4])
         self.assertTrue(firmware.extract_firmware(str(path), 0, "gzip")["truncated"])
+
+    def test_random_ustar_marker_does_not_walk_large_input(self):
+        # GGUF/model bytes can contain the literal ustar marker. A checksum
+        # gate must reject that weak hit before de-duplication scans the file.
+        blob = bytearray(2 * 1024 * 1024)
+        blob[257:262] = b"ustar"
+        self.assertEqual(fwmagic._tar_end(blob, 0), 0)
+        path = self.folder / "random-ustar.bin"
+        path.write_bytes(blob)
+        self.assertFalse(any(hit.get("kind") == "tar"
+                             for hit in firmware.scan_firmware(str(path))["hits"]))
+
+        header = bytearray(512)
+        header[:5] = b"file\0"
+        header[100:108] = b"0000644\0"
+        header[108:116] = b"0000000\0"
+        header[116:124] = b"0000000\0"
+        header[124:136] = b"00000000001\0"
+        header[136:148] = b"00000000000\0"
+        header[156:157] = b"0"
+        header[257:263] = b"ustar\0"
+        header[148:156] = b"        "
+        checksum = sum(header)
+        header[148:156] = (f"{checksum:06o}\0 ").encode("ascii")
+        self.assertGreater(fwmagic._tar_end(header + bytearray(1024), 0), 0)
+
+    def test_archive_bytes_honor_selected_window(self):
+        import io
+        import tarfile
+        def make_tar(name, payload):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tf:
+                item = tarfile.TarInfo(name)
+                item.size = len(payload)
+                tf.addfile(item, io.BytesIO(payload))
+            return buf.getvalue()
+        outside = make_tar("outside", b"O")
+        inside = make_tar("inside", b"I")
+        out = self.folder / "tar-window"
+        out.mkdir()
+        result = firmware._unpack_tar(outside + inside, out, len(outside), len(inside))
+        self.assertEqual(result[:2], (1, 1))
+        self.assertFalse((out / "outside").exists())
+        self.assertEqual((out / "inside").read_bytes(), b"I")
+        # A zero size means the remainder of the source, matching the public
+        # extraction default for a selected archive window.
+        out2 = self.folder / "tar-window-default"
+        out2.mkdir()
+        result = firmware._unpack_tar(inside, out2)
+        self.assertEqual(result[:2], (1, 1))
+        self.assertEqual((out2 / "inside").read_bytes(), b"I")
+
+    def test_archive_nul_name_is_skipped(self):
+        # A CPIO name can contain an embedded NUL even though pathlib cannot
+        # represent it. The extractor must skip that member and continue.
+        def cpio_entry(name, payload=b"x", mode=0o100644):
+            raw_name = name.encode("utf-8") + b"\0"
+            namesize = len(raw_name)
+            hdr = b"070701" + b"".join(
+                b"%08X" % v for v in (0, mode, 0, 0, 1, 0, len(payload),
+                                      0, 0, 0, 0, namesize, 0))
+            body = hdr + raw_name
+            body += b"\0" * ((-len(body)) % 4)
+            body += payload
+            return body + b"\0" * ((-len(body)) % 4)
+        blob = cpio_entry("bad\x00name") + cpio_entry("good", b"ok") + cpio_entry("TRAILER!!!", b"")
+        out = self.folder / "cpio-nul"
+        out.mkdir()
+        files, total, note, truncated, reason = firmware._unpack_cpio(blob, out)
+        self.assertEqual((files, total), (1, 2))
+        self.assertEqual((out / "good").read_bytes(), b"ok")
+        self.assertTrue(truncated)
+        self.assertEqual(reason, "skipped_entries")
+        self.assertIn("不安全条目", note)
 
     def test_archive_entry_budget(self):
         """目录项本身也必须有界，防止无文件归档耗尽 CPU/磁盘。"""
@@ -391,18 +694,39 @@ class Images(unittest.TestCase):
         for i in r["images"]:
             self.assertEqual(Path(i["path"]).parent, Path(r["path"]))
             self.assertNotIn(":", i["name"])
+            self.assertEqual(i["validation_status"], "not_provided")
+            self.assertEqual(i["parent"]["kind"], "fit")
+            self.assertEqual(i["source_range"]["size"], i["size"])
+            self.assertEqual(i["next_scan"]["offset"], i["offset"])
         self.assertFalse(firmware._fit_header(fit().replace(b"images", b"boards")))
+
+    def test_fit_hash_metadata(self):
+        good = self.extract(fit_with_hash(True), "fit")
+        self.assertEqual(good["images"][0]["validation_status"], "ok")
+        self.assertEqual(good["images"][0]["validation"][0]["algorithm"], "sha256")
+        bad = self.extract(fit_with_hash(False), "fit")
+        self.assertEqual(bad["images"][0]["validation_status"], "failed")
+        from io import BytesIO
+        from takeapart.fwcontainers import View, _hash_view
+        digest, state = _hash_view(View(BytesIO(b"HASH"), 0, 4), 0, 4, "shake_128")
+        self.assertIsNone(digest)
+        self.assertEqual(state, "unsupported")
 
     def test_nested(self):
         image = build_tiny_ext(True, True)
         for outer in (False, True):
             r = self.extract(rk(sparse(image), outer), "rkfw" if outer else "rkaf")
+            self.assertEqual(r["images"][0]["validation_status"], "structural")
+            self.assertEqual(r["images"][0]["parent"]["kind"], "rkfw" if outer else "rkaf")
             img = Path(r["path"]) / "rootfs.img"
             raw = firmware.extract_firmware(str(img), 0)
             data = Path(raw["images"][0]["path"]).read_bytes()
             self.assertEqual(data, image + b"ABCD"*1024 + bytes(4096))
             out = firmware.extract_firmware(raw["images"][0]["path"], 0)
             self.assertEqual((Path(out["path"]) / "sub/world.txt").read_bytes(), b"world\n")
+        sparse_out = self.extract(sparse(image), "android_sparse")
+        self.assertEqual(sparse_out["images"][0]["validation_status"], "structural")
+        self.assertEqual(sparse_out["images"][0]["parent"]["kind"], "android_sparse")
 
     def test_damaged(self):
         bad = sparse(bytes(4096))
@@ -475,6 +799,73 @@ class Images(unittest.TestCase):
             r = self.extract(image, "ext")
             self.assertTrue(r["dir"], r)
             self.assertEqual((Path(r["path"]) / "hello.txt").read_bytes(), b"hello\n")
+
+    def test_yaffs2_validation_and_ar_romfs_unpack(self):
+        # Craft a valid LE YAFFS2 header and a kernel-like false positive.
+        valid = bytearray(b"\xff" * 512)
+        struct.pack_into("<IIH", valid, 0, 1, 1, 0xFFFF)
+        valid[10:22] = b"hello.txt\x00\x00\x00"
+        valid[22:266] = b"\x00" * (266 - 22)
+        struct.pack_into("<I", valid, 268, 0x81B4)
+        self.assertTrue(firmware._candidate_ok("yaffs2", bytes(valid), 0))
+        bogus = bytearray(valid)
+        bogus[10:14] = b"\xff\xff\x04\x00"
+        self.assertFalse(firmware._candidate_ok("yaffs2", bytes(bogus), 0))
+        bad_mode = bytearray(valid)
+        struct.pack_into("<I", bad_mode, 268, 0x41ED)  # dir mode on file type
+        self.assertFalse(firmware._candidate_ok("yaffs2", bytes(bad_mode), 0))
+
+        # Unix ar archive unpacking (standard + GNU long name + traversal guard).
+        def ar_member(name, payload):
+            hdr = (name.encode("ascii").ljust(16) + b"0".ljust(12) + b"0".ljust(6)
+                   + b"0".ljust(6) + b"100644".ljust(8)
+                   + str(len(payload)).encode("ascii").ljust(10) + b"\x60\n")
+            return hdr + payload + (b"\n" if len(payload) & 1 else b"")
+
+        ar_blob = (b"!<arch>\n"
+                   + ar_member("//", b"very_long_member_name.txt/\n")
+                   + ar_member("debian-binary/", b"2.0\n")
+                   + ar_member("/0", b"long-ok")
+                   + ar_member("../escape", b"nope"))
+        ar_src = self.folder / "pkg.deb"
+        ar_src.write_bytes(ar_blob)
+        ar_out = firmware.extract_firmware(str(ar_src), 0, "ar")
+        self.assertTrue(ar_out["dir"], ar_out)
+        self.assertEqual((Path(ar_out["path"]) / "debian-binary").read_bytes(), b"2.0\n")
+        self.assertEqual((Path(ar_out["path"]) / "very_long_member_name.txt").read_bytes(), b"long-ok")
+        self.assertFalse((Path(ar_out["path"]).parent / "escape").exists())
+
+        # Linux ROMFS unpacking + checksum verification.
+        def romfs_csum(buf):
+            total = sum(struct.unpack_from(">%dI" % (len(buf) // 4), buf, 0))
+            return (-total) & 0xFFFFFFFF
+
+        file_hdr = bytearray(32)
+        struct.pack_into(">IIII", file_hdr, 0, 2, 0, 5, 0)
+        file_hdr[16:26] = b"hello.txt\x00"
+        struct.pack_into(">I", file_hdr, 12, romfs_csum(file_hdr))
+        file_body = b"world" + bytes(11)
+        vol = b"testvol\x00" + bytes(8)
+        total_len = 16 + len(vol) + len(file_hdr) + len(file_body)
+        super_hdr = bytearray(16 + len(vol))
+        super_hdr[0:8] = b"-rom1fs-"
+        struct.pack_into(">II", super_hdr, 8, total_len, 0)
+        super_hdr[16:] = vol
+        rom_img = bytearray(super_hdr + file_hdr + file_body)
+        struct.pack_into(">I", rom_img, 12, romfs_csum(rom_img[:min(512, len(rom_img))]))
+        rom_src = self.folder / "tiny.romfs"
+        rom_src.write_bytes(rom_img)
+        hits = firmware.scan_firmware(str(rom_src))["hits"]
+        self.assertTrue(any(h["kind"] == "romfs" and h["size"] == total_len for h in hits), hits)
+        rom_out = firmware.extract_firmware(str(rom_src), 0, "romfs")
+        self.assertTrue(rom_out["dir"], rom_out)
+        self.assertEqual((Path(rom_out["path"]) / "hello.txt").read_bytes(), b"world")
+        bad_rom = bytearray(rom_img)
+        bad_rom[-1] ^= 0xFF
+        bad_rom_src = self.folder / "bad.romfs"
+        bad_rom_src.write_bytes(bad_rom)
+        with self.assertRaises(RuntimeError):
+            firmware.extract_firmware(str(bad_rom_src), 0, "romfs")
 
     def test_ui_tree_zero_size_container_fallback(self):
         """Keep the UI fallback for valid headers without declared lengths."""

@@ -39,6 +39,10 @@ def main():
         assert indexed["format"] == "rkaf", indexed
         assert [p["name"] for p in indexed["partitions"]] == ["boot.img", "rootfs.img"]
         assert indexed["partitions"][1]["offset"] == 512
+        assert indexed["partitions"][0]["validation_status"] == "structural"
+        assert indexed["partitions"][0]["parent"]["kind"] == "rkaf"
+        assert indexed["partitions"][0]["source_range"]["size"] == 64
+        assert indexed["partitions"][0]["next_scan"]["offset"] == 400
 
         report = {
             "chains": [],
@@ -53,6 +57,8 @@ def main():
         nodes = [n for n in graph["nodes"] if n.get("partition")]
         edges = [e for e in graph["edges"] if e.get("relation") == "contains_partition"]
         assert len(nodes) == 2 and len(edges) == 2, (nodes, edges)
+        assert all(n.get("validation_status") == "structural" for n in nodes)
+        assert nodes[0].get("source_offset") == 400
         json.dumps(graph, ensure_ascii=False, allow_nan=False)
 
         # Narrative chains are untrusted and may fill the bounded graph.  The
@@ -102,6 +108,9 @@ def main():
         assert ubi_index["format"] == "ubi", ubi_index
         assert len(ubi_index["partitions"]) == 1, ubi_index
         assert ubi_index["partitions"][0]["name"].endswith(".ubifs")
+        assert ubi_index["partitions"][0]["validation_status"] == "structural"
+        assert ubi_index["partitions"][0]["parent"]["kind"] == "ubi"
+        assert ubi_index["partitions"][0]["next_scan"]["size"] > 0
 
     print("PARTITION EVIDENCE SMOKE: PASS")
 

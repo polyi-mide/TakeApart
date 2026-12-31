@@ -709,8 +709,8 @@ class LocalLLM:
             self._last_error = ""
         threading.Thread(target=self._log_guard, args=(proc,),
                          name="llm-log-guard", daemon=True).start()
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             if self._prep_cancel.is_set() or self._shutting_down:
                 self.stop()
                 raise _PrepareCancelled()

@@ -51,6 +51,8 @@ def main() -> None:
     capped = diff(left, {"nodes": left["nodes"] + [{"evidence_id": "ev-new", "label": "new"}]}, max_items=1)
     assert capped["truncated"]
     assert len(json.dumps(capped, ensure_ascii=False, allow_nan=False)) < 10000
+    inherited = diff({"nodes": [], "edges": [], "truncated": True}, {"nodes": [], "edges": []})
+    assert inherited["truncated"] and inherited["input_truncated"]["left"] is True
     print("smoke_evidence_diff: PASS")
 
 

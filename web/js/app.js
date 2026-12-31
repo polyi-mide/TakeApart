@@ -78,6 +78,7 @@ const S = {
     approving: false, quickBusy: false, mcp: null, mcpBusy: false,
   },
   resources: { last: null, busy: false },
+  tasks: { last: null, busy: false },
 };
 
 const $ = (s) => document.querySelector(s);
@@ -122,6 +123,27 @@ async function refreshResources() {
   } catch (e) {
     chip.textContent = "资源：不可用";
     chip.title = e.message || "资源接口不可用";
+  }
+}
+async function refreshTasks() {
+  const chip = $("#taskChip");
+  if (!chip || S.tasks.busy) return;
+  S.tasks.busy = true;
+  try {
+    const result = await api("/api/tasks");
+    const rows = Array.isArray(result.tasks) ? result.tasks : [];
+    S.tasks.last = result;
+    const active = rows.filter((row) => row && (row.state === "queued" || row.state === "running"));
+    const failed = rows.filter((row) => row && (row.state === "failed" || row.state === "timeout"));
+    chip.className = "ghost small";
+    chip.textContent = active.length ? `任务 ${active.length} 运行中` : (failed.length ? `任务 ${failed.length} 需查看` : "任务：空闲");
+    chip.title = failed.length ? "有失败或超时任务，请查看 /api/tasks 返回的错误原因" : "统一生命周期状态：静态、调试、探针、MCP、本地模型、流水线和扩展";
+    if (failed.length) chip.classList.add("resource-warn");
+  } catch (e) {
+    chip.textContent = "任务：不可用";
+    chip.title = e.message || "任务状态接口不可用";
+  } finally {
+    S.tasks.busy = false;
   }
 }
 
@@ -556,8 +578,9 @@ async function onOpened(meta) {
   chip.title = meta.path;
   const closeBtn = $("#btnStaticClose");
   if (closeBtn) closeBtn.classList.remove("hidden");
-  $("#statusRight").textContent = `${cnFormat(meta.format)} | ${meta.proc || ""} | ${meta.func_count} 个函数`;
-  status(`已打开 ${meta.path}（${meta.func_count} 个函数）`);
+  $("#statusRight").textContent = `${cnFormat(meta.format)} | ${meta.proc || ""} | ${meta.func_count} 个函数` + (meta.analysis_partial ? "（仅入口）" : "");
+  status(`已打开 ${meta.path}（${meta.func_count} 个函数）` + (meta.analysis_note ? ` · ${meta.analysis_note}` : ""));
+  if (meta.analysis_partial && meta.analysis_note) toast(meta.analysis_note, "busy", 9000);
   $("#welcome").classList.add("hidden");
   $("#disasm").classList.remove("hidden");
   S.funcs = [];
@@ -2988,7 +3011,17 @@ function hwEvidenceMatches(node, filter) {
 function hwEvidenceGraphHtml(pipe) {
   const graph = pipe && pipe.evidence_graph;
   if (!graph || !Array.isArray(graph.nodes) || !graph.nodes.length) return "";
-  const allNodes = graph.nodes.filter((n) => n && n.evidence_id);
+  // A report received over the local API is still untrusted input.  Keep the
+  // first occurrence of each opaque ID so duplicate rows cannot make the DOM
+  // or edge hit targets disagree about which node is selected.
+  const uniqueNodes = new Map();
+  for (const node of graph.nodes) {
+    if (!node || !node.evidence_id) continue;
+    const key = String(node.evidence_id);
+    if (!uniqueNodes.has(key)) uniqueNodes.set(key, node);
+  }
+  const allNodes = Array.from(uniqueNodes.values());
+  if (!allNodes.length) return "";
   const layerOrder = ["hardware", "hwmap", "firmware", "models"];
   const filter = S.hw.evidenceFilter || {};
   const zoom = Math.max(.5, Math.min(2, Number(S.hw.evidenceZoom) || 1));
@@ -3086,7 +3119,8 @@ function hwEvidenceNodeDetail(node) {
   const provenance = evidenceProvenanceLabel(node.provenance);
   if (provenance) rows.push(`证据来源 <span class="chip ${node.provenance === "unknown" ? "err" : node.provenance === "inferred" ? "busy" : "gray"}">${esc(provenance)}</span>`);
   if (node.source_path) rows.push(`来源 <code>${esc(node.source_path)}</code>`);
-  const meta = ["partition", "offset", "size", "designator", "net", "node", "address", "register", "format"]
+  const meta = ["partition", "offset", "size", "designator", "net", "node", "address", "register", "format",
+    "validation_status", "source_offset", "source_size", "next_scan_offset", "next_scan_size"]
     .filter((key) => node[key] !== undefined && node[key] !== null && node[key] !== "")
     .map((key) => `${esc(key)}=${esc(String(node[key]))}`);
   if (meta.length) rows.push(`<span class="dim small">${meta.join(" · ")}</span>`);
@@ -3589,6 +3623,104 @@ function hwBuildPipelineBody() {
   const rootfs = ($("#hwCrossRoot") && $("#hwCrossRoot").value.trim()) || "";
   const mdl = ($("#hwCrossModel") && $("#hwCrossModel").value.trim()) || "";
   return { board, hwmap, firmware, rootfs, models: mdl ? [mdl] : [] };
+}
+
+function hwToolsBox() {
+  return $("#hwCrossTools");
+}
+
+function hwRenderSessions(rows) {
+  const box = hwToolsBox();
+  if (!box) return;
+  const items = Array.isArray(rows) ? rows.slice(0, 24) : [];
+  if (!items.length) {
+    box.innerHTML = `<div class="panehint">没有可恢复的分析会话。运行一次全链路分析后，服务会保存有界会话清单。</div>`;
+    return;
+  }
+  box.innerHTML = `<div class="panehint">最近分析会话（最多显示 24 条）</div>` + items.map((row) => {
+    const sid = String(row && row.session_id || "");
+    const summary = row && row.summary && typeof row.summary === "object" ? row.summary : {};
+    const title = `${summary.stages_active || 0}/4 层 · ${summary.findings_total || 0} 个发现`;
+    return `<div class="hwcrossblock session-row">
+      <div class="hwname"><code>${esc(sid)}</code> <span class="chip gray">${esc(title)}</span></div>
+      <div class="dim small">${esc(row && row.created_at || "未知时间")}${row && row.error ? ` · ${esc(row.error)}` : ""}</div>
+      <button class="ghost small" data-session-resume="${esc(sid)}">校验并恢复</button>
+    </div>`;
+  }).join("");
+}
+
+async function hwLoadSessions() {
+  const box = hwToolsBox();
+  if (!box) return;
+  box.innerHTML = `<div class="panehint">正在读取会话清单…</div>`;
+  try {
+    const data = await api("/api/pipeline/sessions");
+    hwRenderSessions(data && data.sessions);
+  } catch (e) {
+    box.innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
+  }
+}
+
+async function hwResumeSession(sessionId) {
+  if (!sessionId) return;
+  try {
+    let report;
+    try {
+      report = await api(`/api/pipeline/sessions/${encodeURIComponent(sessionId)}/resume`, {
+        method: "POST", body: { allow_changed_inputs: false },
+      });
+    } catch (first) {
+      let detail = null;
+      try { detail = JSON.parse(first.message); } catch (e) { /* keep generic error */ }
+      const changed = detail && (detail.changed_inputs || detail.sampled_inputs);
+      if (!changed || !changed.length || !confirm("会话输入已变化或只有采样身份，仍要显式允许重新分析吗？")) throw first;
+      report = await api(`/api/pipeline/sessions/${encodeURIComponent(sessionId)}/resume`, {
+        method: "POST", body: { allow_changed_inputs: true },
+      });
+    }
+    S.hw.pipeline = report;
+    hwRenderCross();
+    toast("分析会话已恢复并重新生成报告", "ok", 3500);
+  } catch (e) {
+    toast(e.message, "error", 6000);
+  }
+}
+
+async function hwLoadExtensions() {
+  const box = hwToolsBox();
+  if (!box) return;
+  box.innerHTML = `<div class="panehint">正在读取只读扩展清单…</div>`;
+  try {
+    const data = await api("/api/extensions");
+    const rows = Array.isArray(data && data.extensions) ? data.extensions.slice(0, 32) : [];
+    box.innerHTML = rows.length ? `<div class="panehint">当前服务内置只读扩展</div>` + rows.map((row) => {
+      const name = String(row && row.name || "");
+      const budget = Number(row && row.max_input_bytes || 0);
+      return `<div class="hwcrossblock extension-row">
+        <div class="hwname"><code>${esc(name)}</code> <span class="chip ok">只读</span></div>
+        <div class="dim small">输入 ${esc(row && row.input_types && row.input_types.length ? row.input_types.join(", ") : "任意文件")} · 上限 ${esc(fmtSize(budget))} · 输出 ${esc(row && row.evidence_kind || "证据")}</div>
+        <button class="ghost small" data-extension-run="${esc(name)}">对当前硬件文件运行</button>
+      </div>`;
+    }).join("") : `<div class="panehint">没有可用扩展</div>`;
+  } catch (e) {
+    box.innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
+  }
+}
+
+async function hwRunExtension(name) {
+  const path = (S.hw.state && S.hw.state.path) || "";
+  if (!path) { toast("请先打开硬件文件，再运行只读扩展", "error"); return; }
+  try {
+    const result = await api(`/api/extensions/${encodeURIComponent(name)}`, {
+      method: "POST", body: { path },
+    });
+    const evidence = Array.isArray(result && result.evidence) ? result.evidence : [];
+    const box = hwToolsBox();
+    if (box) box.insertAdjacentHTML("afterbegin", `<div class="hwcrossblock"><div class="hwname">${esc(name)} 已完成</div><div class="dim small">${esc(JSON.stringify(evidence).slice(0, 1200))}${result && result.truncated ? " · 输出已截断" : ""}</div></div>`);
+    toast(`只读扩展 ${name} 已完成`, "ok", 2600);
+  } catch (e) {
+    toast(e.message, "error", 6000);
+  }
 }
 
 async function hwCrossRun() {
@@ -4305,6 +4437,10 @@ function wireHardware() {
   if (pipeFillBtn) pipeFillBtn.addEventListener("click", () => { hwCrossPrefill(true); toast("已填入当前已打开的各层资产路径", "ok", 1800); });
   const pipeSarifBtn = $("#btnHwPipeSarif");
   if (pipeSarifBtn) pipeSarifBtn.addEventListener("click", hwDownloadSarif);
+  const sessionsBtn = $("#btnHwSessions");
+  if (sessionsBtn) sessionsBtn.addEventListener("click", hwLoadSessions);
+  const extensionsBtn = $("#btnHwExtensions");
+  if (extensionsBtn) extensionsBtn.addEventListener("click", hwLoadExtensions);
   $("#btnHwCrossRun").addEventListener("click", hwCrossRun);
   $("#btnHwCrossExport").addEventListener("click", hwDownloadCross);
   ["#hwCrossHwmap", "#hwCrossFw", "#hwCrossRoot", "#hwCrossModel"].forEach((sel) => {
@@ -4385,6 +4521,13 @@ function wireHardware() {
     if (!control || e.key !== "Enter") return;
     S.hw.evidenceFilter = { ...(S.hw.evidenceFilter || {}), [control.dataset.evidenceFilter]: control.value, expanded: false };
     hwRenderCross();
+  });
+  const toolsBox = hwToolsBox();
+  if (toolsBox) toolsBox.addEventListener("click", (e) => {
+    const resume = e.target.closest("[data-session-resume]");
+    if (resume) { hwResumeSession(resume.dataset.sessionResume); return; }
+    const extension = e.target.closest("[data-extension-run]");
+    if (extension) hwRunExtension(extension.dataset.extensionRun);
   });
   $("#hwTabs").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-hwtab]");
@@ -4508,8 +4651,8 @@ function fwSetBusy(task) {
   $("#btnFwStrings").textContent = task === "strings" ? "提取中…" : "提取字符串";
 }
 const FW_TREE_CONTAINERS = new Set([
-  "rkfw", "rkaf", "fit", "uimage", "android_sparse", "ubi", "squashfs",
-  "ext", "cramfs", "jffs2", "ubifs", "fat", "tar", "zip", "cpio",
+  "fip", "mbr", "gpt", "rkfw", "rkaf", "fit", "uimage", "android_sparse", "ubi", "squashfs",
+  "ext", "cramfs", "romfs", "jffs2", "ubifs", "fat", "tar", "zip", "cpio", "ar",
 ]);
 
 function fwHitActions(h, i, displaySize = Number(h.size) || 0) {
@@ -4523,11 +4666,12 @@ function fwHitActions(h, i, displaySize = Number(h.size) || 0) {
   const tag = h.src === "binwalk" ? `<span class="fwtag" title="binwalk 魔数库命中">BW</span>` : "";
   const validation = fwHitValidation(h);
   const validationTag = `<span class="fwtag fw-validation-${validation.kind}" title="${esc(validation.title)}">${esc(validation.label)}</span>`;
+  const extractButton = h.synthetic ? "" : `<button class="ghost small" data-fw="${i}" data-act="extract">提取</button>`;
   return `<span class="mono" title="原始偏移">${hx(h.offset)}</span>
       <span title="${esc(h.title || "")}">${tag}${validationTag}${esc(h.label)}</span>
       <span class="dim">${displaySize ? fmtSize(displaySize) : "-"}</span>
       <span class="fwbtns">
-        <button class="ghost small" data-fw="${i}" data-act="extract">提取</button>
+        ${extractButton}
         ${extra.join("")}
       </span>`;
 }
@@ -4575,6 +4719,29 @@ function fwBuildHitTree(hits, fileSize) {
     }
   }
   for (const row of rows) {
+    // Container extractors can provide an authoritative parent range. Prefer
+    // it over geometric inference when the same image has overlapping
+    // structural spans, while retaining the old interval fallback for scan
+    // results that do not carry metadata.
+    const hint = row.hit && row.hit.parent;
+    if (hint && typeof hint === "object") {
+      const hintOffset = Number(hint.offset);
+      const hintSize = Number(hint.size);
+      const hintKind = String(hint.kind || "").toLowerCase();
+      const explicit = rows
+        .filter((candidate) => {
+          if (candidate === row || candidate.offset !== hintOffset) return false;
+          if (hintKind && String(candidate.hit.kind || "").toLowerCase() !== hintKind) return false;
+          return !Number.isFinite(hintSize) || hintSize <= 0
+            || candidate.size === hintSize || candidate.displaySize === hintSize;
+        })
+        .sort((a, b) => a.index - b.index)[0];
+      if (explicit) {
+        row.parent = explicit;
+        explicit.children.push(row);
+        continue;
+      }
+    }
     let parent = null;
     for (const candidate of rows) {
       if (candidate === row || !candidate.end || candidate.offset >= row.offset || candidate.end <= row.offset) continue;
@@ -4593,6 +4760,40 @@ function fwBuildHitTree(hits, fileSize) {
     return `<details class="fw-tree-node" open><summary><span class="fw-tree-kind">${esc(kind.toUpperCase())}</span> ${esc(row.hit.label || "结构容器")} <span class="dim">偏移 ${hx(row.hit.offset)} · ${row.displaySize ? fmtSize(row.displaySize) : "-"}</span></summary><div class="fw-tree-body">${body}${inner}</div></details>`;
   };
   return roots.map((row) => render(row)).join("");
+}
+
+function fwMergeExtractedImages(parentHit, images) {
+  if (!Array.isArray(images) || !images.length) return 0;
+  const existing = new Set((S.fwHits || []).map((hit) => [
+    Number(hit.offset) || 0, Number(hit.size) || 0, String(hit.label || hit.name || ""),
+  ].join("|")));
+  let added = 0;
+  for (const item of images) {
+    if (!item || typeof item !== "object") continue;
+    const offset = Number(item.offset);
+    const size = Number(item.size);
+    if (!Number.isFinite(offset) || offset < 0 || !Number.isFinite(size) || size < 0) continue;
+    const label = String(item.name || item.label || "子镜像").slice(0, 240);
+    const key = [offset, size, label].join("|");
+    if (existing.has(key)) continue;
+    const parent = (item.parent && typeof item.parent === "object")
+      ? item.parent
+      : { kind: parentHit && parentHit.kind, offset: parentHit && parentHit.offset,
+          size: parentHit && parentHit.size };
+    S.fwHits.push({
+      offset, size, label, kind: "partition", src: "container", synthetic: true,
+      parent, title: item.path || label,
+      validation_status: item.validation_status, validation: item.validation,
+      source_range: item.source_range, next_scan: item.next_scan, path: item.path,
+    });
+    existing.add(key);
+    added++;
+  }
+  if (added) {
+    S.fwHits.sort((a, b) => (Number(a.offset) || 0) - (Number(b.offset) || 0)
+      || String(a.kind || "").localeCompare(String(b.kind || "")));
+  }
+  return added;
 }
 
 function fwRenderHits() {
@@ -4691,14 +4892,14 @@ async function runFwDeep() {
     fwSetBusy("");
   }
 }
-async function fwExtract(h) {
+async function fwExtract(h, source = S.fwPath) {
   if (S.fwBusy) return null;
   let checking = false;
   fwSetBusy("extract");
   try {
     const r = await api("/api/fw/extract", {
       method: "POST",
-      body: { path: S.fwPath, offset: h.offset, kind: h.kind, size: h.size || 0 },
+      body: { path: source, offset: h.offset, kind: h.kind, size: h.size || 0 },
     });
     const what = r.dir
       ? `已解包 ${r.files} 个文件，共 ${fmtSize(r.size)}`
@@ -4706,7 +4907,16 @@ async function fwExtract(h) {
     const extra = r.note ? `（${r.note}）` : "";
     if (r.truncated) fwSetText(r.note + "\n" + r.path, "提取不完整");
     toast(`${r.truncated ? "提取不完整" : what}${extra} → ${r.path}`, r.truncated ? "error" : "ok", 8000);
-    if (r.images?.length) {
+    if (r.inner_kind === "tar") {
+      fwSetText(r.path, "已识别内层 TAR 归档");
+      const unpack = document.createElement("button");
+      unpack.className = "ghost small";
+      unpack.textContent = "继续解包 TAR 并体检";
+      unpack.onclick = () => fwExtract({offset: 0, kind: "tar", size: r.size}, r.path);
+      $("#fwText").append(document.createElement("br"), unpack);
+    } else if (r.images?.length) {
+      const addedChildren = fwMergeExtractedImages(h, r.images);
+      if (addedChildren) fwRenderHits();
       fwSetText("", "选择子镜像继续扫描 · " + r.path);
       const box = $("#fwText");
       for (const item of r.images) {
@@ -4719,7 +4929,12 @@ async function fwExtract(h) {
           $("#fwPath").value = item.path;
           runFwScan();
         };
-        row.append(button, "  " + item.name + " · " + fmtSize(item.size));
+        const validation = fwHitValidation(item);
+        const detail = document.createElement("span");
+        detail.className = "dim fw-child-meta";
+        detail.textContent = "  " + item.name + " · " + fmtSize(item.size)
+          + " · " + validation.label + " · 原始偏移 " + hx(item.offset);
+        row.append(button, detail);
         box.append(row);
       }
       S.fwText = r.images.map(item => item.path).join("\n");
@@ -4969,6 +5184,15 @@ const AG_EMPTY_HTML = `<div class="agempty">
   <p>写操作（补丁、内存写、断点、运行、重命名）默认需要你在右侧确认。</p>
 </div>`;
 
+function agIsLocalEndpoint(base) {
+  try {
+    const host = new URL(String(base || "")).hostname.toLowerCase();
+    return host === "localhost" || host === "::1" || host.startsWith("127.");
+  } catch (_) {
+    return false;
+  }
+}
+
 function agCtxText() {
   if (window.taRemoteCtxText && document.body.dataset.popup === "agent") {
     const rc = window.taRemoteCtxText();
@@ -5094,6 +5318,7 @@ function renderAgentInfo(st) {
     agInfoRow("大脑", brain.label || "?"),
     agInfoRow("状态", stateTxt),
     agInfoRow("写操作", c.confirm_writes ? "需要确认" : "自动执行"),
+    agInfoRow("远程上下文", c.share_full_results ? "允许完整结果" : "仅发送证据摘要"),
     agInfoRow("步数上限", String(c.max_steps || "?")),
   ].join("");
   if (!st.has_static && !st.has_hardware && !st.has_model && !st.has_firmware) {
@@ -5423,6 +5648,7 @@ function agentOpenSettings() {
   $("#agCliCmd").value = c.cli_cmd || "";
   $("#agMaxSteps").value = c.max_steps || 16;
   $("#agRequestTimeout").value = c.request_timeout || 120;
+  $("#agShareFullResults").checked = !!c.share_full_results;
   $("#agConfirmWrites").checked = c.confirm_writes !== false;
   $("#agTestMsg").textContent = "";
   $("#agTestMsg").className = "small";
@@ -5560,6 +5786,7 @@ async function agSaveSettings() {
   const steps = parseInt($("#agMaxSteps").value, 10);
   const requestTimeout = parseInt($("#agRequestTimeout").value, 10);
   const confirmWrites = $("#agConfirmWrites").checked;
+  const shareFullResults = $("#agShareFullResults").checked;
   const body = {
     provider: $("#agProvider").value,
     base_url: $("#agBaseUrl").value.trim(),
@@ -5568,8 +5795,18 @@ async function agSaveSettings() {
     api_key: $("#agApiKey").value.trim(),
     max_steps: Number.isFinite(steps) ? steps : 16,
     request_timeout: Number.isFinite(requestTimeout) ? Math.max(5, Math.min(600, requestTimeout)) : 120,
+    share_full_results: shareFullResults,
     confirm_writes: confirmWrites,
   };
+  const remoteOpenAI = $("#agProvider").value === "openai"
+    && !agIsLocalEndpoint($("#agBaseUrl").value.trim());
+  if (shareFullResults && remoteOpenAI) {
+    const ok = confirm(
+      "允许后，字符串、反编译正文和本地路径可能发送到远程模型服务。\n\n" +
+      "确定允许远程模型接收完整工具结果吗？");
+    if (!ok) return;
+    body.ack_share_full_results = true;
+  }
   if (!confirmWrites) {
     const ok = confirm(
       "关闭后，助手的写操作（补丁 / 内存写 / 断点 / 运行 / 重命名）将不再请求你确认而直接执行，\n" +
@@ -5956,6 +6193,7 @@ function closeModal(id) { $("#" + id).classList.add("hidden"); }
     }
   } catch (e) { /* ignore */ }
   refreshResources();
+  refreshTasks();
   await refreshDebug(true);
   agentLoadConfig();
   // 轮询节流：窗口不可见（最小化/被遮挡）且空闲时暂停；后台仍在执行的任务降频到每 4 拍（≈3.6s）；
@@ -5974,7 +6212,7 @@ function closeModal(id) { $("#" + id).classList.add("hidden"); }
     refreshDebug(false).finally(() => { S.polling = false; });
   }, 900);
   setInterval(() => {
-    if (!document.hidden) refreshResources();
+    if (!document.hidden) { refreshResources(); refreshTasks(); }
   }, 5000);
   setInterval(() => {
     agTick++;

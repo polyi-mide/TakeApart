@@ -7,6 +7,7 @@ import sys
 import threading
 
 _slot = threading.BoundedSemaphore(1)
+MAX_BOARD = 128 << 20
 MAX_FILE = 64 << 20
 MAX_RESULT = 32 << 20
 
@@ -57,11 +58,19 @@ def _read(path):
         import resource
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
 
+    board = path.suffix.lower() == ".kicad_pcb"
     with path.open("rb") as stream:
-        raw = stream.read(MAX_FILE + 1)
-    if len(raw) > MAX_FILE:
+        if board and os.fstat(stream.fileno()).st_size > MAX_FILE:
+            from takeapart.kicad import large_board
+            model, svg = large_board(stream, MAX_BOARD)
+            raw = None
+        else:
+            raw = stream.read(MAX_FILE + 1)
+    if raw is None:
+        pass
+    elif len(raw) > MAX_FILE:
         raise ValueError("KiCad / PDF 文件超过 64 MiB")
-    if path.suffix.lower() == ".pdf":
+    elif path.suffix.lower() == ".pdf":
         from takeapart.pdf_pins import extract
         model, svg = extract(raw)
     else:

@@ -496,7 +496,12 @@
               <button id="btnHwPipeSarif" class="ghost small" title="导出国际标准 OASIS SARIF v2.1.0 跨层审计报告">SARIF</button>
               <button id="btnHwCrossExport" class="ghost small" title="导出全链路安全审计报告（Markdown）">导出 MD</button>
             </div>
+            <div class="row hwtools" style="flex-wrap:wrap;gap:5px">
+              <button id="btnHwSessions" class="ghost small" title="查看最近保存的分析会话并在输入未变化时恢复">分析会话</button>
+              <button id="btnHwExtensions" class="ghost small" title="查看当前可用的只读扩展，并对当前硬件文件运行扩展">只读扩展</button>
+            </div>
             <div id="hwCross" class="list"></div>
+            <div id="hwCrossTools" class="list"></div>
           </div>
           <div id="hwPaneMarks" class="pane">
             <div class="row hwtools">
@@ -739,6 +744,7 @@
   <span id="statusRight"></span>
   <span class="grow"></span>
   <button id="resourceChip" class="ghost small" title="查看本地进程占用；点击只清理空闲缓存，不关闭当前会话">资源：读取中…</button>
+  <button id="taskChip" class="ghost small" title="查看分析任务生命周期状态">任务：读取中…</button>
 </footer>
 
 <div id="toasts"></div>
@@ -929,6 +935,8 @@
       <input id="agMaxSteps" type="number" min="1" max="40" value="16">
       <label>单次模型请求超时 <span class="dim small">（5-600 秒，包含连接和读取）</span></label>
       <input id="agRequestTimeout" type="number" min="5" max="600" value="120">
+      <label class="checkline"><input id="agShareFullResults" type="checkbox"> 允许远程模型接收完整工具结果</label>
+      <div class="hint">默认只发送证据摘要、地址/偏移和置信度。打开后，字符串、反编译正文和本地路径可能进入远程模型上下文。Ollama / LM Studio 等本机地址不受此摘要限制。</div>
       <label class="checkline"><input id="agConfirmWrites" type="checkbox"> 写操作需要我确认（补丁 / 内存写 / 断点 / 运行 / 重命名）</label>
       <div class="modalfoot">
         <button id="btnAgTest" class="ghost">测试连接</button>

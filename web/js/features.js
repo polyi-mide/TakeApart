@@ -437,6 +437,8 @@
       } else {
         parts.push("后续打开固件/ELF 时将自动挂载此外设映射");
       }
+      if (st.svd_dt) parts.push(`SVD 与设备树基址匹配 ${st.svd_dt.matched}/${st.svd_dt.dt_total}，仅当前文件用于注入`);
+      else parts.push("继续加载另一种映射（SVD 或设备树）可对照两份文件的外设基址");
       for (const note of (st.notes || [])) parts.push(note);
     } else if (m && m.supported) {
       parts.push(`内置芯片映射族：${m.family} · 命中 ${(m.items || []).length} 个被代码引用的外设寄存器（也可在上方加载真实 .dtb / .dts / .svd）`);
@@ -501,9 +503,20 @@
     }
 
     if (HWMAP_UI.tab === "board") {
+      const pair = st.svd_dt;
+      let comparison = "";
+      if (pair) {
+        const items = pair.items.filter(it => !flt ||
+          [it.dt, ...it.svd, "0x" + it.base.toString(16)].join(" ").toLowerCase().includes(flt));
+        comparison = `<div class="hwcrossblock"><b>${esc(pair.dt)} × ${esc(pair.svd)}</b>
+          <div>设备树中 ${pair.matched}/${pair.dt_total} 个节点与 SVD 基址相同。仅供核对，不能据此确认芯片型号。</div>
+          ${items.map(it => `<div>${esc(it.dt)} · 0x${it.base.toString(16)} ↔ ${esc(it.svd.join(" / "))}
+            ${it.aliases > 8 ? "…" : ""} <span class="chip ${it.status === "okay" ? "ok" : "gray"}">${it.status === "okay" ? "启用" : "禁用"}</span></div>`).join("")}
+          ${pair.notes.map(note => `<div class="dim small">${esc(note)}</div>`).join("")}</div>`;
+      }
       const corr = st.board_correlation || {};
       if (!corr.available) {
-        box.innerHTML = `<div class="panehint">${esc(corr.note || "请先在“硬件分析”页打开 Altium 原理图 (.SchDoc / .PrjPcb) 或 PCB (.PcbDoc)，即可与当前设备树做逐项软硬核对。")}</div>`;
+        box.innerHTML = comparison || `<div class="panehint">${esc(corr.note || "请先在“硬件分析”页打开 Altium 原理图 (.SchDoc / .PrjPcb) 或 PCB (.PcbDoc)，即可与当前设备树做逐项软硬核对。")}</div>`;
         return;
       }
       const sm = corr.summary || {};
@@ -523,7 +536,7 @@
         <span class="chip warn">仅板图存在(DT缺失) ${sm.board_only || 0}</span>
         <span class="chip gray">仅设备树存在(核心板/公版冗余) ${sm.dt_only || 0}</span>
       </div>`;
-      box.innerHTML = headBar + (rows.map((it) => {
+      box.innerHTML = comparison + headBar + (rows.map((it) => {
         const jumpBtns = [
           ...(it.components || []).map((c) => `<button class="ghost small" data-hwmap-comp="${esc(c)}" title="定位到板图器件 ${esc(c)}">器件 ${esc(c)}</button>`),
           ...(it.nets || []).map((n) => `<button class="ghost small" data-hwmap-net="${esc(n)}" title="高亮板图网络 ${esc(n)}">网络 ${esc(n)}</button>`),
@@ -609,7 +622,7 @@
     if (preferTab) {
       HWMAP_UI.tab = preferTab;
     } else if (!S.meta && HWMAP_UI.state && HWMAP_UI.state.open && HWMAP_UI.tab === "xrefs") {
-      HWMAP_UI.tab = (S.hw && S.hw.state) ? "board" : "periphs";
+      HWMAP_UI.tab = (HWMAP_UI.state.svd_dt || (S.hw && S.hw.state)) ? "board" : "periphs";
     }
     renderHwmapTab();
   }
@@ -638,7 +651,9 @@
         try { HWMAP_UI.mmio = await api("/api/static/mmio"); } catch (e) { HWMAP_UI.mmio = null; }
         await refreshStaticAfterHwmap();
       }
-      if (!S.meta) {
+      if (st.svd_dt) {
+        HWMAP_UI.tab = "board";
+      } else if (!S.meta) {
         HWMAP_UI.tab = (S.hw && S.hw.state) ? "board" : "periphs";
       } else {
         HWMAP_UI.tab = (HWMAP_UI.mmio && (HWMAP_UI.mmio.items || []).length) ? "xrefs" : ((S.hw && S.hw.state) ? "board" : "periphs");

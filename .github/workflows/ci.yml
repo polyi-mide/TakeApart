@@ -95,6 +95,10 @@ jobs:
           python tests/smoke_hw_limits.py
           python tests/smoke_fw_scan_priority.py
           python tests/smoke_model_rkllm.py
+          python tests/smoke_model_containers.py
+
+      - name: Worker cancellation, export consistency and resource limits
+        run: python tests/smoke_worker_limits.py
 
       - name: MCP smoke (mock stdio server)
         run: python tests/smoke_mcp.py
@@ -120,6 +124,11 @@ jobs:
           python tests/smoke_evidence_diff.py
           python tests/smoke_evidence_identity.py
           python tests/smoke_session_manifest.py
+          python tests/smoke_extensions.py
+          python tests/smoke_server_resume_extensions.py
+          python tests/smoke_lifecycle_tasks.py
+          python tests/smoke_pipeline_provider_boundaries.py
+          python tests/smoke_probe_suggestions.py
           node tests/smoke_evidence_ui.cjs
           python tests/smoke_version_diff.py
 

@@ -83,9 +83,9 @@ def pick_port(preferred=8721):
 
 
 def wait_ready(base, token, timeout=20):
-    t0 = time.time()
+    t0 = time.monotonic()
     health = base.rstrip("/") + "/api/health"
-    while time.time() - t0 < timeout:
+    while time.monotonic() - t0 < timeout:
         try:
             req = urllib.request.Request(health, headers={"X-TakeApart-Token": token})
             with urllib.request.urlopen(req, timeout=1) as r:
@@ -197,9 +197,9 @@ def _focus_existing_window():
         u32 = ctypes.WinDLL("user32", use_last_error=True)
         u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
         u32.FindWindowW.restype = wintypes.HWND
-        deadline = time.time() + 3.0
+        deadline = time.monotonic() + 3.0
         hwnd = None
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             hwnd = u32.FindWindowW(None, APP_TITLE)
             if hwnd:
                 break
@@ -510,7 +510,8 @@ def main():
     if not _acquire_single_instance():
         return 0
     os.chdir(ROOT)
-    lifecycle.install_job_object()
+    lifecycle.install_job_object(
+        process_memory_limit=lifecycle.configured_job_memory_limit())
     lifecycle.cleanup_stale_temp()
     try:
         port = pick_port(8721)

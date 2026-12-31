@@ -48,6 +48,28 @@ def main():
         assert fake.requests[0] == ("disasm", {"ea": 0x1000, "max": 256})
         assert fake.requests[1] == ("hex", {"ea": 0x1000, "size": 64 * 1024})
         json.loads(json.dumps(result, ensure_ascii=False))
+        first_ids = ([row["evidence_id"] for row in result["instructions"]],
+                     [row["evidence_id"] for row in result["blocks"]])
+        # A provider path is a locator, not an evidence identity. Moving the
+        # same byte window must keep CFG evidence IDs stable.
+        fake.meta["path"] = r"D:\moved\a.exe"
+        moved = server.static_cfg(0x1000, max_bytes=64)
+        moved_ids = ([row["evidence_id"] for row in moved["instructions"]],
+                     [row["evidence_id"] for row in moved["blocks"]])
+        assert moved_ids == first_ids, (first_ids, moved_ids)
+        assert moved["evidence_source"].startswith("cfg-window-sha256:"), moved
+        with tempfile.TemporaryDirectory() as td:
+            first_path = Path(td) / "first.bin"
+            second_path = Path(td) / "second.bin"
+            first_path.write_bytes(b"same target identity")
+            second_path.write_bytes(b"same target identity")
+            fake.meta["path"] = str(first_path)
+            full_a = server.static_cfg(0x1000, max_bytes=64)
+            fake.meta["path"] = str(second_path)
+            full_b = server.static_cfg(0x1000, max_bytes=64)
+            assert [row["evidence_id"] for row in full_a["instructions"]] == \
+                   [row["evidence_id"] for row in full_b["instructions"]]
+            assert full_a["evidence_source"].startswith("sha256:"), full_a
 
         # Ghidra uses the generic processor name ARM for AArch64.  The route
         # must retain the 64-bit width instead of silently decoding ARM32.
@@ -65,11 +87,21 @@ def main():
 
         # Unknown processor names are surfaced to cfg_core instead of being
         # guessed as x86, making unsupported targets explicit to callers.
-        fake = FakeStatic("90", {"path": "mips.bin", "proc": "mips", "bits": 32})
+        fake = FakeStatic("90", {"path": "unknown.bin", "proc": "unknown", "bits": 32})
         server.static = fake
         unknown = server.static_cfg(0x1000, max_bytes=16)
         assert unknown["decoder_available"] is False
         assert "decoder" in unknown["unknown"]
+
+        for proc, arch, raw, entry in [
+            ("mipsl", "mipsel", "0800e00300000000", 0x1000),
+            ("PPC", "ppc", "4e800020", 0x1000),
+            ("ARM", "thumb", "00bf7047", 0x1001),
+        ]:
+            server.static = FakeStatic(raw, dict(proc=proc, bits=32, entry=entry))
+            graph = server.static_cfg(0x1000)
+            assert graph["arch"] == arch and graph["blocks"], graph
+            assert any(row["kind"] == "return" for row in graph["instructions"]), graph
 
         class BadStatic:
             meta = {"path": "bad.bin", "proc": "metapc", "bits": 64}
@@ -142,6 +174,10 @@ def main():
             assert native["runtime_entry"] == 0x501000
         finally:
             Path(native_path).unlink(missing_ok=True)
+        for endian, arch, code in (("big", "sh2eb", "0009000b0009"), ("little", "sh", "09000b000900")):
+            server.static = FakeStatic(code, {"proc": "SuperH4", "bits": 32, "endian": endian})
+            result = server.static_cfg(0x1000)
+            assert result["arch"] == arch and result["blocks"], result
         print("CFG ROUTE SMOKE: PASS")
     finally:
         server.static = previous

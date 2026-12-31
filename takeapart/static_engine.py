@@ -167,12 +167,22 @@ def ascii_root() -> Path:
     return directory_alias(BASE_DIR)
 
 
+class StaticBusy(RuntimeError):
+    pass
+
+
+class NoStaticProgram(RuntimeError):
+    pass
+
+
 class StaticEngine:
     def __init__(self, data_dir: Path):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = self.data_dir / "static_worker.log"
         self._lock = threading.RLock()
+        self._transition = threading.Lock()
+        self._exporting = False
         self._proc = None
         self._listener = None
         self._conn = None
@@ -206,7 +216,8 @@ class StaticEngine:
             env["APPDATA"] = env["LOCALAPPDATA"] = str(profile)
             env["TEMP"] = env["TMP"] = str(profile)
         env["TAKEAPART_ROOT"] = str(root)
-        env["TAKEAPART_DATA_DIR"] = str(self.data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        env["TAKEAPART_DATA_DIR"] = str(directory_alias(self.data_dir))
         return env
 
     def _cleanup_stale_projects(self):
@@ -253,7 +264,9 @@ class StaticEngine:
         try:
             proc = subprocess.Popen(
                 [str(python), str(worker), str(port), token, str(self.log_path), str(os.getpid())],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                # RPC uses the loopback socket. Inheriting a busy Windows stdin
+                # pipe can stall Python startup before the worker sends hello.
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 cwd=str(root), env=self._env(root),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 # On POSIX this gives the worker its own process group so a
@@ -303,7 +316,7 @@ class StaticEngine:
             except Exception:
                 pass
         conn.settimeout(10.0)
-        f = conn.makefile("rwb")
+        f = conn  # No buffered file lock or makefile reference during cancellation.
         self._conn = conn
         self._file = f
         if self._shutting_down or self._abort_open:
@@ -343,16 +356,17 @@ class StaticEngine:
                 conn.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
-        if f is not None:
-            try:
-                f.close()
-            except Exception:
-                pass
+        # Never close a buffered reader here. The receiving thread owns it
+        # until read1 returns. Production RPC uses the socket directly.
         if conn is not None:
             try:
                 conn.close()
-            except Exception:
+            except OSError:
                 pass
+
+    def worker_pid(self):
+        proc = self._proc
+        return proc.pid if proc is not None and proc.poll() is None else None
 
     def _invalidate_target(self, error=None):
         self.meta = None
@@ -410,15 +424,23 @@ class StaticEngine:
 
     @staticmethod
     def _read_reply(stream, conn, deadline, limit=None):
-        # One request in flight, one JSON line per response. read1 performs at
-        # most one raw read, so partial bytes cannot renew the time budget.
+        # One JSON line per request. Partial reads never renew the deadline.
         data = bytearray()
         while True:
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 raise socket.timeout()
-            conn.settimeout(remaining)
-            chunk = stream.read1(65536 if limit is None else limit - len(data))
+            size = min(65536, limit - len(data)) if limit is not None else 65536
+            if stream is conn:
+                # A Windows recv already in flight may outlive shutdown().
+                conn.settimeout(min(remaining, .2))
+                try:
+                    chunk = conn.recv(size)
+                except socket.timeout:
+                    continue
+            else:
+                conn.settimeout(remaining)
+                chunk = stream.read1(size)
             if time.perf_counter() >= deadline:
                 raise socket.timeout()
             if not chunk:
@@ -451,8 +473,12 @@ class StaticEngine:
             self._kill(error)
             raise RuntimeError(error) from exc
         except Exception as e:
+            if self._abort_open or self._shutting_down:
+                raise StaticBusy("静态分析已取消") from e
             self._kill()
             raise RuntimeError(f"与静态分析 worker 通信中断: {e}。日志: {self.log_path}") from e
+        if self._abort_open or self._shutting_down:
+            raise StaticBusy("静态分析已取消")
         if not line:
             proc = self._proc
             rc = proc.poll() if proc else None
@@ -468,6 +494,8 @@ class StaticEngine:
             self._kill()
             raise RuntimeError("静态分析 worker 响应错乱")
         if not resp.get("ok"):
+            if resp.get("error") == "尚未打开文件":
+                raise NoStaticProgram(resp["error"])
             raise RuntimeError(resp.get("error") or "未知错误")
         if cmd in ("rename", "comment", "patch", "save", "apply_hwmap"):
             self.rev += 1
@@ -486,6 +514,15 @@ class StaticEngine:
 
     def _open_with_retry(self, path, proc="", base=0, entry=0, on_retry=None):
         """打开并自动分析；遇到 Java 堆 OOM 时重启 worker、放大 -Xmx 后重试。"""
+        if not proc and Path(path).is_file():
+            with open(path, "rb") as fh:
+                head = fh.read(20)
+            if len(head) == 20 and head[:4] == b"\x7fELF" and head[5] in (1, 2):
+                machine = int.from_bytes(head[18:20], "little" if head[5] == 1 else "big")
+                name = {22: "S390", 189: "MicroBlaze"}.get(machine)
+                processors = BASE_DIR / "vendor/ghidra/Ghidra/Processors"
+                if name and not (processors / name).is_dir():
+                    raise RuntimeError(f"当前 Ghidra 未安装 {name} 处理器模块，请使用原生分析（部分架构仅支持头部识别）")
         while True:
             if self._shutting_down or self._abort_open:
                 raise RuntimeError("静态分析已取消")
@@ -535,21 +572,34 @@ class StaticEngine:
             return prev != path
 
     def start_open(self, path: str, proc: str = "", base: int = 0, entry: int = 0):
+        if not self._transition.acquire(False):
+            raise StaticBusy("静态引擎正在切换目标")
+        try:
+            if not self._lock.acquire(False):
+                raise StaticBusy("静态分析正在进行，请稍候")
+            try:
+                if self._job_thread and self._job_thread.is_alive():
+                    raise StaticBusy("上一任务正在结束，请稍候")
+                return self._start_open(path, proc, base, entry)
+            finally:
+                self._lock.release()
+        finally:
+            self._transition.release()
+
+    def _start_open(self, path, proc, base, entry):
         path = os.path.abspath(path)
         if not os.path.exists(path):
             raise RuntimeError(f"文件不存在: {path}")
         if not engine_ready():
             raise RuntimeError(engine_hint())
         if self.busy():
-            raise RuntimeError("已有一个打开/分析任务在进行")
-        with self._lock:
-            if self.job.get("state") == "running":
-                raise RuntimeError("已有一个打开/分析任务在进行")
-            self._shutting_down = False
-            self._abort_open = False
-            reset_worker = self._should_reset_worker(path)
-            self.job = {"state": "running", "path": path,
-                        "started": time.time(), "meta": None, "error": None}
+            raise StaticBusy("已有一个打开/分析任务在进行")
+        self._shutting_down = False
+        self._abort_open = False
+        reset_worker = self._should_reset_worker(path)
+        self.job = {"state": "running", "path": path,
+                    "started": time.time(), "meta": None, "error": None}
+
         def work():
             def note_retry(attempt, old, new):
                 with self._lock:
@@ -576,6 +626,7 @@ class StaticEngine:
                                     "finished": time.time(), "meta": meta, "error": None}
             except Exception as e:
                 with self._lock:
+                    self._kill()
                     self.meta = None
                     self.file_path = None
                     if self._abort_open or self._shutting_down:
@@ -597,7 +648,11 @@ class StaticEngine:
         self._shutting_down = False
         self._abort_open = False
         started = time.time()
-        meta = self._open_with_retry(path)
+        try:
+            meta = self._open_with_retry(path)
+        except Exception:
+            self._kill()
+            raise
         with self._lock:
             self.meta = meta
             self.file_path = path
@@ -609,21 +664,39 @@ class StaticEngine:
         # Writers publish a new dictionary for every transition. Never wait on
         # the IPC lock to poll progress, including while a worker is hung.
         job = self.job.copy()
+        if self._exporting:
+            job["operation"] = "export_c"
+            job["busy"] = True
         if job.get("state") == "running":
             job["elapsed"] = round(time.time() - job.get("started", time.time()), 1)
         return job
 
     def busy(self):
-        return self.job.get("state") == "running"
+        return self._exporting or self.job.get("state") == "running"
 
     def call(self, cmd, args=None):
         if self.busy():
-            raise RuntimeError("静态分析正在进行，请稍候")
-        return self.request(cmd, args or {})
+            raise StaticBusy("静态分析正在进行，请稍候")
+        if not self.meta and cmd not in ("ping", "open", "close", "quit"):
+            raise NoStaticProgram("尚未打开文件")
+        if cmd != "decompile_all":
+            return self.request(cmd, args or {})
+        if not self._lock.acquire(False):
+            raise StaticBusy("静态分析正在进行，请稍候")
+        try:
+            if self.busy() or self._abort_open or not self.meta:
+                raise StaticBusy("静态目标已变化，请重试")
+            self._exporting = True
+            try:
+                return self.request(cmd, args or {})
+            finally:
+                self._exporting = False
+        finally:
+            self._lock.release()
 
     def save_db(self, out_path: str = ""):
         if not self.meta:
-            raise RuntimeError("尚未打开文件")
+            raise NoStaticProgram("尚未打开文件")
         if not out_path:
             src = self.meta.get("path") or self.file_path or "program"
             stem = Path(src).stem
@@ -651,14 +724,25 @@ class StaticEngine:
 
     def cancel_and_close(self, timeout=1.5):
         """用户主动关闭静态目标（即使正在自动分析中也能立即中断并释放数 GB JVM 内存）。"""
+        with self._transition:
+            self._cancel_and_close(timeout)
+
+    def _cancel_and_close(self, timeout):
         self._abort_open = True
+        wait = max(0.2, float(timeout))
         if self.busy():
             self.force_kill()
             jt = self._job_thread
             if jt is not None and jt.is_alive():
-                jt.join(timeout=1.5)
+                jt.join(timeout=wait)
+            # Wait briefly for an interrupted RPC thread (e.g. export_c) to unwind
+            # and clear _exporting/_lock so an immediate reopen does not race with 409.
+            if self._lock.acquire(timeout=wait):
+                self._lock.release()
         else:
             self.shutdown(timeout=timeout, permanent=False)
+            if self._lock.acquire(timeout=wait):
+                self._lock.release()
         self.meta = None
         self.file_path = None
         self.job = {"state": "idle"}
@@ -676,13 +760,14 @@ class StaticEngine:
             acquired = self._lock.acquire(timeout=0.2)
             if acquired and self.alive() and not self.busy():
                 f, proc = self._file, self._proc
-                try:
-                    # quit 会触发 worker 关闭工程并删除临时工程目录（不保存到磁盘）
-                    line = json.dumps({"id": 0, "cmd": "quit", "args": {}}) + "\n"
-                    f.write(line.encode("utf-8"))
-                    f.flush()
-                except Exception:
-                    pass
+                if f is not None:
+                    try:
+                        # quit 会触发 worker 关闭工程并删除临时工程目录（不保存到磁盘）
+                        line = json.dumps({"id": 0, "cmd": "quit", "args": {}}) + "\n"
+                        f.settimeout(max(.01, timeout))
+                        f.sendall(line.encode("utf-8"))
+                    except Exception:
+                        pass
                 if proc is not None:
                     try:
                         proc.wait(timeout=timeout)

@@ -1,0 +1,164 @@
+"""Synthetic model metadata only. No tensor runtime or pickle execution."""
+import json
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from takeapart import modelfmt
+
+
+def tflite():
+    data = bytearray(256)
+
+    def put(at, spec, *args):
+        struct.pack_into("<" + spec, data, at, *args)
+
+    def table(at, *fields):
+        length = 4 + 2*len(fields)
+        put(at-length, "HH" + "H"*len(fields), length, max(fields)+4, *fields)
+        put(at, "i", length)
+
+    put(0, "I4s", 24, b"TFL3")
+    table(24, 4, 8, 12, 0, 16)
+    put(28, "IIII", 3, 12, 16, 24)
+    put(44, "II", 1, 40)
+    put(52, "III", 2, 64, 60)
+    put(64, "II", 1, 156)
+    table(88, 4, 8)
+    put(92, "II", 32, 136)
+    table(120, 4, 0, 0, 8)
+    put(124, "II", 8, 12)
+    put(132, "II", 1, 28)
+    put(140, "II", 1, 48)
+    table(164, 4)
+    put(168, "I", 4)
+    put(172, "II", 1, 3)
+    table(192, 4)
+    table(224, 0)
+    put(232, "I7s", 6, b"MyTest\0")
+    return data
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "weights.pt"
+        for prefix in ("", "archive/"):
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr(prefix + "version", "3\n")
+                archive.writestr(prefix + "data/0", bytes(8))
+                archive.writestr(prefix + "data.pkl",
+                                 b"\x80\x02(U\x07storagectorch\nFloatStorage\nU\x010U\x03cpuK\x02tQ.")
+            report = modelfmt.analyze(path)
+            assert dict(report["summary"])["版本文件"] == "3"
+            assert report["storages"][0]["bytes"] == 8
+            assert report["storages"][0]["dtype"] == "torch.FloatStorage"
+            assert "object at" not in json.dumps(report)
+            assert report["events"] == modelfmt.analyze(path)["events"]
+
+        path = Path(tmp) / "graph.tflite"
+        buf = tflite()
+        path.write_bytes(buf)
+        report = modelfmt.analyze(path)
+        assert [r["name"] for r in report["layers"]] == ["MyTest"] * 2, report
+        assert [r["shape"] for r in report["tensors"]] == [[3], [3]]
+        assert report["findings"][0]["detail"] == "MyTest"
+        from unittest.mock import patch
+        with patch.object(modelfmt, "MAX_TENSOR_ROWS", 1):
+            short = modelfmt.analyze(path)
+            assert len(short["tensors"]) == len(short["layers"]) == 1 and short["notes"]
+            assert short["truncated"] and short["counts"]["tensors"] == short["counts"]["layers"] == 2
+        large = tflite()
+        large.extend(bytes(400032))
+        struct.pack_into("<I", large, 40, 256 - 40)
+        struct.pack_into("<I", large, 256, 100001)
+        for ref in range(260, 260 + 4 * 100001, 4):
+            struct.pack_into("<I", large, ref, 400280 - ref)
+        struct.pack_into("<HHi", large, 400276, 4, 4, 4)
+        path.write_bytes(large)
+        graph = modelfmt.analyze(path)
+        assert len(graph["tensors"]) == 2 and graph["counts"]["buffers"] == 100001
+        for code, expected in [(44, "UNIDIRECTIONAL_SEQUENCE_LSTM"), (-1, "BUILTIN_-1")]:
+            sample = tflite()
+            struct.pack_into("<6HiBi", sample, 76, 12, 12, 4, 0, 0, 8, 12, 127, 0)
+            struct.pack_into("<i", sample, 96, code)
+            struct.pack_into("<5Hi", sample, 214, 10, 24, 0, 8, 16, 10)
+            struct.pack_into("<QQ", sample, 232, 248, 8)
+            path.write_bytes(sample)
+            graph = modelfmt.analyze(path)
+            assert graph["layers"][0]["name"] == expected, graph
+            assert (graph["tensors"][0]["offset"], graph["tensors"][0]["bytes"]) == (248, 8)
+            struct.pack_into("<Q", sample, 240, 9)
+            path.write_bytes(sample)
+            assert not modelfmt.analyze(path)["tensors"]
+        buf[132:136] = bytes([255])*4
+        path.write_bytes(buf)
+        assert modelfmt.analyze(path)["notes"]
+
+        # Reference-only fixtures, no REDUCE or execution.
+        audit = Path(tmp) / "globals.pkl"
+        binunicode8_nt_system = (
+            b"\x80\x04"
+            b"\x8d" + struct.pack("<Q", 2) + b"nt"
+            b"\x8d" + struct.pack("<Q", 6) + b"system"
+            b"\x93."
+        )
+        pop_desync_nt_system = (
+            b"\x80\x04"
+            b"\x8c\x02nt"
+            b"\x8c\x04junk"
+            b"0"  # POP
+            b"\x8c\x06system"
+            b"\x93."
+        )
+        put_get_nt_system = (
+            b"\x80\x04"
+            b"\x8c\x02ntp0\n0"  # SHORT_BINUNICODE 'nt', PUT 0, POP
+            b"g0\n"             # GET 0
+            b"\x8c\x06system"
+            b"\x93."
+        )
+        for raw, expect in (
+            (b"\x80\x02cnt\nsystem\n.", "nt.system"),
+            (b"\x80\x04\x8c\x02nt\x8c\x06system\x93.", "nt.system"),
+            (binunicode8_nt_system, "nt.system"),
+            (pop_desync_nt_system, "nt.system"),
+            (put_get_nt_system, "nt.system"),
+            (b"c__builtin__\neval\n.", "__builtin__.eval"),
+        ):
+            audit.write_bytes(raw)
+            result = modelfmt.analyze(audit)
+            assert result["globals"] and result["globals"][0]["level"] == "danger", (expect, result)
+            assert any(f["level"] == "high" and expect in f["title"]
+                       for f in result["findings"]), (expect, result)
+            assert not any(f["level"] == "ok" for f in result["findings"]), (expect, result)
+        # Unresolved STACK_GLOBAL must mark stack incomplete rather than silently disappearing.
+        audit.write_bytes(b"\x80\x04NN\x93.")
+        unresolved = modelfmt.analyze(audit)
+        assert any(ev.get("op") == "STACK_GLOBAL" and ev.get("detail") == "<unresolved>"
+                   for ev in unresolved["events"]), unresolved
+        assert any("不完整" in f["title"] for f in unresolved["findings"]), unresolved
+        assert modelfmt._classify("nt.stat") != "danger"
+        # Random non-pickle text renamed .pkl must stay unknown rather than crashing or false-positive.
+        junk_pkl = Path(tmp) / "not_pickle.pkl"
+        junk_pkl.write_bytes(b"hello world this is not a pickle\n")
+        assert modelfmt.probe(junk_pkl)["format"] == "unknown"
+
+        # .npz is a NumPy weight archive and must probe as model=True, while a plain zip stays model=False.
+        npz_path = Path(tmp) / "weights.npz"
+        with zipfile.ZipFile(npz_path, "w") as zf:
+            zf.writestr("w.npy", b"\x93NUMPY\x01\x00\x16\x00{'descr':'<f4','shape':(1,)}")
+        npz_probe = modelfmt.probe(npz_path)
+        assert npz_probe["format"] == "npz" and npz_probe["model"] is True, npz_probe
+        plain_zip = Path(tmp) / "plain.zip"
+        with zipfile.ZipFile(plain_zip, "w") as zf:
+            zf.writestr("readme.txt", "hello")
+        zip_probe = modelfmt.probe(plain_zip)
+        assert zip_probe["format"] == "zip" and zip_probe["model"] is False, zip_probe
+    print("MODEL CONTAINERS: PASS")
+
+
+if __name__ == "__main__":
+    main()

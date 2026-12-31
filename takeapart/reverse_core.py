@@ -19,6 +19,7 @@ import ntpath
 import posixpath
 import re
 from collections.abc import Mapping
+from .safe_text import safe_text as _bounded_safe_text, safe_int as _safe_int, safe_float as _safe_float
 
 MAX_FUNCTIONS = 60_000
 MAX_EDGES = 160_000
@@ -31,17 +32,14 @@ _ADDR_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]{1,16}|[0-9]{1,20})$")
 
 
 def _bounded_cap(value, default, maximum):
-    try:
-        value = int(value)
-    except (TypeError, ValueError, OverflowError):
-        value = int(default)
-    return max(1, min(value, int(maximum)))
+    value = _safe_int(value, _safe_int(default, 1, minimum=1), minimum=1,
+                      maximum=_safe_int(maximum, 1, minimum=1))
+    return value if value is not None else 1
 
 
 def _clip_text(value, limit=MAX_TEXT):
-    text = str(value or "").replace("\x00", "").strip()
-    text = "".join(ch for ch in text if ord(ch) >= 0x20 or ch in "\t\r\n")
-    return text[: max(0, int(limit))]
+    cap = _safe_int(limit, MAX_TEXT, minimum=0)
+    return _bounded_safe_text(value, cap, strip=True, clean=True)
 
 
 def _norm_source(value):
@@ -58,18 +56,12 @@ def _norm_source(value):
 
 def parse_address(value):
     """Return a non-negative 64-bit address, or ``None`` for malformed input."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
+    if type(value) is int:
         return value if 0 <= value <= _ADDR_MAX else None
-    text = str(value or "").strip()
+    text = _bounded_safe_text(value, 128, strip=True, clean=True)
     if not _ADDR_RE.fullmatch(text):
         return None
-    try:
-        result = int(text, 0 if text.lower().startswith("0x") else 10)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return result if 0 <= result <= _ADDR_MAX else None
+    return _safe_int(text, None, minimum=0, maximum=_ADDR_MAX)
 
 
 def stable_function_id(source, ea, name=""):
@@ -89,32 +81,85 @@ def _bounded_iter(value, cap):
         return iter(())
     try:
         iterator = iter(() if value is None else value)
-    except TypeError:
+    except Exception:
         return iter(())
-    limit = max(0, int(cap))
+    limit = _safe_int(cap, 0, minimum=0)
 
     def take():
-        for index, item in enumerate(iterator):
-            if index >= limit:
-                break
-            yield item
+        # Providers may expose a lazy iterator backed by a failed worker or a
+        # hostile adapter. Iteration errors become an incomplete result rather
+        # than escaping as an API 500 after the caller already received rows.
+        try:
+            for index, item in enumerate(iterator):
+                if index >= limit:
+                    break
+                yield item
+        except Exception:
+            return
 
     return take()
+
+
+def _bounded_collect(value, cap):
+    """Collect a bounded provider prefix and report exhaustion failures."""
+    if isinstance(value, Mapping) or isinstance(value, (str, bytes, bytearray)):
+        return [], False
+    try:
+        iterator = iter(() if value is None else value)
+        limit = _safe_int(cap, 0, minimum=0)
+    except Exception:
+        return [], True
+    rows = []
+    for _ in range(limit + 1):
+        try:
+            row = next(iterator)
+        except StopIteration:
+            return rows, False
+        except Exception:
+            return rows, True
+        if len(rows) >= limit:
+            return rows, True
+        rows.append(row)
+    return rows, True
 
 
 def _first(mapping, *keys):
     if not isinstance(mapping, Mapping):
         return None
     for key in keys:
-        if key in mapping and mapping[key] not in (None, ""):
-            return mapping[key]
+        try:
+            if key in mapping:
+                value = mapping[key]
+            else:
+                continue
+        except Exception:
+            continue
+        # Avoid invoking arbitrary ``__eq__`` implementations from an
+        # untrusted provider object. Only the two scalar empty forms are
+        # treated as absent.
+        if value is not None and not (isinstance(value, str) and value == ""):
+            return value
     return None
+
+
+def _mapping_get(mapping, key, default=None):
+    """Read an untrusted Mapping without allowing adapter exceptions to escape."""
+    if not isinstance(mapping, Mapping):
+        return default
+    try:
+        return mapping.get(key, default)
+    except Exception:
+        try:
+            return mapping[key]
+        except Exception:
+            return default
 
 
 def _function_fields(row):
     if not isinstance(row, Mapping):
         return None
-    nested = row.get("func") if isinstance(row.get("func"), Mapping) else row
+    func_value = _mapping_get(row, "func")
+    nested = func_value if isinstance(func_value, Mapping) else row
     ea = _first(nested, "ea", "start", "entry", "address", "offset")
     name = _clip_text(_first(nested, "name", "label", "symbol") or "")
     ea = parse_address(ea)
@@ -125,10 +170,7 @@ def _function_fields(row):
     start = ea
     end = parse_address(_first(nested, "end", "stop", "max_ea"))
     size = _first(nested, "size", "length")
-    try:
-        size = int(size) if size is not None else None
-    except (TypeError, ValueError, OverflowError):
-        size = None
+    size = _safe_int(size, None, minimum=0, maximum=_ADDR_MAX) if size is not None else None
     if size is not None and not 1 <= size <= _ADDR_MAX:
         size = None
     if start is not None and end is not None and end < start:
@@ -149,19 +191,18 @@ def _relation_endpoints(row):
     """
     if not isinstance(row, Mapping):
         return
-    owner = row.get("func") if isinstance(row.get("func"), Mapping) else None
-    if owner:
+    owner_value = _mapping_get(row, "func")
+    owner = owner_value if isinstance(owner_value, Mapping) else None
+    if owner is not None:
         owner_ea = _first(owner, "ea", "start", "entry", "address")
         owner_name = _first(owner, "name", "label", "symbol")
 
         def endpoint_confidence(item, default=0.94):
-            value = item.get("confidence") if isinstance(item, Mapping) else row.get("confidence", default)
-            try:
-                value = float(value)
-                if math.isfinite(value):
-                    return round(max(0.0, min(1.0, value)), 3)
-            except (TypeError, ValueError, OverflowError):
-                pass
+            value = (_mapping_get(item, "confidence", _mapping_get(row, "confidence", default))
+                     if isinstance(item, Mapping) else _mapping_get(row, "confidence", default))
+            value = _safe_float(value, None, minimum=0.0, maximum=1.0)
+            if value is not None:
+                return round(value, 3)
             return default
 
         def normalize_endpoint(item):
@@ -180,22 +221,30 @@ def _relation_endpoints(row):
                 return {"ea": item} if parse_address(item) is not None else {"name": item}
             return None
 
-        for item in _bounded_iter(row.get("callers"), MAX_NEIGHBORS):
+        def endpoint_values(value):
+            # Some providers serialize a one-neighbor relation as a scalar
+            # instead of a one-item array. Keep that useful form while still
+            # applying the same bounded iteration to hostile collections.
+            if isinstance(value, Mapping) or (isinstance(value, (int, str)) and not isinstance(value, bool)):
+                return (value,)
+            return _bounded_iter(value, MAX_NEIGHBORS)
+
+        for item in endpoint_values(_mapping_get(row, "callers")):
             if item is None:
                 break
             endpoint = normalize_endpoint(item)
             if endpoint is not None:
                 yield (endpoint, {"ea": owner_ea, "name": owner_name}, "call",
                        endpoint_confidence(item),
-                       item.get("ref") if isinstance(item, Mapping) else None)
-        for item in _bounded_iter(row.get("callees"), MAX_NEIGHBORS):
+                       _mapping_get(item, "ref") if isinstance(item, Mapping) else None)
+        for item in endpoint_values(_mapping_get(row, "callees")):
             if item is None:
                 break
             endpoint = normalize_endpoint(item)
             if endpoint is not None:
                 yield ({"ea": owner_ea, "name": owner_name}, endpoint, "call",
                        endpoint_confidence(item),
-                       item.get("ref") if isinstance(item, Mapping) else None)
+                       _mapping_get(item, "ref") if isinstance(item, Mapping) else None)
         return
 
     caller = _first(row, "caller", "source", "from", "from_func", "caller_ea", "from_ea")
@@ -207,13 +256,9 @@ def _relation_endpoints(row):
     if caller is None or callee is None:
         return
     kind = _clip_text(_first(row, "kind", "type", "ref_type") or "call", 48).casefold()
-    try:
-        confidence = float(row.get("confidence", 0.9))
-        if not math.isfinite(confidence):
-            raise ValueError("non-finite confidence")
-    except (TypeError, ValueError, OverflowError):
-        confidence = 0.9
-    confidence = round(max(0.0, min(1.0, confidence)), 3)
+    confidence = _safe_float(_mapping_get(row, "confidence", 0.9), 0.9,
+                             minimum=0.0, maximum=1.0)
+    confidence = round(confidence if confidence is not None else 0.9, 3)
     yield caller, callee, kind or "call", confidence, _first(row, "ref", "site", "address")
 
 
@@ -221,19 +266,19 @@ def _coverage_metadata(row):
     """Read an optional provider coverage contract without trusting its shape."""
     if not isinstance(row, Mapping):
         return None
-    raw = row.get("relationship_coverage", row.get("coverage"))
+    raw = _mapping_get(row, "relationship_coverage", _mapping_get(row, "coverage"))
     if isinstance(raw, Mapping):
-        status = _clip_text(raw.get("status") or raw.get("level") or "", 24).casefold()
-        limited = raw.get("limited_directions") or raw.get("directions") or ()
-        limitations = raw.get("limitations") or ()
-        diagnostics = raw.get("diagnostics") or ()
-        discovery = bool(raw.get("discovery"))
+        status = _clip_text(_mapping_get(raw, "status") or _mapping_get(raw, "level") or "", 24).casefold()
+        limited = _mapping_get(raw, "limited_directions") or _mapping_get(raw, "directions") or ()
+        limitations = _mapping_get(raw, "limitations") or ()
+        diagnostics = _mapping_get(raw, "diagnostics") or ()
+        discovery = bool(_mapping_get(raw, "discovery"))
     else:
         status = _clip_text(raw or "", 24).casefold()
-        limited = row.get("limited_directions") or ()
-        limitations = row.get("limitations") or ()
-        diagnostics = row.get("diagnostics") or ()
-        discovery = bool(row.get("discovery"))
+        limited = _mapping_get(row, "limited_directions") or ()
+        limitations = _mapping_get(row, "limitations") or ()
+        diagnostics = _mapping_get(row, "diagnostics") or ()
+        discovery = bool(_mapping_get(row, "discovery"))
     if status not in {"complete", "partial", "unknown"}:
         return None
     def clean(values, limit):
@@ -297,20 +342,18 @@ def build_function_dossiers(functions=(), relations=(), *, source="", max_functi
     # Accept either raw arrays or the dictionaries returned by StaticEngine.
     # A single ``func_rel`` response is wrapped as one relation record.
     if isinstance(functions, Mapping):
-        functions = functions.get("functions") or functions.get("items") or ()
+        functions = _mapping_get(functions, "functions") or _mapping_get(functions, "items") or ()
     if isinstance(relations, Mapping):
-        relation_items = relations.get("relations") or relations.get("items")
+        relation_items = _mapping_get(relations, "relations") or _mapping_get(relations, "items")
         relations = relation_items if relation_items is not None else (relations,)
     nodes = {}
     by_ea = {}
     by_name = {}
     input_truncated = False
 
-    iterator = _bounded_iter(functions, fn_cap + 1)
-    for index, row in enumerate(iterator):
-        if index >= fn_cap:
-            input_truncated = True
-            break
+    function_rows, functions_truncated = _bounded_collect(functions, fn_cap)
+    input_truncated = functions_truncated
+    for row in function_rows:
         fields = _function_fields(row)
         if not fields:
             continue
@@ -347,11 +390,9 @@ def build_function_dossiers(functions=(), relations=(), *, source="", max_functi
     coverage_limitations = []
     coverage_diagnostics = []
     discovery_unknown = False
-    relation_iterator = _bounded_iter(relations, edge_cap + 1)
-    for relation_index, relation in enumerate(relation_iterator):
-        if relation_index >= edge_cap:
-            input_truncated = True
-            break
+    relation_rows, relations_truncated = _bounded_collect(relations, edge_cap)
+    input_truncated = input_truncated or relations_truncated
+    for relation in relation_rows:
         if isinstance(relation, Mapping):
             coverage = _coverage_metadata(relation)
             if coverage is None:
@@ -370,11 +411,11 @@ def build_function_dossiers(functions=(), relations=(), *, source="", max_functi
                 coverage_diagnostics.extend(coverage["diagnostics"])
                 discovery_unknown = discovery_unknown or coverage["discovery"]
             for key in ("callers", "callees"):
-                values = relation.get(key)
+                values = _mapping_get(relation, key)
                 try:
                     if len(values) > MAX_NEIGHBORS:
                         input_truncated = True
-                except (TypeError, AttributeError):
+                except Exception:
                     pass
         for caller, callee, kind, confidence, evidence in _relation_endpoints(relation) or ():
             src_node = _resolve_endpoint(caller, by_ea, by_name)

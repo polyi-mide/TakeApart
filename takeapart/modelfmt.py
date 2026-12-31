@@ -110,26 +110,38 @@ ONNX_DTYPES = {
 _DANGEROUS_EXACT = {
     "os.system", "os.popen", "os.execv", "os.execve", "os.execvp", "os.execvpe",
     "os.spawnl", "os.spawnle", "os.spawnlp", "os.spawnlpe", "os.spawnv",
-    "os.spawnve", "os.spawnvp", "os.spawnvpe", "os.startfile", "os.fork",
-    "posix.system", "posix.popen", "posix.execv", "posix.execve",
+    "os.spawnve", "os.spawnvp", "os.spawnvpe", "os.startfile", "os.fork", "os._exit",
+    "posix.system", "posix.popen", "posix.fork", "posix._exit",
+    "nt.system", "nt.popen", "nt.startfile", "nt._exit",
     "subprocess.Popen", "subprocess.call", "subprocess.run",
     "subprocess.check_call", "subprocess.check_output",
     "subprocess.getoutput", "subprocess.getstatusoutput",
     "eval", "exec", "compile", "__import__",
     "builtins.eval", "builtins.exec", "builtins.compile", "builtins.__import__",
+    "builtins.breakpoint",
+    "__builtin__.eval", "__builtin__.exec", "__builtin__.compile", "__builtin__.__import__",
     "importlib.import_module", "importlib.__import__",
     "runpy.run_path", "runpy.run_module", "runpy._run_module_code",
     "pty.spawn", "commands.getoutput", "commands.getstatusoutput",
     "platform.popen", "platform.system",
+    "code.interact", "code.InteractiveInterpreter", "code.InteractiveConsole", "code.compile_command",
+    "pdb.run", "pdb.runeval", "pdb.runcall", "pdb.set_trace",
+    "webbrowser.open", "webbrowser.open_new", "webbrowser.open_new_tab",
+    "asyncio.create_subprocess_exec", "asyncio.create_subprocess_shell",
     "idlelib.run.Executive.runcode",
 }
 _DANGEROUS_PREFIX = (
-    "os.exec", "os.spawn", "posix.exec", "subprocess.",
-    "importlib.", "runpy.", "pty.", "command.",
+    "os.exec", "os.spawn", "posix.exec", "posix.spawn", "nt.exec", "nt.spawn", "subprocess.",
+    "importlib.", "runpy.", "pty.", "command.", "commands.",
 )
 _SUSPICIOUS_EXACT = {
     "builtins.getattr", "builtins.setattr", "builtins.globals", "builtins.locals",
-    "builtins.vars", "getattr", "setattr", "globals", "locals", "vars",
+    "builtins.vars", "builtins.open",
+    "__builtin__.getattr", "__builtin__.setattr", "__builtin__.globals", "__builtin__.locals",
+    "__builtin__.vars", "__builtin__.open",
+    "io.open", "_io.open",
+    "os.unlink", "os.remove", "posix.unlink", "posix.remove", "nt.unlink", "nt.remove",
+    "getattr", "setattr", "globals", "locals", "vars",
     "operator.methodcaller", "operator.attrgetter", "operator.itemgetter",
     "functools.reduce", "functools.partial", "types.FunctionType",
     "types.CodeType", "ctypes.CDLL", "ctypes.WinDLL", "ctypes.cdll",
@@ -244,6 +256,42 @@ def _looks_like_safetensors(head, size):
     return head[8:9] == b"{"
 
 
+_PICKLE_V01_STARTERS = frozenset({
+    "GLOBAL", "INST", "MARK", "EMPTY_DICT", "EMPTY_LIST", "EMPTY_TUPLE",
+    "DICT", "LIST", "TUPLE", "INT", "BININT", "BININT1", "BININT2",
+    "STRING", "BINSTRING", "SHORT_BINSTRING", "UNICODE", "BINUNICODE",
+    "FLOAT", "BINFLOAT", "LONG", "NONE",
+})
+
+
+def _looks_like_pickle_v01(head, size):
+    """Detect protocol 0/1 pickle streams (which lack the 0x80 PROTO header)."""
+    if not head or size <= 0:
+        return False
+    sample = head[:4096]
+    ops = 0
+    first = ""
+    saw_stop = False
+    try:
+        for op, _arg, _pos in pickletools.genops(_PickleGuardedReader(io.BytesIO(sample))):
+            if not first:
+                first = op.name
+                if first not in _PICKLE_V01_STARTERS:
+                    return False
+            ops += 1
+            if op.name == "STOP":
+                saw_stop = True
+                break
+            if ops >= 64:
+                break
+    except Exception as exc:
+        msg = str(exc).lower()
+        if size > len(sample) and ops >= 3 and ("exhausted" in msg or "eof" in msg or "not enough" in msg or "no newline" in msg):
+            return True
+        return False
+    return (saw_stop and ops >= 2) or (ops >= 3 and size > len(sample))
+
+
 def _detect(p: Path, size: int):
     """返回 (format_id, label, is_model)。"""
     head = _read_head(p)
@@ -262,7 +310,7 @@ def _detect(p: Path, size: int):
     if head[:4] == b"PK\x03\x04":
         kind = _zip_kind(p)
         if kind:
-            return kind, _FORMAT_LABELS[kind], kind == "torch_zip"
+            return kind, _FORMAT_LABELS[kind], kind in ("torch_zip", "npz")
     if head[:1] == b"\x80":
         return "pickle", _FORMAT_LABELS["pickle"], True
     if _looks_like_safetensors(head, size):
@@ -281,6 +329,8 @@ def _detect(p: Path, size: int):
                      "paddle_proto" if suffix == ".pdmodel" else "protobuf"]
         return ("paddle_proto" if suffix == ".pdmodel" else "protobuf"), label, True
     if suffix == ".pdparams":
+        return "pickle", _FORMAT_LABELS["pickle"], True
+    if suffix in (".pkl", ".pickle", ".pt", ".pth", ".ckpt") and _looks_like_pickle_v01(head, size):
         return "pickle", _FORMAT_LABELS["pickle"], True
     if suffix == ".rkllm":
         # Do not infer a header or tensor layout here.  Different Rockchip
@@ -309,8 +359,12 @@ def probe(path):
 # ------------------------------ 通用读取 ------------------------------
 
 def read_hex(path, offset, size):
-    offset = max(0, int(offset))
-    size = max(16, min(int(size), 65536))
+    offset = int(offset)
+    if not 0 <= offset <= 0x7fffffffffffffff:
+        raise ValueError("偏移超出范围")
+    size = int(size)
+    if not 1 <= size <= 65536:
+        raise ValueError("读取长度必须在 1 到 65536 字节之间")
     with open(path, "rb") as f:
         f.seek(offset)
         data = f.read(size)
@@ -927,6 +981,9 @@ class _Obj:
     def __init__(self, desc):
         self.desc = desc
 
+    def __repr__(self):
+        return self.desc[:256]
+
 
 _MARK = object()
 
@@ -1027,16 +1084,20 @@ def _audit_pickle(fp, max_ops=500_000):
                 break
             n = op.name
             try:
-                if n in ("PROTO", "FRAME", "STOP", "PUT", "POP", "POP_MARK", "CLEAR"):
-                    if n == "POP_MARK":
-                        pop_to_mark()
+                if n in ("PROTO", "FRAME", "STOP"):
+                    pass
+                elif n == "POP":
+                    pop()
+                elif n == "POP_MARK":
+                    pop_to_mark()
                 elif n == "MARK":
                     push(_MARK)
                 elif n in ("EMPTY_TUPLE",):
                     push(())
                 elif n in ("EMPTY_LIST", "EMPTY_DICT", "EMPTY_SET", "FROZENSET"):
                     push(_Obj(n.lower()))
-                elif n in ("BINUNICODE", "SHORT_BINUNICODE", "UNICODE", "STRING"):
+                elif n in ("BINUNICODE", "SHORT_BINUNICODE", "BINUNICODE8", "UNICODE",
+                           "STRING", "BINSTRING", "SHORT_BINSTRING"):
                     push(_clip(arg, 200))
                 elif n in ("BINBYTES", "SHORT_BINBYTES", "BINBYTES8", "BYTEARRAY8"):
                     push(_Obj("bytes"))
@@ -1046,10 +1107,16 @@ def _audit_pickle(fp, max_ops=500_000):
                     push(float(arg))
                 elif n == "BOOL":
                     push(bool(arg))
+                elif n == "NEWTRUE":
+                    push(True)
+                elif n == "NEWFALSE":
+                    push(False)
                 elif n in ("NONE",):
                     push(None)
                 elif n in ("GLOBAL", "INST"):
                     name = _sname(arg)
+                    if n == "INST":
+                        pop_to_mark()
                     note_global(name, pos)
                     push(_Obj(name))
                 elif n == "STACK_GLOBAL":
@@ -1060,7 +1127,12 @@ def _audit_pickle(fp, max_ops=500_000):
                         full = module + "." + name
                     elif isinstance(module, _Obj) and isinstance(name, str):
                         full = module.desc + "." + name
-                    note_global(full, pos)
+                    if full:
+                        note_global(full, pos)
+                    else:
+                        dirty = True
+                        if len(events) < MAX_EVENTS:
+                            events.append({"pos": pos, "op": "STACK_GLOBAL", "detail": "<unresolved>"})
                     push(_Obj(full or "STACK_GLOBAL"))
                 elif n in ("REDUCE", "NEWOBJ", "NEWOBJ_EX", "OBJ"):
                     if n == "REDUCE":
@@ -1095,13 +1167,15 @@ def _audit_pickle(fp, max_ops=500_000):
                 elif n in ("BINPERSID", "PERSID"):
                     pid = pop() if n == "BINPERSID" else arg
                     if isinstance(pid, tuple) and pid and pid[0] == "storage" and len(pid) >= 5:
+                        ptype = pid[1].desc if isinstance(pid[1], _Obj) else _sname(pid[1]) if isinstance(pid[1], str) else "?"
+                        key = str(pid[2])[:256] if isinstance(pid[2], (str, int)) else "?"
+                        count = pid[4] if isinstance(pid[4], int) else 0
                         if len(pids) < MAX_STORAGES * 2:
-                            ptype = pid[1].desc if isinstance(pid[1], _Obj) else str(pid[1])
-                            pids.append({"key": str(pid[2]), "dtype": ptype,
+                            pids.append({"key": key, "dtype": ptype,
                                          "numel": int(pid[4]) if isinstance(pid[4], int) else 0})
                         if len(events) < MAX_EVENTS:
                             events.append({"pos": pos, "op": n,
-                                           "detail": f"storage {pid[2]} {pid[1]} numel={pid[4]}"})
+                                           "detail": f"storage {key} {ptype} numel={count}"})
                     push(_Obj("persid"))
                 elif n in ("TUPLE", "LIST"):
                     items = pop_to_mark()
@@ -1120,7 +1194,7 @@ def _audit_pickle(fp, max_ops=500_000):
                         pop()
                 elif n in ("APPENDS", "SETITEMS"):
                     pop_to_mark()
-                elif n in ("MEMOIZE", "BINPUT", "LONG_BINPUT"):
+                elif n in ("MEMOIZE", "PUT", "BINPUT", "LONG_BINPUT"):
                     idx = arg if arg is not None else (len(memo) if n == "MEMOIZE" else 0)
                     if n == "MEMOIZE":
                         idx = len(memo)
@@ -1227,9 +1301,10 @@ def _analyze_torch_zip(p: Path):
         names = [i.filename for i in infos]
         pickles = [n for n in names if n.lower().endswith(".pkl")]
         version = ""
-        if "version" in names:
+        prefix = next((n[:-8] for n in pickles if n.rsplit("/", 1)[-1] == "data.pkl"), "")
+        if prefix + "version" in names:
             try:
-                with zf.open("version") as version_fp:
+                with zf.open(prefix + "version") as version_fp:
                     version = version_fp.read(64).decode("utf-8", "replace").strip()
             except Exception:
                 pass
@@ -1246,8 +1321,8 @@ def _analyze_torch_zip(p: Path):
             except Exception as e:
                 findings.append({"level": "warn", "title": f"无法审计 {name}",
                                  "detail": _clip(str(e), 200)})
-        datablobs = [i for i in infos if i.filename.startswith("data/") and i.filename != "data.pkl"]
-        tensor_script = any(n.startswith("code/") for n in names)
+        datablobs = [i for i in infos if i.filename.startswith(prefix + "data/") and not i.is_dir()]
+        tensor_script = any(n.startswith(prefix + "code/") for n in names)
     all_pids = []
     seen = set()
     global_rows = {}
@@ -1270,9 +1345,13 @@ def _analyze_torch_zip(p: Path):
     if datablobs:
         size_by_name = {i.filename: i.file_size for i in infos}
         for pid in all_pids[:MAX_STORAGES]:
-            member = f"data/{pid['key']}"
+            member = f"{prefix}data/{pid['key']}"
             storages.append({"key": pid["key"], "dtype": pid["dtype"], "numel": pid["numel"],
                              "member": member, "bytes": size_by_name.get(member, 0)})
+        for blob in datablobs[:MAX_STORAGES]:
+            key = blob.filename[len(prefix)+5:]
+            if key not in seen and len(storages) < MAX_STORAGES:
+                storages.append(dict(key=key, dtype="?", numel=0, member=blob.filename, bytes=blob.file_size))
     summary = [["格式", "PyTorch 检查点" + ("（TorchScript）" if tensor_script else "")],
                ["ZIP 成员", len(infos)], ["pickle 成员", ", ".join(pickles) or "无"],
                ["版本文件", version or "?"],
@@ -1310,6 +1389,8 @@ def _fb_table(mm, pos, size):
     if vt < 0 or vt + 4 > size:
         raise ValueError("flatbuffer vtable 越界")
     vlen = _fb_u16(mm, vt, size)
+    if vlen < 4 or vlen % 2 or vt + vlen > size:
+        raise ValueError("flatbuffer vtable 长度无效")
     return vt, vlen
 
 
@@ -1322,17 +1403,121 @@ def _fb_field(mm, table, idx, size):
     return None if off == 0 else table + off
 
 
-def _fb_string(mm, pos, size):
+def _fb_string(mm, pos, size, preview=None):
     tgt = pos + _fb_u32(mm, pos, size)
     ln = _fb_u32(mm, tgt, size)
     if ln > 1_000_000 or tgt + 4 + ln > size:
         return ""
-    return bytes(mm[tgt + 4:tgt + 4 + ln]).decode("utf-8", "replace")
+    # Four bytes per character cover UTF-8 even for non-BMP names.
+    length = ln if preview is None else min(ln, 4 * preview)
+    return bytes(mm[tgt + 4:tgt + 4 + length]).decode("utf-8", "replace")[:preview]
 
 
 def _fb_vec_len(mm, pos, size):
     tgt = pos + _fb_u32(mm, pos, size)
     return _fb_u32(mm, tgt, size)
+
+
+def _tflite_graph(mm, root, size, counts):
+    def field(obj, idx):
+        return _fb_field(mm, obj, idx, size)
+
+    def scalar(obj, idx, byte=False):
+        pos = field(obj, idx)
+        if pos is None:
+            return 0
+        return mm[pos] if byte else _fb_u32(mm, pos, size)
+
+    def string(obj, idx):
+        pos = field(obj, idx)
+        return _fb_string(mm, pos, size, 256) if pos is not None else ""
+
+    notes = []
+
+    def vector(obj, idx, limit, tables=False, *, capped=False):
+        pos = field(obj, idx)
+        if pos is None:
+            return []
+        start = pos + _fb_u32(mm, pos, size)
+        n = _fb_u32(mm, start, size)
+        if start + 4 + n * 4 > size or (not capped and n > limit):
+            raise ValueError("TFLite 向量越界或超过分析上限")
+        if n > limit:
+            if not notes:
+                notes.append(f"张量或算子超过 {MAX_TENSOR_ROWS} 行，展示已截断")
+            n = limit
+        if tables:
+            return [at + _fb_u32(mm, at, size) for at in range(start+4, start+4+n*4, 4)]
+        return list(struct.unpack_from(f"<{n}i", mm, start+4))
+
+    types = "FLOAT32 FLOAT16 INT32 UINT8 INT64 STRING BOOL INT16 COMPLEX64 INT8 FLOAT64 COMPLEX128 UINT64 RESOURCE VARIANT UINT32 UINT16 INT4 BFLOAT16".split()
+    names = {0:"ADD", 3:"CONV_2D", 4:"DEPTHWISE_CONV_2D", 9:"FULLY_CONNECTED",
+             16:"LSTM", 18:"MUL", 22:"RESHAPE", 25:"SOFTMAX", 44:"UNIDIRECTIONAL_SEQUENCE_LSTM"}
+    codes, tensors, layers, findings, histogram = [], [], [], [], {}
+    for obj in vector(root, 1, 4096, True):
+        modern = field(obj, 3)
+        if modern is not None:
+            code = struct.unpack_from("<i", mm, modern)[0]
+        else:
+            legacy = field(obj, 0)
+            code = struct.unpack_from("<b", mm, legacy)[0] if legacy is not None else 0
+        name = names.get(code, f"BUILTIN_{code}")
+        if code == 32:
+            name = string(obj, 1) or "CUSTOM"
+            if len(findings) < MAX_FINDINGS:
+                findings.append(dict(level="warn", title="自定义算子", detail=name))
+        codes.append(name)
+    # Read only buffers referenced by displayed tensors. A large buffer table
+    # does not require creating a Python integer for every unused offset.
+    buffer_pos = field(root, 4)
+    buffer_count = _fb_vec_len(mm, buffer_pos, size) if buffer_pos is not None else 0
+    buffer_base = buffer_pos + _fb_u32(mm, buffer_pos, size) + 4 if buffer_count else 0
+    if buffer_base + buffer_count * 4 > size:
+        raise ValueError("TFLite 缓冲区表越界")
+    tensor_total = layer_total = 0
+    for g, graph in enumerate(vector(root, 2, 1024, True)):
+        row_pos = field(graph, 0)
+        row_count = _fb_vec_len(mm, row_pos, size) if row_pos is not None else 0
+        op_pos = field(graph, 3)
+        tensor_total += row_count
+        layer_total += _fb_vec_len(mm, op_pos, size) if op_pos is not None else 0
+        rows = vector(graph, 0, MAX_TENSOR_ROWS-len(tensors), True, capped=True)
+        for i, obj in enumerate(rows):
+            shape = vector(obj, 0, 64)
+            typ, buf = scalar(obj, 1, True), scalar(obj, 2)
+            if buf >= buffer_count:
+                raise ValueError("TFLite 缓冲区索引越界")
+            ref = buffer_base + 4 * buf
+            buffer = ref + _fb_u32(mm, ref, size)
+            pos = field(buffer, 0)
+            offset = pos + _fb_u32(mm, pos, size) + 4 if pos is not None else 0
+            length = _fb_u32(mm, offset-4, size) if offset else 0
+            if not length:
+                external, extent = field(buffer, 1), field(buffer, 2)
+                if external is not None or extent is not None:
+                    offset = struct.unpack_from("<Q", mm, external)[0] if external is not None else 0
+                    length = struct.unpack_from("<Q", mm, extent)[0] if extent is not None else 0
+                    if length and offset <= 1:
+                        raise ValueError("TFLite 外部缓冲区偏移无效")
+            if offset + length > size:
+                raise ValueError("TFLite 缓冲区越界")
+            dtype = types[typ] if typ < len(types) else f"TYPE_{typ}"
+            histogram[dtype] = histogram.get(dtype, 0) + 1
+            tensors.append(dict(name=string(obj, 3) or f"g{g}:{i}", subgraph=g, index=i,
+                                dtype=dtype, shape=shape, buffer=buf, bytes=length, offset=offset))
+        for i, obj in enumerate(vector(graph, 3, MAX_TENSOR_ROWS-len(layers), True, capped=True)):
+            code = scalar(obj, 0)
+            inputs, outputs = vector(obj, 1, 128), vector(obj, 2, 128)
+            if code >= len(codes) or any(k < -1 or k >= row_count for k in inputs + outputs):
+                raise ValueError("TFLite 算子或张量索引越界")
+            layers.append(dict(name=codes[code], type=codes[code], subgraph=g, index=i,
+                               inputs=inputs, outputs=outputs))
+    counts.update(tensors=tensor_total, layers=layer_total)
+    truncated = len(tensors) < tensor_total or len(layers) < layer_total
+    return dict(tensors=tensors, layers=layers, tensor_types=list(histogram.items()), truncated=truncated,
+                findings=findings, notes=notes, counts=counts,
+                metadata=[dict(key=f"g{r['subgraph']} op {r['index']}", type="operator",
+                               value=r["name"]) for r in layers[:1000]])
 
 
 def _analyze_tflite(p: Path, size: int):
@@ -1361,9 +1546,9 @@ def _analyze_tflite(p: Path, size: int):
                        ["子图数", counts.get("subgraphs", "?")],
                        ["缓冲区数", counts.get("buffers", "?")],
                        ["描述", desc or "?"], ["文件大小", _fmt_bytes(size)]]
-            return {"summary": summary, "metadata": [], "tensors": [], "tensor_types": [],
-                    "findings": [], "notes": ["深层算子/张量解析未展开（v1 结构级）"],
-                    "counts": counts}
+            graph = _tflite_graph(mm, root, size, counts)
+            summary.extend([["张量", counts["tensors"]], ["算子", counts["layers"]]])
+            return dict(summary=summary, **graph)
         finally:
             mm.close()
 

@@ -65,10 +65,12 @@ def _hint_of(blob, hints):
 
 def _index_model(model):
     """统一索引原理图网表与 PCB 焊盘：元件、网络 → 位号/引脚。"""
-    model = model or {}
+    model = model if isinstance(model, dict) else {}
     comps = {}
     comp_by_index = {}
     for c in model.get("components") or []:
+        if not isinstance(c, dict):
+            continue
         des = str(c.get("designator") or "").strip()
         if c.get("index") is not None:
             comp_by_index[c.get("index")] = c
@@ -107,13 +109,21 @@ def _index_model(model):
             net_pins[name].append({"designator": des, "pin": str(pin or ""),
                                    "name": str(pname or "")})
 
-    for net in (model.get("sch_netlist") or {}).get("nets") or []:
+    nl_raw = model.get("sch_netlist")
+    nl = nl_raw if isinstance(nl_raw, dict) else {}
+    for net in nl.get("nets") or []:
+        if not isinstance(net, dict):
+            continue
         names = [net.get("name") or ""] + [a for a in net.get("aliases") or [] if a]
         for p in net.get("pins") or []:
+            if not isinstance(p, dict):
+                continue
             des = str(p.get("designator") or "")
             for nm in names:
                 add_net(nm, des, p.get("pin") or "", p.get("name") or "")
     for pad in model.get("pads") or []:
+        if not isinstance(pad, dict):
+            continue
         comp = comp_by_index.get(pad.get("component")) or {}
         add_net(pad.get("net_name") or "", str(comp.get("designator") or ""),
                 pad.get("name") or "", pad.get("name") or "")

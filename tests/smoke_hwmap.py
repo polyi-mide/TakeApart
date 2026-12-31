@@ -557,6 +557,44 @@ def test_ghidra_aarch64_struct_injection_and_memory(tmp: Path, hm_dtb: dict, bpi
     print(f"  [5/5] Ghidra AArch64 struct injection (UART2.LSR in C!) + worker zero-orphan release + 60x heap delta ({leaked_kb:+.1f} KB): OK")
 
 
+def test_fragment_pair(tmp):
+    (tmp / "chip.dtsi").write_text("""
+    / {
+        soc {
+            usb: usb@40005c00 { reg = <0x40005c00 0x400>; status = "disabled"; };
+            dual: dual@40005000 { reg = <0x40005000 0x400 0x40005800 0x400>; clock-frequency = <DT_FREQ_M(8)>; flags = <BIT(3)>; status = "okay"; };
+        };
+        sram0: memory@20000000 { reg = <0x20000000 DT_SIZE_K(4)>; };
+    };
+    """, encoding="utf-8")
+    source = tmp / "board.dtsi"
+    source.write_text("#include <vendor/family/chip.dtsi>\n", encoding="utf-8")
+    dt = svd_dtb.load_hw_map(str(source))
+    assert dt["memory"][0]["base"] == 0x20000000 and dt["memory"][0]["size"] == 4096
+    assert dt["memory"][0]["kind"] == "SRAM"
+    assert len(dt["peripherals"]) == 2
+    svd = {"kind": "svd", "name": "test.svd",
+           "peripherals": [{"name": "USB", "base": 0x40005C00}]}
+    pair = svd_dtb.correlate_svd_dt(dt, svd)
+    assert pair == svd_dtb.correlate_svd_dt(svd, dt)
+    assert pair["matched"] == 1 and pair["svd_total"] == 1
+    assert pair["items"][0]["status"] == "disabled" and pair["items"][0]["base_hex"] == "0x40005c00"
+    assert len(pair["unmatched_dt"]) == 1 and pair["unmatched_dt"][0]["base"] == 0x40005000
+    assert not svd_dtb.correlate_svd_dt(dt, dt)
+    assert svd_dtb.correlate_svd_dt(svd, dict(dt, kind="dtb"))["matched"] == 1
+    # Verify DT_FREQ_* and BIT() expansion in cell parser
+    assert svd_dtb._parse_dts_cells("DT_FREQ_M(8) DT_FREQ_K(400) BIT(3)", {}, {}) == [8_000_000, 400_000, 8]
+    # A complete include path wins over the flattened copy. Respect explicit 64-bit cells.
+    exact = tmp / "vendor" / "family"
+    exact.mkdir(parents=True)
+    (exact / "chip.dtsi").write_text("""
+    / { #address-cells = <2>; #size-cells = <1>;
+        memory@100000000 { reg = <1 0 0x1000>; };
+    };
+    """, encoding="utf-8")
+    assert svd_dtb.load_hw_map(str(source))["memory"][0]["base"] == 0x100000000
+
+
 def main():
     print("=== SMOKE HWMAP (DTB / DTS / SVD / Board / Ghidra) ===")
     with tempfile.TemporaryDirectory(prefix="ta_hwmap_") as td:
@@ -564,6 +602,7 @@ def main():
         hm_dtb = test_dtb_and_container(tmp)
         test_dts_source_and_includes(tmp)
         test_svd_and_xxe_guard(tmp)
+        test_fragment_pair(tmp)
         bpins = test_board_correlation(hm_dtb)
         test_ghidra_aarch64_struct_injection_and_memory(tmp, hm_dtb, bpins)
     print("HWMAP SMOKE: PASS")

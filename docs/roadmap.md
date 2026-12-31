@@ -25,25 +25,31 @@
 - 证据图节点和边增加固定四类来源标签 `observed`、`provider`、`inferred`、`unknown`。新增证据图版本差异比较函数，输出新增、删除、字段变化、摘要计数和截断状态，且不读取源文件。
 - 自研 CFG 对明确的“寄存器立即数写入 → 间接调用/跳转”只生成低置信度 `candidate`，无法解析的目标仍标记为 `unknown`，避免把推测当成确定边。
 - 分析助手的只读固件、硬件、模型、反编译和 CFG 工具统一附加有界 `evidence_refs`，包含 `evidence_id`、来源、地址/偏移、置信度、来源类型和未知原因。
+- 远程 OpenAI 兼容助手默认只发送结构化工具摘要和 `evidence_refs`，完整字符串、反编译正文和本地路径需要设置中的二次确认；本机 Ollama/LM Studio 可保留完整上下文。
 - 资源接口现在同时返回当前/峰值工作集、累计 CPU 时间、有界子进程计数及截断标记、托管进程状态、上次清理结果和可确认的陈旧托管项，避免把未知进程误报成孤儿进程。
+- Windows 启动入口已安装 `KILL_ON_JOB_CLOSE` Job Object，Ghidra、GDB、模型试跑和 MCP 子进程默认随主进程退出回收。部署可通过 `TAKEAPART_JOB_MEMORY_LIMIT_MB` 设置 256–65536 MiB 的进程组硬内存上限，非法值会回退为不设上限。
 - pipeline 输入现在附带有界内容身份。小文件使用完整 SHA-256，大文件使用首尾采样并明确标记，目录使用有界清单；证据图保留旧 ID 以兼容历史报告。
+- `/api/static/cfg` 也使用同一内容身份。目标路径不可用时退回带 `partial` 标记的字节窗口摘要，不把绝对路径写进 CFG 证据 ID。
 - 新增 `/api/pipeline/diff` 和 `version_diff.py`，对比板图引脚、设备树外设、固件分区/MMIO/CFG、模型和根文件系统二进制索引，并合并证据图差异。
 - 证据图界面支持按关键字、层、来源和最低置信度筛选，默认每层显示 16 个节点，展开上限为 64，并明确提示服务端截断。节点和边都可点击查看完整证据链，图层缩放限制在 50%–200%。
 - 固件扫描结果按顶层容器、分区和嵌套文件显示有界折叠树，保留原始偏移/大小、父级来源和明确的已校验/未校验状态，不伪造校验结论。
 - 新增离线红队变异测试框架，记录每个变异样本的耗时、RSS、拒绝原因、归档输出边界和截断状态。
-- 全链路分析会在应用数据目录原子保存有界 `session_*.json` 清单，记录输入身份、请求参数、阶段摘要、证据图计数和错误，可通过 `/api/pipeline/sessions` 恢复查看。
+- 全链路分析会在应用数据目录原子保存有界 `session_*.json` 清单，记录输入身份、请求参数、阶段摘要、证据图计数和错误，可通过 `/api/pipeline/sessions` 恢复查看。`POST /api/pipeline/sessions/{id}/resume` 会重新校验输入身份，默认拒绝变更输入，显式允许后从完整 pipeline 受控重跑。
+- 新增 `takeapart/extensions.py` 只读扩展契约，并接入 `/api/extensions` 与内置 `file_identity`、`chip_hint`、`probe_recommendation`、`report_summary` 适配器。扩展只能通过显式允许根目录、有界输入读取和有界证据 sink 工作，不能拿到任意文件句柄、写路径或动态导入入口；扩展和服务集成 smoke 覆盖路径逃逸、缺失文件、敏感配置和输出预算。
+- `/api/tasks` 聚合静态分析、GDB、硬件探针、MCP、本地模型、pipeline 和扩展执行状态，记录有界状态、进度、错误和外部子系统稳定 ID。
+- ext4 只读提取支持 bigalloc extent 地址换算和受限 inline_data。加密 ext4 在没有密钥时逐文件安全跳过并报告原因，不伪造明文。
 
-## 下一步建议
+## 已落地能力与后续验证
 
 ### P0 软硬联动证据图
 
-当前版本已落地第一阶段。`takeapart/evidence_graph.py` 会从四层 pipeline 的链路 hop、finding location 和 RKFW/RKAF/FIT 分区索引生成有上限的节点/边图，回填稳定 `evidence_id`，并在 Markdown 报告中显示来源路径、地址、偏移、置信度和来源类型。它还提供两个已构建图之间的有界差异比较。`takeapart/reverse_core.py` 进一步把静态函数和 `func_rel` 结果整理成有界函数 dossier、调用边、外部 unknown 节点和可复核的入出度，并由 `/api/static/reverse` 与助手的 `reverse_graph` 复用。`takeapart/cfg_core.py`、`/api/static/cfg` 和助手的 `cfg` 已补上独立的指令 IR、基本块、控制流边、寄存器摘要、reaching-definition 数据流，以及明确标注的间接控制流候选。四层流水线现在会把 MMIO 函数继续接到 CFG 基本块和数据流证据。下一阶段继续把更多原理图网表细节和 Ghidra 函数索引纳入同一图。
+当前版本已落地第二阶段。`takeapart/evidence_graph.py` 会从四层 pipeline 的链路 hop、finding location、pinctrl/网表细节、Ghidra 函数索引和 RKFW/RKAF/FIT 分区索引生成有上限的节点/边图，回填稳定 `evidence_id`，并在 Markdown 报告中显示来源路径、地址、偏移、置信度和来源类型。它还提供两个已构建图之间的有界差异比较。`takeapart/reverse_core.py` 进一步把静态函数和 `func_rel` 结果整理成有界函数 dossier、调用边、外部 unknown 节点和可复核的入出度，并由 `/api/static/reverse` 与助手的 `reverse_graph` 复用。`takeapart/cfg_core.py`、`/api/static/cfg` 和助手的 `cfg` 已补上独立的指令 IR、基本块、控制流边、寄存器摘要、reaching-definition 数据流，以及明确标注的间接控制流候选。四层流水线现在会把 MMIO 函数继续接到 CFG 基本块和数据流证据。后续只扩展新的证据来源，不改变现有稳定 ID 和来源标记。
 
 给器件位号、网络、设备树节点、固件分区、函数地址、模型文件分配稳定的内部 ID。报告和助手工具统一返回 `evidence_id`、来源路径、偏移/地址和置信度。这样从板上 SWD 测试点跳到驱动函数时，用户可以复核每一跳，而不是只看到自然语言推断。算法边界和独立实现说明见[逆向核心设计](reverse_core.md)。
 
 ### P1 固件扫描分层视图
 
-继续保留全部命中，但界面默认按“顶层容器 → 分区 → 嵌套文件”折叠显示。对 RKFW/RKAF 的分区表、FIT 节点和 UBI 卷显示父子关系，并让每个提取结果带原始偏移、长度、校验状态和可继续扫描的入口。
+已保留全部有界命中，界面默认按“顶层容器 → 分区 → 嵌套文件”折叠显示。RKFW/RKAF 的分区表、FIT 节点和 UBI 卷显示父子关系，每个提取结果带原始偏移、长度、校验状态和可继续扫描的入口。超过预算的节点明确显示截断状态。
 
 ### P1 助手证据与权限
 
@@ -51,11 +57,11 @@
 
 ### P1 运行时可靠性
 
-将 API、助手、UI、发布清理 smoke 统一做成自包含任务。对 Ghidra、GDB、探针、MCP 和本地模型分别记录启动、异常退出、超时、回收和孤儿进程数量，作为 CI 的硬门槛。
+已通过 `lifecycle.TaskRegistry`、`/api/tasks` 和前端任务状态条统一记录静态分析、GDB、探针、MCP、本地模型、pipeline 和扩展的状态、进度、错误与有界生命周期信息。CI 现在覆盖任务状态、provider 边界和探针建议回归；真实工具的启动和回收仍需对应环境验证。
 
 ### P2 扩展接口
 
-把文件系统、芯片数据库、探针推荐和报告导出拆成稳定的只读插件接口。插件只能声明输入类型、资源预算和输出证据，不能绕过路径校验、审批和本地服务边界。
+第一版稳定只读契约已经落地在 `takeapart/extensions.py`。文件身份、芯片提示、探针推荐和报告摘要适配器已经通过 `/api/extensions` 提供，新增适配器仍需在进程内注册 `ExtensionSpec` 与只读 runner。插件只能声明输入类型、资源预算和输出证据，输入必须位于显式允许根目录，不能绕过路径校验、审批和本地服务边界。接口不开放从网络或配置动态加载 Python 代码。
 
 ## 仍需实机验证的范围
 

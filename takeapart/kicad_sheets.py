@@ -62,9 +62,7 @@ def _bus_graph(root, page):
     return attach
 
 
-def _scope(root, page, children, index, warnings):
-    aliases = {_str(a): [v for v in _one(a, "members")[1:] if isinstance(v, str)]
-               for a in _children(root, "bus_alias")}
+def _scope(root, page, children, index, warnings, aliases):
     attach = _bus_graph(root, page)
     bus_names = {}
     labels = page["netlabels"]
@@ -141,11 +139,20 @@ def collect(root, path, size):
     legacy = {p[1]: p for p in _children(_one(root, "symbol_instances"), "path")
               if len(p) > 1 and isinstance(p[1], str)}
     buses = 0
+    pending, aliases, conflicts = [], {}, set()
 
     def visit(node, source, name, instance, stack):
         nonlocal size, buses
         if len(stack) >= 16 or len(pages) >= 96:
             raise ValueError("层次原理图超过 16 层或 96 页")
+        for a in _children(node, "bus_alias"):
+            key = _str(a)
+            signals = [v for v in _one(a, "members")[1:] if isinstance(v, str)]
+            if key in aliases and aliases[key] != signals:
+                if key not in conflicts:
+                    warnings.append("总线别名定义冲突：" + key)
+                conflicts.add(key)
+            aliases[key] = signals
         page, notes = _page(node, name, instance, legacy)
         warnings.extend(notes)
         pages.append(page)
@@ -179,10 +186,16 @@ def collect(root, path, size):
             title = "%02d · %s" % (len(pages)+1, title)
             child = visit(sub, target, title, instance + "/" + _val(sym, "uuid"), stack+(source,))
             children.append((sym, child))
-        buses += _scope(node, page, children, index, warnings)
+        # Keep just the bus geometry until all sibling aliases are known.
+        geometry = [v for v in node if isinstance(v, list) and v and v[0] in ("bus", "bus_entry")]
+        pending.append((geometry, page, children, index))
         return page
 
     visit(root, path.resolve(), path.name, "/" + _val(root, "uuid"), ())
+    for key in conflicts:
+        aliases.pop(key, None)
+    for args in pending:
+        buses += _scope(*args, warnings, aliases)
     if len(pages) > 1:
         # Disable the flat Altium fallback that merges local names across sheets.
         pages[0]["sheet_symbols"] = [dict(entries=[])]

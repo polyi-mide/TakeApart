@@ -22,25 +22,31 @@ This roadmap follows the real reverse-engineering workflow. The priorities are a
 - Evidence graph nodes and edges now use the fixed provenance vocabulary `observed`, `provider`, `inferred` and `unknown`. A bounded graph-diff helper reports additions, removals, field changes, summary counts and truncation without reading source files.
 - The native CFG only emits a low-confidence `candidate` for a clearly observed register-immediate write followed by an indirect call or jump. Unresolved targets remain `unknown`, so a guess cannot become a hard edge.
 - Read-only firmware, hardware, model, decompilation and CFG assistant tools now carry bounded `evidence_refs` with `evidence_id`, source, address/offset, confidence, provenance and an explicit unknown reason.
+- Remote OpenAI-compatible assistant requests use structured tool summaries and `evidence_refs` by default. Absolute local paths, raw strings and decompiler text stay local unless the settings dialog records a second confirmation. Local Ollama and LM Studio endpoints may keep full context.
 - The resource endpoint now reports current/peak working set, cumulative CPU time, a bounded child-process count with truncation status, tracked-process state, the last cleanup result and only verifiable stale tracked entries, avoiding guesses about orphan processes.
+- Windows launchers install a `KILL_ON_JOB_CLOSE` Job Object, so Ghidra, GDB, model runners and MCP children are reclaimed with the parent process. Deployments can set `TAKEAPART_JOB_MEMORY_LIMIT_MB` to a 256–65536 MiB process-group hard cap. Invalid values fall back to no cap.
 - Pipeline inputs now carry bounded content identities. Small files use full SHA-256, large files use an explicitly marked first/last sample, and directories use a bounded manifest. Evidence graphs retain legacy IDs for compatibility.
+- `/api/static/cfg` uses the same content identity. If the target path is unavailable it falls back to a clearly marked `partial` byte-window digest, so absolute paths do not become CFG evidence IDs.
 - `/api/pipeline/diff` and `version_diff.py` compare board pins, device-tree peripherals, firmware partitions/MMIO/CFG, models and the rootfs binary index, while also including the evidence-graph diff.
 - The evidence graph UI filters by keyword, layer, provenance and minimum confidence. It shows 16 nodes per layer by default, expands to at most 64, clearly reports server-side truncation, lets users inspect full evidence chains from nodes and edges, and limits graph zoom to 50%–200%.
 - Firmware scan results use a bounded collapsible tree for top-level containers, partitions and nested files. Original offsets and sizes, parent provenance and explicit verified/unverified status are retained without inventing checksum results.
 - The offline red-team mutation harness records elapsed time, RSS, rejection reasons, archive output boundaries and truncation for each synthetic mutation.
-- Full-chain runs atomically save bounded `session_*.json` manifests in application data with input identities, replay parameters, stage summaries, evidence-graph counts and errors. They are listed and loaded through `/api/pipeline/sessions`.
+- Full-chain runs atomically save bounded `session_*.json` manifests in application data with input identities, replay parameters, stage summaries, evidence-graph counts and errors. They are listed and loaded through `/api/pipeline/sessions`; `POST /api/pipeline/sessions/{id}/resume` revalidates input identities and performs a controlled full-pipeline rerun, requiring explicit approval when inputs changed.
+- `takeapart/extensions.py` provides a read-only extension contract and is exposed through `/api/extensions` with built-in `file_identity`, `chip_hint`, `probe_recommendation` and `report_summary` adapters. An extension receives only a file below an explicit allowed root, bounded reads and a bounded evidence sink. It gets no arbitrary file handle, write path or dynamic import entry. Extension integration smoke covers traversal, missing files, sensitive configuration paths and output budgets.
+- `/api/tasks` aggregates bounded lifecycle state for static analysis, GDB, hardware probes, MCP, the local model, the full pipeline and extensions, with stable IDs for external subsystems.
+- Read-only ext4 extraction handles bigalloc extent address conversion and bounded inline_data. Encrypted ext4 files are skipped with an explicit reason when no key is supplied, rather than emitting fabricated plaintext.
 
-## Next priorities
+## Implemented locally and validation limits
 
 ### P0 Hardware-to-software evidence graph
 
-The first stage is implemented in `takeapart/evidence_graph.py`. Pipeline hops, finding locations and RKFW/RKAF/FIT partition indexes receive bounded graph nodes and edges with stable `evidence_id` values, source paths, addresses, offsets, confidence and provenance. A bounded helper also compares two already-built graphs. `takeapart/reverse_core.py` additionally turns static function and `func_rel` records into bounded function dossiers, call edges, explicit external unknown nodes and reviewable fan-in/fan-out data. The `/api/static/reverse` route and the assistant `reverse_graph` tool reuse that result. `takeapart/cfg_core.py`, `/api/static/cfg` and the assistant `cfg` tool add independent instruction IR, basic blocks, control-flow edges, register summaries, reaching-definition data flow and explicitly labelled indirect-control-flow candidates. The four-layer pipeline now connects MMIO functions to CFG blocks and data-flow evidence. The next stage should add more schematic netlist detail and Ghidra function indexes to the same graph.
+The second stage is implemented in `takeapart/evidence_graph.py`. Pipeline hops, finding locations, pinctrl/netlist details, Ghidra function indexes and RKFW/RKAF/FIT partition indexes receive bounded graph nodes and edges with stable `evidence_id` values, source paths, addresses, offsets, confidence and provenance. A bounded helper also compares two already-built graphs. `takeapart/reverse_core.py` additionally turns static function and `func_rel` records into bounded function dossiers, call edges, explicit external unknown nodes and reviewable fan-in/fan-out data. The `/api/static/reverse` route and the assistant `reverse_graph` tool reuse that result. `takeapart/cfg_core.py`, `/api/static/cfg` and the assistant `cfg` tool add independent instruction IR, basic blocks, control-flow edges, register summaries, reaching-definition data flow and explicitly labelled indirect-control-flow candidates. The four-layer pipeline now connects MMIO functions to CFG blocks and data-flow evidence. Future work may add more evidence providers without changing stable IDs or provenance labels.
 
 Each step from a designator or SWD test point to a network, device-tree node, firmware partition and function address should remain independently reviewable. See the [reverse core design](reverse_core.en.md) for algorithm boundaries and implementation provenance.
 
 ### P1 Layered firmware view
 
-Keep every hit, while presenting top-level containers, partitions and nested files as a collapsible hierarchy. RKFW/RKAF partitions, FIT nodes and UBI volumes should expose parent offsets, lengths, checksum state and the next scan entry point.
+Every bounded hit is retained while top-level containers, partitions and nested files are presented as a collapsible hierarchy. RKFW/RKAF partitions, FIT nodes and UBI volumes expose parent offsets, lengths, checksum state and the next scan entry point. Nodes beyond the budget show an explicit truncation state.
 
 ### P1 Assistant evidence and permissions
 
@@ -48,11 +54,11 @@ Assistant answers should continue to include paths, designators, device-tree nod
 
 ### P1 Runtime reliability
 
-Keep API, assistant, UI and release-cleanup smoke tests self-contained. Track startup, failure, timeout, cleanup and orphan-process counts for Ghidra, GDB, probes, MCP and the local model as CI gates.
+`lifecycle.TaskRegistry`, `/api/tasks` and the frontend task status chip now provide bounded state, progress and error records for static analysis, GDB, probes, MCP, the local model, the pipeline and extensions. CI covers task state, provider boundaries and probe recommendations. Real-tool startup and cleanup still require the corresponding environment.
 
 ### P2 Extension interfaces
 
-Expose stable read-only interfaces for filesystem analysis, chip databases, probe recommendations and report exporters. Plugins should declare input types, resource budgets and evidence outputs without bypassing path checks, approval or local-service boundaries.
+The first stable read-only contract is in `takeapart/extensions.py`. File identity, chip hints, probe recommendations and report summaries are available through `/api/extensions`, and future adapters may register an `ExtensionSpec` with an in-process read-only runner. Inputs must stay below explicit allowed roots, and plugins can declare only input types, resource budgets and evidence output. The interface does not load Python code dynamically from the network or configuration.
 
 ## Still requiring real hardware or external validation
 

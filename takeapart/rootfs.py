@@ -21,6 +21,7 @@ import os
 import shutil
 import stat
 import struct
+import threading
 import time
 import zlib
 
@@ -35,10 +36,64 @@ MAX_IMAGE = 16 * 1024**3
 MAX_IMAGE_FILES = 100000
 MAX_ROOTFS_SECONDS = 60
 
+_RESERVATION_LOCK = threading.RLock()
+_INFLIGHT_RESERVATIONS = {}
+
+
+def _reservation_key(folder):
+    try:
+        return str(Path(folder).resolve()).casefold()
+    except (OSError, TypeError, ValueError):
+        return str(folder or "").casefold()
+
+
+def _reserve_disk(folder, amount):
+    """Atomically reserve an in-flight extraction write against free space."""
+    try:
+        amount = max(0, int(amount))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not amount:
+        return True
+    try:
+        free = max(0, int(shutil.disk_usage(folder).free) - 1024**3)
+    except (OSError, ValueError, TypeError):
+        return False
+    key = _reservation_key(folder)
+    with _RESERVATION_LOCK:
+        current = _INFLIGHT_RESERVATIONS.get(key, 0)
+        available = max(0, min(MAX_IMAGE, free) - current)
+        if amount > available:
+            return False
+        _INFLIGHT_RESERVATIONS[key] = current + amount
+    return True
+
+
+def _release_disk(folder, amount):
+    try:
+        amount = max(0, int(amount))
+    except (TypeError, ValueError, OverflowError):
+        return
+    if not amount:
+        return
+    key = _reservation_key(folder)
+    with _RESERVATION_LOCK:
+        current = _INFLIGHT_RESERVATIONS.get(key, 0) - amount
+        if current > 0:
+            _INFLIGHT_RESERVATIONS[key] = current
+        else:
+            _INFLIGHT_RESERVATIONS.pop(key, None)
+
 
 def image_budget(folder):
     # Keep 1 GiB available for the OS and file system overhead.
-    return max(0, min(MAX_IMAGE, shutil.disk_usage(folder).free - 1024**3))
+    try:
+        free = max(0, int(shutil.disk_usage(folder).free) - 1024**3)
+    except (OSError, ValueError, TypeError):
+        return 0
+    with _RESERVATION_LOCK:
+        reserved = _INFLIGHT_RESERVATIONS.get(_reservation_key(folder), 0)
+    return max(0, min(MAX_IMAGE, free) - reserved)
 
 
 MAX_DEPTH = 40
@@ -618,19 +673,43 @@ class CramFS:
             raise RootfsError("cramfs 块指针表越界")
         ptrs = struct.unpack_from("<%dI" % nblocks, self.d, start)
         out = bytearray()
+        # Normal pointers are exclusive byte ends. Only DIRECT_PTR uses
+        # word-addressed starts, with a u16 length for compressed blocks.
+        cursor = start + nblocks * 4
+        limit = min(self.size, len(self.d))
         for ptr in ptrs:
-            addr = (ptr & 0x3FFFFFFF) << 2
+            addr = ptr & 0x3FFFFFFF
             want = min(CRAMFS_PAGE, size - len(out))
-            if addr <= 0 or addr >= len(self.d):
-                raise RootfsError("cramfs 数据块偏移越界")
-            chunk = memoryview(self.d)[addr:]
-            if ptr & (CRAMFS_UNCOMPRESSED | CRAMFS_DIRECT_PTR):
-                data = bytes(chunk[:want])
+            plain = ptr & CRAMFS_UNCOMPRESSED
+            if ptr & CRAMFS_DIRECT_PTR:
+                cursor = addr << 2
+                if not cursor or cursor + 2 > limit:
+                    raise RootfsError("cramfs 直接块越界")
+                if plain:
+                    end = cursor + want
+                else:
+                    length = struct.unpack_from("<H", self.d, cursor)[0]
+                    cursor += 2
+                    end = cursor + length
             else:
-                data = _zlib_bounded(chunk, want)
-            if len(data) < want:
-                raise RootfsError("cramfs 数据块不完整")
-            out += data[:want]
+                end = addr
+            if not cursor <= end <= limit or end - cursor > 2 * CRAMFS_PAGE:
+                raise RootfsError("cramfs 数据块偏移越界")
+            data = self.d[cursor:end]
+            cursor = end
+            if not data and self.flags & 0x100 and not ptr & CRAMFS_DIRECT_PTR:
+                data = bytes(want)
+            elif not plain:
+                try:
+                    stream = zlib.decompressobj()
+                    data = stream.decompress(data, want + 1)
+                except zlib.error as exc:
+                    raise RootfsError("cramfs 压缩块损坏") from exc
+                if not stream.eof or stream.unused_data:
+                    raise RootfsError("cramfs 压缩块长度错误")
+            if len(data) != want:
+                raise RootfsError("cramfs 数据块长度错误")
+            out += data
         return bytes(out[:size])
 
 
@@ -642,6 +721,8 @@ EXT4_FEATURE_INCOMPAT_EXTENTS = 0x0040
 EXT4_FEATURE_INCOMPAT_64BIT = 0x0080
 EXT4_FEATURE_RO_COMPAT_BIGALLOC = 0x0200
 EXT4_EXTENT_MAGIC = 0xF30A
+EXT4_XATTR_MAGIC = 0xEA020000
+EXT4_XATTR_INDEX_SYSTEM = 7
 
 
 class ExtFS:
@@ -664,6 +745,7 @@ class ExtFS:
         self.feature_compat = struct.unpack_from("<I", sb, 92)[0]
         self.feature_incompat = struct.unpack_from("<I", sb, 96)[0]
         self.feature_ro_compat = struct.unpack_from("<I", sb, 100)[0]
+        self.log_cluster_size = struct.unpack_from("<I", sb, 28)[0]
         desc_size = struct.unpack_from("<H", sb, 254)[0]
         if self.magic != 0xEF53:
             raise RootfsError("不是 ext2/3/4 镜像（magic 不匹配）")
@@ -682,8 +764,25 @@ class ExtFS:
             raise RootfsError("ext 组描述符过大")
         self.filetype = bool(self.feature_incompat & EXT4_FEATURE_INCOMPAT_FILETYPE)
         self.has_extents = bool(self.feature_incompat & EXT4_FEATURE_INCOMPAT_EXTENTS)
-        if self.feature_ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC:
-            raise UnsupportedRootfs("ext4 bigalloc 暂不支持")
+        self.bigalloc = bool(self.feature_ro_compat & EXT4_FEATURE_RO_COMPAT_BIGALLOC)
+        if self.bigalloc:
+            # In bigalloc images extent logical/physical values are clusters,
+            # while inode file offsets remain expressed in filesystem blocks.
+            # Keep the ratio bounded so malformed images cannot make the
+            # address conversion or sparse reads unbounded.
+            if self.log_cluster_size < self.log_block_size or self.log_cluster_size > 20:
+                raise RootfsError("ext4 cluster size 异常")
+            self.cluster_size = 1 << self.log_cluster_size
+            if self.cluster_size < self.block_size or self.cluster_size > (1 << 20):
+                raise RootfsError("ext4 cluster size 超出安全范围")
+            self.cluster_ratio = self.cluster_size // self.block_size
+            if self.cluster_ratio <= 0 or self.cluster_ratio > 1024:
+                raise RootfsError("ext4 cluster/block 比例异常")
+            if not self.has_extents:
+                raise UnsupportedRootfs("ext4 bigalloc 需要 extents 特性")
+        else:
+            self.cluster_size = self.block_size
+            self.cluster_ratio = 1
         self.gdt_offset = (self.first_data_block + 1) * self.block_size
         self.ptr_per_block = self.block_size // 4
         self._extent_cache = {}
@@ -792,12 +891,25 @@ class ExtFS:
     def _block_at(self, ino, lbn):
         if ino["flags"] & EXT4_EXTENTS_FL:
             runs = self._extents(ino)
-            idx = bisect.bisect_right(runs, (lbn, 1 << 48)) - 1
+            # Extent logical and physical coordinates use clusters when
+            # bigalloc is enabled.  Convert the file block to its containing
+            # cluster, then retain the intra-cluster block offset.
+            if self.bigalloc:
+                cluster, within = divmod(lbn, self.cluster_ratio)
+            else:
+                cluster, within = lbn, 0
+            idx = bisect.bisect_right(runs, (cluster, 1 << 48)) - 1
             if idx >= 0:
                 start, phys, length, unwritten = runs[idx]
-                if start <= lbn < start + length:
-                    return 0 if unwritten else phys + (lbn - start)
+                if start <= cluster < start + length:
+                    if unwritten:
+                        return 0
+                    if self.bigalloc:
+                        return phys * self.cluster_ratio + (cluster - start) * self.cluster_ratio + within
+                    return phys + (lbn - start)
             return 0
+        if self.bigalloc:
+            raise UnsupportedRootfs("ext4 bigalloc 非 extents 文件不支持")
         b = ino["block"]
         per = self.ptr_per_block
         if lbn < 12:
@@ -828,9 +940,7 @@ class ExtFS:
         if ino["flags"] & EXT4_ENCRYPT_FL:
             raise UnsupportedRootfs("ext4 加密文件暂不支持")
         if ino["flags"] & EXT4_INLINE_DATA_FL:
-            if ino["kind"] == "file" and size <= 60:
-                return bytes(ino["raw"][40:40 + size])
-            raise UnsupportedRootfs("ext4 inline_data 暂不支持（%d 字节）" % size)
+            return self._inline_data(ino)
         bs = self.block_size
         nblocks = (size + bs - 1) // bs
         out = bytearray()
@@ -846,6 +956,61 @@ class ExtFS:
                 raise RootfsError("ext 数据块不完整")
             out += data
         return bytes(out[:size])
+
+    def _inline_data(self, ino):
+        """Read ext4 inline data from i_block and the in-inode xattr area.
+
+        The first 60 bytes live in i_block.  Larger inline files append the
+        remainder in the in-inode ``system.data`` xattr.  We parse only that
+        bounded, local xattr form and reject malformed/ external-value entries
+        instead of guessing offsets.
+        """
+        size = ino["size"]
+        raw = ino.get("raw", b"")
+        if size <= 60:
+            if ino.get("kind") not in ("file", "dir", "symlink"):
+                raise UnsupportedRootfs("ext4 inline_data 类型不支持")
+            return bytes(raw[40:40 + size])
+        if len(raw) < 130:
+            raise UnsupportedRootfs("ext4 inline_data inode 扩展区不完整")
+        extra = struct.unpack_from("<H", raw, 128)[0]
+        xoff = 128 + extra
+        if xoff < 128 or xoff + 32 > len(raw):
+            raise UnsupportedRootfs("ext4 inline_data xattr 偏移异常")
+        if struct.unpack_from("<I", raw, xoff)[0] != EXT4_XATTR_MAGIC:
+            raise UnsupportedRootfs("ext4 inline_data 缺少 xattr 头")
+        pos = xoff + 32
+        head = bytes(raw[40:100])
+        tail = None
+        end = len(raw)
+        while pos + 16 <= end:
+            name_len = raw[pos]
+            name_index = raw[pos + 1]
+            value_offs = struct.unpack_from("<H", raw, pos + 2)[0]
+            value_inum = struct.unpack_from("<I", raw, pos + 4)[0]
+            value_size = struct.unpack_from("<I", raw, pos + 8)[0]
+            entry_size = (16 + name_len + 3) & ~3
+            if name_len == 0:
+                break
+            if name_len > 255 or pos + entry_size > end:
+                raise UnsupportedRootfs("ext4 inline_data xattr 条目异常")
+            name_start = pos + 16
+            name = bytes(raw[name_start:name_start + name_len])
+            if (name_index == EXT4_XATTR_INDEX_SYSTEM and name == b"data"):
+                if value_inum:
+                    raise UnsupportedRootfs("ext4 inline_data 外部 xattr 值不支持")
+                value_start = xoff + value_offs
+                if value_start < xoff or value_size > end - value_start:
+                    raise UnsupportedRootfs("ext4 inline_data xattr 值越界")
+                tail = bytes(raw[value_start:value_start + value_size])
+                break
+            pos += entry_size
+        if tail is None:
+            raise UnsupportedRootfs("ext4 inline_data 缺少 system.data")
+        data = head + tail
+        if len(data) < size:
+            raise UnsupportedRootfs("ext4 inline_data 数据不完整")
+        return data[:size]
 
     def file_chunks(self, ino):
         if ino["flags"] & (EXT4_ENCRYPT_FL | EXT4_INLINE_DATA_FL):
@@ -1200,20 +1365,23 @@ class _SafeWriter:
         writer.max_bytes = image_budget(writer.root)
         return writer
 
-    def stream_file(self, parent, name, chunks, size, meta):
+    def stream_file(self, parent, name, chunks, size, meta, max_file=MAX_FILE):
         self.check_deadline()
-        if size < 0 or size > MAX_FILE:
-            raise UnsupportedRootfs("单文件超过 %d MB" % (MAX_FILE // (1024 * 1024)))
+        max_file = int(max_file)
+        if size < 0 or size > max_file:
+            raise UnsupportedRootfs("单文件超过 %d MB" % (max_file // (1024 * 1024)))
         self._check_entries()
         if size > self.max_bytes - self.size:
             raise RuntimeError("文件数或解包总量超限，或可用磁盘空间不足")
         rel = self._rel(parent, name)
         if not rel:
-            return
+            return ""
         path = self._safe_path(rel)
+        if not _reserve_disk(self.root, size):
+            raise RuntimeError("并发解包的磁盘 reservation 不足")
         written = 0
-        with path.open("xb") as out:
-            try:
+        try:
+            with path.open("xb") as out:
                 for chunk in chunks:
                     self.check_deadline()
                     chunk_len = len(chunk)
@@ -1221,15 +1389,19 @@ class _SafeWriter:
                         raise RootfsError("文件数据超出声明长度")
                     out.write(chunk)
                     written += chunk_len
+                    if written > size:
+                        raise RootfsError("文件数据超出声明长度")
                 if written != size:
                     raise RootfsError("文件数据截断")
-            except Exception:
-                out.close()
-                path.unlink(missing_ok=True)
-                raise
+        except Exception:
+            path.unlink(missing_ok=True)
+            raise
+        finally:
+            _release_disk(self.root, size)
         self.size += size
         self.files += 1
         self._meta_files[rel] = dict(self._meta_of(meta), size=size)
+        return rel
 
     def file(self, parent, name, data, meta=None):
         self.check_deadline()
@@ -1348,7 +1520,139 @@ def unpack_squashfs(data, out_dir, base=0):
     return result
 
 
-SUPPORTED_KINDS = {"jffs2", "ubifs", "squashfs", "cramfs", "ext", "fat"}
+SUPPORTED_KINDS = {"jffs2", "ubifs", "squashfs", "cramfs", "romfs", "ext", "fat"}
+
+
+class RomFS:
+    """Linux ROMFS (-rom1fs-) read-only parser."""
+
+    def __init__(self, data):
+        self.d = data
+        if len(data) < 32 or data[:8] != b"-rom1fs-":
+            raise RootfsError("romfs 头部无效")
+        self.size, self.checksum = struct.unpack_from(">II", data, 8)
+        if self.size < 32 or self.size > len(data):
+            raise RootfsError("romfs 镜像大小越界")
+        check_len = min(512, self.size)
+        if check_len % 4 or sum(struct.unpack_from(">%dI" % (check_len // 4), data, 0)) % (1 << 32) != 0:
+            raise RootfsError("romfs 头部校验和错误")
+        vol_end = data.find(b"\x00", 16, min(self.size, 16 + 512))
+        if vol_end < 0:
+            raise RootfsError("romfs 卷名未终止")
+        self.volume = bytes(data[16:vol_end]).decode("utf-8", "replace")
+        self.root = (vol_end + 16) & ~15
+        if self.root > self.size:
+            raise RootfsError("romfs 根目录偏移越界")
+
+    def read_entry(self, pos):
+        if pos < 16 or pos + 16 > self.size or (pos & 15):
+            raise RootfsError("romfs 节点偏移无效")
+        nxt_raw, spec, size, _csum = struct.unpack_from(">IIII", self.d, pos)
+        name_end = self.d.find(b"\x00", pos + 16, min(self.size, pos + 16 + 512))
+        if name_end < 0:
+            raise RootfsError("romfs 文件名未终止")
+        data_start = (name_end + 16) & ~15
+        if data_start > self.size:
+            raise RootfsError("romfs 节点头越界")
+        words = (data_start - pos) // 4
+        if sum(struct.unpack_from(">%dI" % words, self.d, pos)) % (1 << 32) != 0:
+            raise RootfsError("romfs 节点校验和错误")
+        name = bytes(self.d[pos + 16:name_end]).decode("utf-8", "replace")
+        ftype = nxt_raw & 7
+        executable = bool(nxt_raw & 8)
+        mode_map = {
+            1: 0o040755,
+            2: 0o100755 if executable else 0o100644,
+            3: 0o120777,
+        }
+        return {
+            "offset": pos,
+            "next": nxt_raw & ~15,
+            "ftype": ftype,
+            "spec": spec,
+            "size": size,
+            "name": name,
+            "data_start": data_start,
+            "mode": mode_map.get(ftype, 0o100644),
+        }
+
+    def read_data(self, ent):
+        size = ent["size"]
+        if size == 0:
+            return b""
+        if size > MAX_FILE:
+            raise UnsupportedRootfs("单文件超过 %d MB" % (MAX_FILE // (1024 * 1024)))
+        start = ent["data_start"]
+        if start + size > self.size:
+            raise RootfsError("romfs 文件数据越界")
+        return bytes(self.d[start:start + size])
+
+
+def unpack_romfs(data, out_dir):
+    fs = RomFS(data)
+    writer = _SafeWriter(out_dir)
+    seen_dirs = set()
+    stack = [(fs.root, "", 0)]
+    while stack:
+        writer.check_deadline()
+        first_pos, parent, depth = stack.pop()
+        if not first_pos or first_pos in seen_dirs or depth > MAX_DEPTH:
+            continue
+        seen_dirs.add(first_pos)
+        pos = first_pos
+        visited = set()
+        while pos:
+            writer.check_deadline()
+            if pos in visited:
+                writer.note("romfs 目录链表存在循环，已中断")
+                break
+            visited.add(pos)
+            ent = fs.read_entry(pos)
+            pos = ent["next"]
+            name = ent["name"]
+            if name in ("", ".", ".."):
+                continue
+            ftype = ent["ftype"]
+            if ftype == 0:
+                # Hard link: follow spec once to regular file target.
+                try:
+                    target = fs.read_entry(ent["spec"])
+                except RootfsError as exc:
+                    writer.skipped += 1
+                    writer.note("%s：%s" % (name, exc))
+                    continue
+                if target["ftype"] == 2:
+                    try:
+                        writer.file(parent, name, fs.read_data(target), meta=target)
+                    except (RootfsError, UnsupportedRootfs) as exc:
+                        writer.skipped += 1
+                        writer.note("%s：%s" % (name, exc))
+                else:
+                    writer.skipped += 1
+            elif ftype == 1:
+                child = writer.mkdir(parent, name, meta=ent)
+                if child and ent["spec"] and ent["spec"] not in seen_dirs:
+                    stack.append((ent["spec"], child, depth + 1))
+            elif ftype == 2:
+                try:
+                    writer.file(parent, name, fs.read_data(ent), meta=ent)
+                except (RootfsError, UnsupportedRootfs) as exc:
+                    writer.skipped += 1
+                    writer.note("%s：%s" % (name, exc))
+            elif ftype == 3:
+                try:
+                    if ent["size"] > 4096:
+                        raise UnsupportedRootfs("符号链接超过 4 KB")
+                    target = fs.read_data(ent).decode("utf-8", "replace")
+                    writer.symlink(parent, name, target, meta=ent)
+                except (RootfsError, UnsupportedRootfs) as exc:
+                    writer.skipped += 1
+                    writer.note("%s：%s" % (name, exc))
+            else:
+                writer.skipped += 1
+    result = writer.finish("romfs")
+    result.update({"kind": "romfs", "volume": fs.volume, "image_size": fs.size})
+    return result
 
 
 def unpack_fat(data, out_dir):
@@ -1515,6 +1819,8 @@ def unpack(data, kind, out_dir, base=0, *, fscrypt_key=None):
         return unpack_squashfs(data, out_dir, base=base)
     if kind == "cramfs":
         return unpack_cramfs(data, out_dir)
+    if kind == "romfs":
+        return unpack_romfs(data, out_dir)
     if kind == "ext":
         return unpack_ext(data, out_dir)
     if kind == "fat":

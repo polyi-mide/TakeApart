@@ -20,6 +20,16 @@ from takeapart.static_engine import StaticEngine
 
 
 class WorkerTests(unittest.TestCase):
+    def test_configured_job_memory_limit_is_bounded(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(lifecycle.configured_job_memory_limit(), 0)
+        with patch.dict(os.environ, {"TAKEAPART_JOB_MEMORY_LIMIT_MB": "512"}, clear=True):
+            self.assertEqual(lifecycle.configured_job_memory_limit(), 512 * 1024 * 1024)
+        for value in ("bad", "0", "255", "65537", "-1", "1e3"):
+            with self.subTest(value=value), patch.dict(
+                    os.environ, {"TAKEAPART_JOB_MEMORY_LIMIT_MB": value}, clear=True):
+                self.assertEqual(lifecycle.configured_job_memory_limit(), 0)
+
     def test_stale_temp_cleanup_accepts_underscore_random_suffix(self):
         # tempfile's random-name alphabet includes ``_``.  This filename shape
         # used to evade the cleanup regex and survive a force-killed session.
@@ -30,6 +40,21 @@ class WorkerTests(unittest.TestCase):
                     patch("takeapart.lifecycle.is_pid_alive", return_value=False):
                 lifecycle.cleanup_stale_temp()
             self.assertFalse(stale.exists())
+
+    def test_cleanup_only_dead_aliases(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+                runtime_paths, "runtime_dir", return_value=Path(folder)):
+            target = Path(folder) / ".临时"
+            target.mkdir()
+            ordinary = Path(folder) / ("dir-" + "a" * 24)
+            ordinary.mkdir()
+            alias = runtime_paths.directory_alias(target)
+            self.assertEqual(runtime_paths.cleanup_dead_aliases(), 0)
+            self.assertTrue(alias.samefile(target))
+            target.rmdir()
+            self.assertEqual(runtime_paths.cleanup_dead_aliases(), 1)
+            self.assertFalse(os.path.lexists(alias))
+            self.assertTrue(ordinary.is_dir())
 
     def test_progress_and_timeout(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -157,8 +182,10 @@ class WorkerTests(unittest.TestCase):
                 try:
                     self.assertTrue(runtime_paths.compatible(alias))
                     self.assertTrue(alias.samefile(root))
-                    engine = StaticEngine(Path(folder))
+                    engine = StaticEngine(root)
                     env = engine._env(ROOT)
+                    self.assertTrue(runtime_paths.compatible(env["TAKEAPART_DATA_DIR"]))
+                    self.assertTrue(Path(env["TAKEAPART_DATA_DIR"]).samefile(root))
                     self.assertNotEqual(env["APPDATA"], str(bad))
                     self.assertEqual(os.environ["APPDATA"], str(bad))
                     self.assertTrue(Path(env["APPDATA"]).is_dir())
@@ -170,6 +197,34 @@ class WorkerTests(unittest.TestCase):
 
 
 class DebuggerTests(unittest.TestCase):
+    def test_stripped_step_retries_only_missing_bounds(self):
+        for mode, expected in (("in", "-exec-step-instruction"), ("over", "-exec-next-instruction")):
+            session = gdb_engine.GdbSession()
+            session.stopped, session.exited = True, False
+            with patch.object(session, "_require"), patch.object(session, "send", side_effect=[
+                    RuntimeError("Cannot find bounds of current function"), {}]) as send:
+                self.assertTrue(session.step(mode)["instruction"])
+                self.assertEqual(send.call_args.args[0], expected)
+            session.stopped = True
+            with patch.object(session, "_require"), patch.object(session, "send", side_effect=RuntimeError("lost")) as send:
+                with self.assertRaisesRegex(RuntimeError, "lost"):
+                    session.step(mode)
+                self.assertEqual(send.call_count, 1)
+        # Explicit instruction stepping modes and stripped step-out guidance.
+        for mode, expected in (("stepi", "-exec-step-instruction"), ("nexti", "-exec-next-instruction")):
+            session = gdb_engine.GdbSession()
+            session.stopped, session.exited = True, False
+            with patch.object(session, "_require"), patch.object(session, "send", return_value={}) as send:
+                res = session.step(mode)
+                self.assertTrue(res["instruction"])
+                self.assertEqual(send.call_args.args[0], expected)
+        session = gdb_engine.GdbSession()
+        session.stopped, session.exited = True, False
+        with patch.object(session, "_require"), patch.object(
+                session, "send", side_effect=RuntimeError('"finish" not meaningful in the outermost frame.')):
+            with self.assertRaisesRegex(RuntimeError, "无法跳出函数"):
+                session.step("out")
+
     def test_clear_remote_and_keep_omitted_setting(self):
         from takeapart import server
         path = str(ROOT/"samples/keygenme.exe")
@@ -310,6 +365,61 @@ class DebuggerTests(unittest.TestCase):
                 session.stop_session()
             self.assertFalse(second.exists())
             self.assertTrue(all(f.exists() for f in files))
+
+    def test_hwmap_peer_retention_and_correlate_route(self):
+        from fastapi import HTTPException
+        from takeapart import server
+        dtsi_text = """
+        / {
+            soc {
+                usb: usb@40005c00 { reg = <0x40005c00 0x400>; status = "disabled"; };
+                can1: can@40006400 { reg = <0x40006400 0x400>; status = "okay"; };
+            };
+        };
+        """
+        svd_a = """<?xml version="1.0" encoding="utf-8"?>
+        <device><name>TEST_A</name><peripherals>
+          <peripheral><name>USB</name><baseAddress>0x40005C00</baseAddress></peripheral>
+          <peripheral><name>CAN</name><baseAddress>0x40006400</baseAddress></peripheral>
+        </peripherals></device>"""
+        svd_b = """<?xml version="1.0" encoding="utf-8"?>
+        <device><name>TEST_B</name><peripherals>
+          <peripheral><name>USB</name><baseAddress>0x40005C00</baseAddress></peripheral>
+        </peripherals></device>"""
+        with tempfile.TemporaryDirectory(prefix="ta_hwmap_corr_") as td:
+            p_dt = Path(td) / "chip.dtsi"
+            p_sa = Path(td) / "a.svd"
+            p_sb = Path(td) / "b.svd"
+            p_dt.write_text(dtsi_text, encoding="utf-8")
+            p_sa.write_text(svd_a, encoding="utf-8")
+            p_sb.write_text(svd_b, encoding="utf-8")
+            server.hwmap_close()
+            try:
+                # 1. Explicit read-only /api/hwmap/correlate does not mutate active state
+                r0 = server.hwmap_correlate(server.HwMapCorrelateReq(path_a=str(p_dt), path_b=str(p_sa)))
+                self.assertEqual(r0["matched"], 2)
+                self.assertFalse(server.hwmap_state()["open"])
+
+                # 2. Sequential load: dtsi -> svd_a -> svd_b retains dt_peer so second SVD still correlates
+                r1 = server.hwmap_load(server.HwMapLoadReq(path=str(p_dt), apply_static=False))
+                self.assertIsNone(r1["svd_dt"])
+                r2 = server.hwmap_load(server.HwMapLoadReq(path=str(p_sa), apply_static=False))
+                self.assertEqual(r2["svd_dt"]["matched"], 2)
+                r3 = server.hwmap_load(server.HwMapLoadReq(path=str(p_sb), apply_static=False))
+                self.assertEqual(r3["svd_dt"]["matched"], 1)
+                self.assertEqual(len(r3["svd_dt"]["unmatched_dt"]), 1)
+
+                # 3. Active-state /api/hwmap/correlate without paths uses retained peers
+                r4 = server.hwmap_correlate(server.HwMapCorrelateReq())
+                self.assertEqual(r4["matched"], 1)
+
+                # 4. Close clears both data and lightweight peers
+                server.hwmap_close()
+                with self.assertRaises(HTTPException) as ctx:
+                    server.hwmap_correlate(server.HwMapCorrelateReq())
+                self.assertEqual(ctx.exception.status_code, 400)
+            finally:
+                server.hwmap_close()
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import itertools
 import os
 import re
 import time
@@ -25,6 +26,7 @@ from . import svd_dtb
 from . import evidence_graph
 from . import cfg_core
 from . import fwcontainers
+from .safe_text import safe_text as _safe_text, safe_int as _safe_int_value
 
 MAX_AUTO_MODELS = 12
 MAX_ROOTFS_SCAN_FILES = 1500
@@ -41,6 +43,7 @@ MAX_CFG_BLOCKS = 128
 MAX_CFG_EDGES = 256
 MAX_CFG_DATAFLOW_LINKS = 256
 MAX_FIRMWARE_PARTITIONS = 32
+MAX_STATIC_FUNCTIONS = 256
 MAX_IDENTITY_FULL_BYTES = 64 * 1024 * 1024
 MAX_IDENTITY_SAMPLE_BYTES = 1024 * 1024
 MAX_IDENTITY_DIR_ENTRIES = 12000
@@ -67,7 +70,7 @@ _SOC_TOKENS = (
 
 
 def _fmt_bytes(n: int) -> str:
-    n = int(n or 0)
+    n = _safe_int_value(n, 0, minimum=0, maximum=(1 << 63) - 1) or 0
     if n >= 1024 ** 3:
         return f"{n / (1024 ** 3):.2f} GB"
     if n >= 1024 ** 2:
@@ -78,7 +81,7 @@ def _fmt_bytes(n: int) -> str:
 
 
 def _detect_soc_tag(texts: list[str]) -> str:
-    blob = " ".join(str(t or "") for t in texts).upper().replace("-", "")
+    blob = " ".join(_safe_text(t, 256) for t in texts).upper().replace("-", "")
     for tok in _SOC_TOKENS:
         if tok in blob:
             return "RK3588" if tok == "RK3588S" else tok
@@ -86,7 +89,7 @@ def _detect_soc_tag(texts: list[str]) -> str:
 
 
 def _file_uri(path_str: str) -> str:
-    s = str(path_str or "").strip()
+    s = _safe_text(path_str, 1024).strip()
     if not s:
         return "takeapart://workspace"
     return Path(s).name
@@ -101,7 +104,10 @@ def _source_identity(path):
     original path remains in the report for navigation.
     """
     try:
-        p = Path(str(path or "")).expanduser()
+        raw_path = _safe_text(path, 4096, strip=True)
+        if not raw_path:
+            return {}
+        p = Path(raw_path).expanduser()
         if p.is_file():
             size = int(p.stat().st_size)
             h = hashlib.sha256()
@@ -211,27 +217,147 @@ def _source_identity(path):
 
 
 def _cfg_address(value):
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if 0 <= value < (1 << 64) else None
-    text = str(value or "").strip()
+    value = _safe_int_value(value, None, minimum=0, maximum=(1 << 64) - 1)
+    if value is not None:
+        return value
+    text = _safe_text(value, 128).strip()
     if not text:
         return None
     try:
-        return int(text, 0 if text.lower().startswith("0x") else 10)
+        return _safe_int_value(text, None, minimum=0, maximum=(1 << 64) - 1)
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _bounded_text_list(value, cap):
+    """Return bounded scalar text rows without iterating hostile strings."""
+    if isinstance(value, (str, bytes, bytearray, dict)) or value is None:
+        return []
+    try:
+        rows = []
+        iterator = iter(value)
+        for _ in range(_safe_int_value(cap, 0, minimum=0, maximum=10000)):
+            try:
+                item = next(iterator)
+            except StopIteration:
+                break
+            except Exception:
+                break
+            text = _safe_text(item, 160).strip()
+            if text:
+                rows.append(text)
+        return rows
+    except Exception:
+        return []
+
+
+def _bounded_rows(value, cap):
+    """Iterate at most ``cap`` untrusted rows without materialising them."""
+    if isinstance(value, (str, bytes, bytearray, dict)) or value is None:
+        return iter(())
+    try:
+        limit = max(0, int(cap))
+        iterator = iter(value)
+    except Exception:
+        return iter(())
+
+    def safe_rows():
+        for _ in range(limit):
+            try:
+                yield next(iterator)
+            except StopIteration:
+                return
+            except Exception:
+                return
+
+    return safe_rows()
+
+
+def _bounded_mapping_items(value, cap):
+    """Iterate a provider mapping without materialising all entries first."""
+    if not isinstance(value, dict):
+        return iter(())
+    try:
+        iterator = iter(value.items())
+        limit = _safe_int_value(cap, 0, minimum=0, maximum=10000) or 0
+    except Exception:
+        return iter(())
+
+    def safe_items():
+        for _ in range(limit):
+            try:
+                yield next(iterator)
+            except (StopIteration, Exception):
+                return
+    return safe_items()
+
+
+def _firmware_partition_record(part):
+    """Normalize one container locator for report, graph and UI consumers.
+
+    Container parsers are deliberately allowed to return either the legacy
+    ``(name, offset, size)`` shape or a detailed mapping.  This boundary keeps
+    nested metadata small and JSON-safe so a malformed image cannot smuggle a
+    large object into every pipeline report.
+    """
+    part = part if type(part) is dict else {}
+
+    def bounded_int(value, default=0):
+        return _safe_int_value(value, default, minimum=0, maximum=(1 << 63) - 1)
+
+    def range_record(value):
+        if type(value) is not dict:
+            return {}
+        offset = bounded_int(value.get("offset"))
+        size = bounded_int(value.get("size"))
+        result = {"offset": offset, "size": size}
+        kind = _safe_text(value.get("kind"), 32)
+        if kind:
+            result["kind"] = kind
+        return result
+
+    parent = range_record(part.get("parent"))
+    source = range_record(part.get("source_range"))
+    next_scan = range_record(part.get("next_scan"))
+    checks = []
+    for check in _bounded_rows(part.get("validation"), 8):
+        if not isinstance(check, dict):
+            continue
+        algorithm = _safe_text(check.get("algorithm"), 32)
+        status = _safe_text(check.get("status"), 32)
+        if algorithm or status:
+            checks.append({"algorithm": algorithm, "status": status})
+    offset = bounded_int(part.get("offset"))
+    size = bounded_int(part.get("size"))
+    result = {
+        "name": _safe_text(part.get("name"), 160),
+        "offset": offset,
+        "size": size,
+        "format": _safe_text(part.get("format"), 32),
+        "parent": parent,
+        "source_range": source,
+        "validation_status": _safe_text(part.get("validation_status"), 32) or "not_provided",
+        "validation": checks,
+        "next_scan": next_scan,
+    }
+    # Flatten bounded ranges for the evidence graph's scalar-only node schema.
+    result.update({
+        "source_offset": source.get("offset", offset),
+        "source_size": source.get("size", size),
+        "next_scan_offset": next_scan.get("offset", offset),
+        "next_scan_size": next_scan.get("size", size),
+    })
+    return result
 
 
 def _cfg_arch(meta):
     """Map a Ghidra processor label to the independent CFG decoder family."""
     meta = meta if isinstance(meta, dict) else {}
-    proc = str(meta.get("proc") or "").strip()
+    proc = _safe_text(meta.get("proc"), 128).strip()
     low = proc.lower()
     try:
-        bits = int(meta.get("bits") or 0)
-    except (TypeError, ValueError, OverflowError):
+        bits = _safe_int_value(meta.get("bits"), 0, minimum=0, maximum=128)
+    except Exception:
         bits = 0
     if low in {"metapc", "x86", "x86-64", "x64", "amd64"}:
         return "x86-64" if bits >= 64 or low in {"x86-64", "x64", "amd64"} else "x86"
@@ -256,16 +382,16 @@ def _collect_cfg_anchors(static_engine, static_meta, static_mmio):
         return []
     if not hasattr(static_engine, "call") or getattr(static_engine, "busy", lambda: True)():
         return []
-    source = str(static_meta.get("path") or "")[:1024]
+    source = _safe_text(static_meta.get("path"), 1024)
     arch = _cfg_arch(static_meta)
     rows = []
     seen = set()
-    for item in ((static_mmio or {}).get("items") or [])[:120]:
+    for item in _bounded_rows((static_mmio or {}).get("items"), 120):
         if not isinstance(item, dict):
             continue
-        register = str(item.get("register") or "MMIO")[:120]
-        mmio_hex = str(item.get("mmio_hex") or "")[:64]
-        for fn in (item.get("functions") or [])[:8]:
+        register = _safe_text(item.get("register"), 120) or "MMIO"
+        mmio_hex = _safe_text(item.get("mmio_hex"), 64)
+        for fn in _bounded_rows(item.get("functions"), 8):
             if not isinstance(fn, dict):
                 continue
             ea = _cfg_address(fn.get("ea"))
@@ -290,41 +416,43 @@ def _collect_cfg_anchors(static_engine, static_meta, static_mmio):
                 max_bytes=MAX_CFG_BYTES, max_instructions=MAX_CFG_INSTRUCTIONS,
                 max_blocks=MAX_CFG_BLOCKS, max_edges=MAX_CFG_EDGES,
             )
+            dataflow = graph.get("dataflow") if isinstance(graph.get("dataflow"), dict) else {}
             rows.append({
                 "register": register,
                 "mmio_hex": mmio_hex,
-                "function_name": str(fn.get("name") or "subroutine")[:160],
+                "function_name": _safe_text(fn.get("name"), 160) or "subroutine",
                 "function_ea": ea,
                 "decoder_available": bool(graph.get("decoder_available")),
-                "reason": str(graph.get("reason") or "")[:240],
+                "reason": _safe_text(graph.get("reason"), 240),
                 "truncated": bool(graph.get("truncated")),
                 "stats": dict(graph.get("stats") or {}),
                 "blocks": [
                     {
-                        "evidence_id": str(block.get("evidence_id") or "")[:80],
+                        "evidence_id": _safe_text(block.get("evidence_id"), 80),
                         "start": block.get("start"),
                         "end": block.get("end"),
                         "instruction_count": block.get("instruction_count", 0),
                         "confidence": block.get("confidence", 0),
-                        "instructions": [str(item)[:80] for item in (block.get("instructions") or [])[:128]],
+                        "instructions": [_safe_text(item, 80)
+                                         for item in _bounded_rows(block.get("instructions"), 128)],
                     }
-                    for block in (graph.get("blocks") or [])[:MAX_CFG_BLOCKS]
+                    for block in _bounded_rows(graph.get("blocks"), MAX_CFG_BLOCKS)
                     if isinstance(block, dict)
                 ],
                 "edges": [
                     {
-                        "evidence_id": str(edge.get("evidence_id") or "")[:80],
-                        "source": str(edge.get("source") or "")[:80],
-                        "target": str(edge.get("target") or "")[:80],
-                        "kind": str(edge.get("kind") or "")[:40],
+                        "evidence_id": _safe_text(edge.get("evidence_id"), 80),
+                        "source": _safe_text(edge.get("source"), 80),
+                        "target": _safe_text(edge.get("target"), 80),
+                        "kind": _safe_text(edge.get("kind"), 40),
                         "confidence": edge.get("confidence", 0),
                     }
-                    for edge in (graph.get("edges") or [])[:MAX_CFG_EDGES]
+                        for edge in _bounded_rows(graph.get("edges"), MAX_CFG_EDGES)
                     if isinstance(edge, dict)
                 ],
                 "unknown": [
                     {key: row.get(key) for key in ("address", "target", "kind", "confidence") if key in row}
-                    for row in (graph.get("unknown") or [])[:32]
+                    for row in _bounded_rows(graph.get("unknown"), 32)
                     if isinstance(row, dict)
                 ],
                 "dataflow": {
@@ -333,18 +461,19 @@ def _collect_cfg_anchors(static_engine, static_meta, static_mmio):
                             "evidence_id", "source", "target", "definition_address",
                             "use_address", "register", "kind", "confidence",
                         ) if key in row}
-                        for row in (graph.get("dataflow") or {}).get("links", [])[:MAX_CFG_DATAFLOW_LINKS]
+                        for row in _bounded_rows(dataflow.get("links"), MAX_CFG_DATAFLOW_LINKS)
                         if isinstance(row, dict)
                     ],
                     "unknown": [
                         {key: row.get(key) for key in ("evidence_id", "use", "address", "register", "kind", "confidence") if key in row}
-                        for row in (graph.get("dataflow") or {}).get("unknown", [])[:32]
+                        for row in _bounded_rows(dataflow.get("unknown"), 32)
                         if isinstance(row, dict)
                     ],
-                    "registers": list((graph.get("dataflow") or {}).get("registers") or [])[:128],
-                    "iterations": int((graph.get("dataflow") or {}).get("iterations") or 0),
-                    "truncated": bool((graph.get("dataflow") or {}).get("truncated")),
-                    "method": str((graph.get("dataflow") or {}).get("method") or "")[:80],
+                    "registers": _bounded_text_list(dataflow.get("registers"), 128),
+                    "iterations": _safe_int_value(dataflow.get("iterations"), 0,
+                                                   minimum=0, maximum=1_000_000) or 0,
+                    "truncated": bool(dataflow.get("truncated")),
+                    "method": _safe_text(dataflow.get("method"), 80),
                 },
             })
     return rows
@@ -357,7 +486,7 @@ def _collect_firmware_partitions(path):
     a whole image, so a multi-gigabyte update package remains a read-only,
     low-memory input to the four-layer evidence graph.
     """
-    p = Path(str(path or "").strip().strip('"'))
+    p = Path(_safe_text(path, 4096, strip=True).strip('"'))
     if not p.is_file():
         return {"format": "", "partitions": [], "truncated": False, "error": ""}
     try:
@@ -368,56 +497,80 @@ def _collect_firmware_partitions(path):
             magic = stream.read(4)
             stream.seek(0)
             view = fwcontainers.View(stream, 0, total)
-            if magic == b"RKFW":
+            table = fwcontainers.table_kind(view.read(0, min(total, 520)))
+            if table:
+                kind = table
+                rows = fwcontainers.table_parts(view, kind)
+            elif magic == b"RKFW":
                 kind = "rkfw"
-                rows = fwcontainers.rockchip(view, kind)
+                rows = fwcontainers.rockchip(view, kind, detailed=True)
             elif magic == b"RKAF":
                 kind = "rkaf"
-                rows = fwcontainers.rockchip(view, kind)
+                rows = fwcontainers.rockchip(view, kind, detailed=True)
             elif magic == b"\xd0\x0d\xfe\xed":
                 kind = "fit"
-                rows = fwcontainers.fit_parts(view)
+                rows = fwcontainers.fit_parts_detailed(view)
             elif magic == b"UBI#":
                 from . import ubi
                 kind = "ubi"
                 volumes = ubi.inspect(view)
-                rows = [
-                    (
-                        f"{int(item.get('volume') or 0)}-{str(item.get('label') or 'volume')[:127]}"
-                        + (".ubifs" if item.get("ubifs") else ".img"),
-                        item.get("offset", 0),
-                        item.get("size", 0),
-                    )
+                rows = [{
+                        "name": f"{_safe_int_value(item.get('volume'), 0, minimum=0, maximum=(1 << 31) - 1) or 0}-{_safe_text(item.get('label') or 'volume', 127)}"
+                                + (".ubifs" if item.get("ubifs") else ".img"),
+                        "offset": item.get("offset", 0),
+                        "relative_offset": item.get("offset", 0),
+                        "size": item.get("size", 0),
+                        "parent": {"kind": "ubi", "offset": 0, "size": total},
+                        "source_range": {"offset": item.get("offset", 0), "size": item.get("size", 0)},
+                        "validation_status": "structural",
+                        "validation": [{"algorithm": "ubi-header", "status": "ok"}],
+                        "next_scan": {"offset": item.get("offset", 0), "size": item.get("size", 0)},
+                    }
                     for item in volumes
                     if isinstance(item, dict)
                 ]
             else:
                 return {"format": "", "partitions": [], "truncated": False, "error": "未识别容器"}
-        rows = list(rows or [])[:MAX_FIRMWARE_PARTITIONS]
+        # Consume parser output lazily so a malformed provider cannot force an
+        # unbounded list allocation before the partition cap is applied.
+        rows = list(_bounded_rows(rows, MAX_FIRMWARE_PARTITIONS + 1))
+        rows_truncated = len(rows) > MAX_FIRMWARE_PARTITIONS
         partitions = []
-        for name, offset, size in rows:
-            try:
-                off = max(0, int(offset))
-                length = max(0, int(size))
-            except (TypeError, ValueError, OverflowError):
-                continue
+        for item in rows[:MAX_FIRMWARE_PARTITIONS]:
+            if type(item) is dict:
+                raw = dict(item)
+            else:
+                try:
+                    name, offset, size = item
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                raw = {"name": name, "offset": offset, "size": size}
+            normalized = _firmware_partition_record(raw)
+            name = normalized.get("name") or ""
+            off = normalized.get("offset", 0)
+            length = normalized.get("size", 0)
             if not name or off > total or length > total - off:
                 continue
-            partitions.append({
-                "name": str(name)[:160],
+            row = {
+                "name": name,
                 "offset": off,
                 "size": length,
                 "format": kind,
-            })
+            }
+            if isinstance(raw, dict):
+                for key in ("parent", "source_range", "validation_status", "validation", "next_scan"):
+                    if key in normalized:
+                        row[key] = normalized[key]
+            partitions.append(row)
         return {
             "format": kind,
             "partitions": partitions,
-            "truncated": len(rows) >= MAX_FIRMWARE_PARTITIONS,
+            "truncated": rows_truncated,
             "error": "",
         }
     except Exception as exc:
         return {"format": "", "partitions": [], "truncated": False,
-                "error": str(exc)[:240]}
+                "error": _safe_text(exc, 240)}
 
 
 def _bounded_files(root: Path, limit: int, skip_dirs=(), deadline=None, stats=None):
@@ -641,7 +794,7 @@ def _collect_model_paths(explicit_models: list[str], root_dir: Path | None, acti
         if not cand:
             return
         try:
-            p = Path(str(cand).strip().strip('"')).expanduser()
+            p = Path(_safe_text(cand, 4096, strip=True).strip('"')).expanduser()
             if not p.is_file():
                 return
             if p.stat().st_size > MAX_PIPELINE_MODEL_BYTES:
@@ -682,7 +835,7 @@ def run_full_pipeline(
     model_paths: list[str] | None = None,
 ) -> dict:
     """执行四层全链路因果分析：物理硬件 → 设备树/BSP → 固件/二进制 → 端侧模型。"""
-    t0 = time.time()
+    t0 = time.monotonic()
     temp_hw = None
     try:
         # ---------------- Layer 1: 物理硬件 (Altium 原理图 / PCB) ----------------
@@ -690,7 +843,7 @@ def run_full_pipeline(
         hw_dbg = None
         hw_audit = None
         hw_src_path = ""
-        b_arg = str(board_path or "").strip().strip('"')
+        b_arg = _safe_text(board_path, 4096, strip=True).strip('"')
         if hw_engine is not None and getattr(hw_engine, "path", "") and (
                 not b_arg or os.path.normcase(os.path.abspath(b_arg)) == os.path.normcase(os.path.abspath(hw_engine.path))):
             hw_model = hw_engine.model
@@ -720,10 +873,12 @@ def run_full_pipeline(
                     hw_audit = None
 
         # 准备固件与解包根目录路径
-        fw_p = Path(str(firmware_path or "").strip().strip('"')).expanduser() if str(firmware_path or "").strip() else None
+        fw_text = _safe_text(firmware_path, 4096, strip=True).strip('"')
+        fw_p = Path(fw_text).expanduser() if fw_text else None
         if fw_p and not fw_p.is_file():
             fw_p = None
-        root_p = Path(str(rootfs_path or "").strip().strip('"')).expanduser() if str(rootfs_path or "").strip() else None
+        root_text = _safe_text(rootfs_path, 4096, strip=True).strip('"')
+        root_p = Path(root_text).expanduser() if root_text else None
         if root_p and not root_p.is_dir():
             root_p = None
         firmware_partitions = _collect_firmware_partitions(fw_p) if fw_p else {
@@ -747,7 +902,7 @@ def run_full_pipeline(
         # ---------------- Layer 2: 设备树 / SVD (BSP 外设映射) ----------------
         hwmap_data = None
         hwmap_auto_src = ""
-        hm_arg = str(hwmap_path or "").strip().strip('"')
+        hm_arg = _safe_text(hwmap_path, 4096, strip=True).strip('"')
         if hm_arg and os.path.isfile(hm_arg):
             hwmap_data = svd_dtb.load_hw_map(hm_arg)
         elif hwmap_state and hwmap_state.get("open"):
@@ -776,7 +931,10 @@ def run_full_pipeline(
         # ---------------- Layer 3: 静态二进制 Ghidra MMIO 联动（若已打开静态目标） ----------------
         static_meta = getattr(static_engine, "meta", None) if static_engine is not None else None
         static_mmio = None
-        if static_meta and static_engine is not None and not static_engine.busy():
+        static_functions = []
+        static_functions_truncated = False
+        if (static_meta and static_engine is not None and not static_engine.busy()
+                and getattr(static_engine, "alive", lambda: True)()):
             # 若已有设备树但尚未注入当前静态目标，自动热注入以获得精确 MMIO 交叉引用
             if hwmap_data:
                 try:
@@ -785,7 +943,8 @@ def run_full_pipeline(
                         "kind": hwmap_data.get("kind") or "dtb",
                         "path": hwmap_data.get("path") or "",
                         "memory": hwmap_data.get("memory") or [],
-                        "peripherals": [p for p in (hwmap_data.get("peripherals") or []) if p.get("status") == "okay"],
+                        "peripherals": [p for p in _bounded_rows(hwmap_data.get("peripherals"), 512)
+                                        if isinstance(p, dict) and p.get("status") == "okay"],
                         "board_pins": bpins,
                     }
                     static_engine.call("apply_hwmap", payload)
@@ -795,7 +954,32 @@ def run_full_pipeline(
                 static_mmio = static_engine.call("mmio", {"board_pins": bpins})
             except Exception:
                 static_mmio = None
+        # Collect CFG bytes before the optional full function index. A worker
+        # that cannot answer the larger index request must not erase already
+        # available MMIO-to-CFG evidence.
         cfg_anchors = _collect_cfg_anchors(static_engine, static_meta, static_mmio)
+        if (static_meta and static_engine is not None and not static_engine.busy()
+                and getattr(static_engine, "alive", lambda: True)()):
+            try:
+                function_reply = static_engine.call("functions", {"max": MAX_STATIC_FUNCTIONS})
+                if isinstance(function_reply, dict):
+                    static_functions_truncated = bool(function_reply.get("truncated"))
+                    for fn in _bounded_rows(function_reply.get("functions"), MAX_STATIC_FUNCTIONS):
+                        if not isinstance(fn, dict):
+                            continue
+                        ea = _cfg_address(fn.get("ea"))
+                        if ea is None:
+                            continue
+                        static_functions.append({
+                            "name": _safe_text(fn.get("name"), 160) or "subroutine",
+                            "ea": ea,
+                            "end": _cfg_address(fn.get("end")),
+                            "size": max(0, min(_cfg_address(fn.get("size")) or 0, 1 << 31)),
+                            "lib": bool(fn.get("lib")),
+                            "thunk": bool(fn.get("thunk")),
+                        })
+            except Exception:
+                static_functions = []
 
         # ---------------- Layer 4: 端侧 AI 模型静态解析与安全审计 ----------------
         analyzed_models: list[dict] = []
@@ -805,7 +989,12 @@ def run_full_pipeline(
             except Exception as e:
                 md = {"path": str(mp), "name": mp.name, "size": 0, "format": "unknown",
                       "format_name": "解析失败", "format_confidence": "unknown", "extension_only": False,
-                      "findings": [{"level": "warn", "title": "模型解析异常", "detail": str(e)}],
+                      "findings": [{"level": "warn", "title": "模型解析异常", "detail": _safe_text(e, 400)}],
+                      "tensors": [], "metadata": []}
+            if not isinstance(md, dict):
+                md = {"path": str(mp), "name": mp.name, "size": 0, "format": "unknown",
+                      "format_name": "解析失败", "format_confidence": "unknown", "extension_only": False,
+                      "findings": [{"level": "warn", "title": "模型解析返回无效结果", "detail": "provider result is not a mapping"}],
                       "tensors": [], "metadata": []}
             rel_m = mp.name
             if root_p:
@@ -813,22 +1002,32 @@ def run_full_pipeline(
                     rel_m = mp.resolve().relative_to(root_p.resolve()).as_posix()
                 except ValueError:
                     rel_m = mp.name
-            m_findings = md.get("findings") or []
+            m_findings = []
+            for row in _bounded_rows(md.get("findings"), 128):
+                if isinstance(row, dict):
+                    m_findings.append({"level": _safe_text(row.get("level"), 32).lower(),
+                                       "title": _safe_text(row.get("title"), 240),
+                                       "detail": _safe_text(row.get("detail"), 600)})
             has_high = any(f.get("level") in ("high", "danger") for f in m_findings)
             has_warn = any(f.get("level") in ("warn", "medium") for f in m_findings)
             risk_lv = "high" if has_high else ("medium" if has_warn else "ok")
-            t_plat = str(md.get("target_platform") or "")
+            t_plat = _safe_text(md.get("target_platform"), 128)
             if not t_plat:
-                for mrow in (md.get("metadata") or []):
-                    if "target" in str(mrow.get("key") or "").lower() or "platform" in str(mrow.get("key") or "").lower():
-                        t_plat = str(mrow.get("value") or "").strip().upper()
+                for mrow in _bounded_rows(md.get("metadata"), 128):
+                    if not isinstance(mrow, dict):
+                        continue
+                    key_text = _safe_text(mrow.get("key"), 128).lower()
+                    if "target" in key_text or "platform" in key_text:
+                        t_plat = _safe_text(mrow.get("value"), 128).strip().upper()
                         break
-            tensors = md.get("tensors") or []
-            io_preview = [f"{t['name']}:{t['dtype']}{t['shape']}" for t in tensors[:3]]
+            tensors = [row for row in _bounded_rows(md.get("tensors"), 4096)
+                       if isinstance(row, dict)]
+            io_preview = [f"{_safe_text(t.get('name'), 96)}:{_safe_text(t.get('dtype'), 48)}{_safe_text(t.get('shape'), 128)}"
+                          for t in tensors[:3] if isinstance(t, dict)]
             consumers = rootfs_links["consumers_by_model"].get(mp.name) or []
             # 若没有直接按文件名匹配的二进制，但只有一个 NPU 推理二进制与同格式模型，按运行时关联
             if not consumers and rootfs_links["binaries"]:
-                fmt_low = str(md.get("format") or "").lower()
+                fmt_low = _safe_text(md.get("format"), 48).lower()
                 want_rt = ("RKNN NPU" if fmt_low == "rknn" else
                            "ONNX Runtime" if fmt_low == "onnx" else
                            "TFLite" if fmt_low == "tflite" else
@@ -841,12 +1040,12 @@ def run_full_pipeline(
                 "name": mp.name,
                 "rel": rel_m,
                 "path": str(mp),
-                "format": md.get("format") or "unknown",
-                "format_name": md.get("format_name") or "",
-                "format_confidence": md.get("format_confidence") or "unknown",
+                "format": _safe_text(md.get("format"), 48).lower() or "unknown",
+                "format_name": _safe_text(md.get("format_name"), 128),
+                "format_confidence": _safe_text(md.get("format_confidence"), 48) or "unknown",
                 "extension_only": bool(md.get("extension_only")),
-                "size": md.get("size") or 0,
-                "size_label": _fmt_bytes(md.get("size") or 0),
+                "size": _safe_int_value(md.get("size"), 0, minimum=0, maximum=MAX_PIPELINE_MODEL_BYTES) or 0,
+                "size_label": _fmt_bytes(md.get("size")),
                 "target_platform": t_plat,
                 "tensors_count": len(tensors),
                 "io_preview": io_preview,
@@ -862,28 +1061,36 @@ def run_full_pipeline(
         # ---------------- 识别整机 SoC 标识（跨板图 + 设备树核对） ----------------
         hw_soc_texts = []
         if hw_dbg:
-            for m in (hw_dbg.get("mcu") or []):
+            for m in _bounded_rows(hw_dbg.get("mcu") if isinstance(hw_dbg, dict) else None, 64):
+                if not isinstance(m, dict):
+                    continue
                 hw_soc_texts.extend([m.get("comment") or "", m.get("matched") or "",
                                      ((m.get("profile") or {}).get("family") or "")])
         if hw_model:
-            hw_soc_texts.append((hw_model.get("summary") or {}).get("file") or "")
-            for doc_nm in (hw_model.get("documents") or [])[:20]:
+            summary = hw_model.get("summary") if isinstance(hw_model.get("summary"), dict) else {}
+            hw_soc_texts.append(summary.get("file") or "")
+            for doc_nm in _bounded_rows(hw_model.get("documents"), 20):
                 hw_soc_texts.append(doc_nm)
         dt_soc_texts = []
         if hwmap_data:
             dt_soc_texts.extend([hwmap_data.get("title") or "", hwmap_data.get("model") or ""])
-            dt_soc_texts.extend(hwmap_data.get("compatible") or [])
+            dt_soc_texts.extend(_bounded_text_list(hwmap_data.get("compatible"), 32))
 
         board_soc = _detect_soc_tag(hw_soc_texts)
         dt_soc = _detect_soc_tag(dt_soc_texts)
         effective_soc = board_soc or dt_soc
 
         dt_npu_nodes = [
-            p for p in ((hwmap_data or {}).get("peripherals") or [])
+            p for p in _bounded_rows(((hwmap_data or {}).get("peripherals")
+                                      if isinstance(hwmap_data, dict) else None), 512)
+            if isinstance(p, dict)
             if p.get("status") == "okay" and (
                 p.get("category") == "accel_media"
-                and any(k in (" ".join(p.get("compatible") or []) + " " + p.get("name", "")).lower()
-                        for k in ("rknn", "npu", "ethos", "dla", "kpu"))
+                and any(
+                    k in ((" ".join(_bounded_text_list(p.get("compatible"), 16))
+                          + " " + _safe_text(p.get("name"), 128)).lower())
+                    for k in ("rknn", "npu", "ethos", "dla", "kpu")
+                )
             )
         ]
 
@@ -913,10 +1120,14 @@ def run_full_pipeline(
             locs = []
             # Hop 1: 物理硬件
             if hw_model:
-                exposed_ifaces = [it for it in ((hw_dbg or {}).get("interfaces") or [])
+                exposed_ifaces = [it for it in _bounded_rows(((hw_dbg or {}).get("interfaces")
+                                                              if isinstance(hw_dbg, dict) else None), 256)
+                                  if isinstance(it, dict)
                                   if it.get("type") in ("ethernet", "wifi_bt", "can", "rs485", "cellular")]
-                if_desc = (" · 外联接口 " + ", ".join(f"{x.get('designator')}({x.get('model')})" for x in exposed_ifaces[:2])) if exposed_ifaces else ""
-                c0 = (exposed_ifaces[0].get("designator") if exposed_ifaces else "")
+                if_desc = (" · 外联接口 " + ", ".join(
+                    f"{_safe_text(x.get('designator'), 80)}({_safe_text(x.get('model'), 120)})"
+                    for x in exposed_ifaces[:2])) if exposed_ifaces else ""
+                c0 = (_safe_text(exposed_ifaces[0].get("designator"), 80) if exposed_ifaces else "")
                 hops.append({
                     "layer": "hardware",
                     "badge": "1 物理硬件",
@@ -932,9 +1143,9 @@ def run_full_pipeline(
                     hops.append({
                         "layer": "hwmap",
                         "badge": "2 设备树/BSP",
-                        "label": f"NPU 加速核 {npu0['name']} @ {npu0['base_hex']} (okay)",
-                        "detail": ", ".join(npu0.get("compatible") or []) or hwmap_data.get("title") or "",
-                        "action": {"type": "hwmap", "filter": npu0["name"]},
+                        "label": f"NPU 加速核 {_safe_text(npu0.get('name'), 120)} @ {_safe_text(npu0.get('base_hex'), 80)} (okay)",
+                        "detail": ", ".join(_bounded_text_list(npu0.get("compatible"), 16)) or _safe_text(hwmap_data.get("title"), 160),
+                        "action": {"type": "hwmap", "filter": _safe_text(npu0.get("name"), 120)},
                     })
                     locs.append(("hwmap", hwmap_data.get("path") or "", f"{npu0['name']} @ {npu0['base_hex']}"))
                 else:
@@ -1071,14 +1282,16 @@ def run_full_pipeline(
                 locs.append(("hwmap", hwmap_data.get("path") or "", f"控制台 {cinfo.get('periph')} @ {cinfo.get('base_hex')}"))
             if mmio_uart_hits:
                 h0 = mmio_uart_hits[0]
-                f0 = (h0.get("functions") or [{}])[0]
-                fn_lbl = f"{f0.get('name')} (0x{int(f0.get('ea') or 0):x})" if f0.get("ea") is not None else ""
+                f0_raw = (h0.get("functions") or [{}])[0]
+                f0 = f0_raw if isinstance(f0_raw, dict) else {}
+                fn_ea = _cfg_address(f0.get("ea")) if isinstance(f0, dict) else None
+                fn_lbl = f"{_safe_text(f0.get('name'), 160)} (0x{fn_ea:x})" if fn_ea is not None else ""
                 hops.append({
                     "layer": "firmware",
                     "badge": "3 固件/Ghidra反编译",
-                    "label": f"MMIO 寄存器 {h0['register']} ({h0['mmio_hex']}) ← {fn_lbl}",
+                    "label": f"MMIO 寄存器 {_safe_text(h0.get('register'), 120)} ({_safe_text(h0.get('mmio_hex'), 64)}) ← {fn_lbl}",
                     "detail": f"共 {len(mmio_uart_hits)} 处串口寄存器被二进制直接读写",
-                    "action": {"type": "static_goto", "ea": f0.get("ea")} if f0.get("ea") is not None else {},
+                    "action": {"type": "static_goto", "ea": fn_ea} if fn_ea is not None else {},
                 })
                 locs.append(("firmware", (static_meta or {}).get("path") or "", f"{h0['register']} in {fn_lbl}"))
             elif tty_bins:
@@ -1145,7 +1358,7 @@ def run_full_pipeline(
                 },
             ]
             # 检查固件中是否有访问该总线的守护进程（例如 [i2c6] -> /dev/i2c-6，UART6 -> /dev/ttyS6）
-            m_bus_idx = re.search(r"\b(i2c|spi|uart)(\d+)\b", str(cit.get("dt_side") or "").lower())
+            m_bus_idx = re.search(r"\b(i2c|spi|uart)(\d+)\b", _safe_text(cit.get("dt_side"), 160).lower())
             if m_bus_idx and rootfs_links["binaries"]:
                 bkind_s, bnum_s = m_bus_idx.group(1), m_bus_idx.group(2)
                 want_dev = f"/dev/i2c-{bnum_s}" if bkind_s == "i2c" else (
@@ -1194,27 +1407,36 @@ def run_full_pipeline(
 
         # 补充单层高危/中危发现（硬件审查 + 固件体检），纳入统一 SARIF 报告
         if hw_audit:
-            for hf in (hw_audit.get("findings") or []):
+            for hf in _bounded_rows(hw_audit.get("findings") if isinstance(hw_audit, dict) else None, 128):
+                if not isinstance(hf, dict):
+                    continue
                 if hf.get("severity") in ("high", "medium") and len(findings) < MAX_FINDINGS:
                     _add_finding(
-                        f"TA-HW-{str(hf.get('rule') or 'AUDIT').upper()}",
+                        f"TA-HW-{_safe_text(hf.get('rule'), 80).upper() or 'AUDIT'}",
                         hf["severity"],
-                        hf.get("title") or "硬件安全审查发现",
-                        hf.get("detail") or "",
-                        hf.get("suggestion") or "",
-                        [("hardware", hw_src_path, ", ".join((hf.get("evidence") or {}).get("components") or [])[:60] or os.path.basename(hw_src_path))],
+                        _safe_text(hf.get("title"), 240) or "硬件安全审查发现",
+                        _safe_text(hf.get("detail"), 600),
+                        _safe_text(hf.get("suggestion"), 600),
+                        [("hardware", hw_src_path,
+                          ", ".join(_bounded_text_list(
+                              (hf.get("evidence") or {}).get("components")
+                              if isinstance(hf.get("evidence"), dict) else None, 12))[:60]
+                          or os.path.basename(hw_src_path))],
                     )
         if rootfs_health:
-            for ff in (rootfs_health.get("findings") or []):
+            for ff in _bounded_rows(rootfs_health.get("findings") if isinstance(rootfs_health, dict) else None, 128):
+                if not isinstance(ff, dict):
+                    continue
                 if ff.get("level") in ("high", "medium") and len(findings) < MAX_FINDINGS:
-                    f_loc = str(root_p / ff["path"]) if (root_p and ff.get("path")) else (str(root_p) if root_p else "")
+                    rel_path = _safe_text(ff.get("path"), 240)
+                    f_loc = str(root_p / rel_path) if (root_p and rel_path) else (str(root_p) if root_p else "")
                     _add_finding(
                         "TA-FW-HEALTH",
                         ff["level"],
-                        ff.get("title") or "固件体检发现",
-                        ff.get("detail") or "",
+                        _safe_text(ff.get("title"), 240) or "固件体检发现",
+                        _safe_text(ff.get("detail"), 600),
                         "加固根文件系统权限、移除硬编码凭据并关闭明文调试服务。",
-                        [("firmware", f_loc, ff.get("path") or "rootfs")],
+                        [("firmware", f_loc, rel_path or "rootfs")],
                     )
 
         chains.sort(key=lambda c: (_SEV_RANK.get(c["severity"], 9), -c["layers_spanned"]))
@@ -1233,8 +1455,8 @@ def run_full_pipeline(
                 # designator -> net hop without duplicating the complete board
                 # model in every report.
                 "pin_map": [
-                    {"peripheral": str(k), "nets": list(v or [])[:8]}
-                    for k, v in list((bpins or {}).items())[:80]
+                    {"peripheral": _safe_text(k, 160), "nets": _bounded_text_list(v, 8)}
+                    for k, v in _bounded_mapping_items(bpins or {}, 80)
                 ],
             },
             "hwmap": {
@@ -1249,27 +1471,39 @@ def run_full_pipeline(
                 "peripherals_enabled": ((hwmap_data or {}).get("stats") or {}).get("peripherals_enabled", 0),
                 "subdevices": ((hwmap_data or {}).get("stats") or {}).get("subdevices", 0),
                 "board_correlation": board_corr.get("summary") or {},
+                "svd_dt": (
+                    {
+                        "svd": _safe_text(hwmap_data["svd_dt"].get("svd"), 160),
+                        "dt": _safe_text(hwmap_data["svd_dt"].get("dt"), 160),
+                        "matched": int(hwmap_data["svd_dt"].get("matched") or 0),
+                        "dt_total": int(hwmap_data["svd_dt"].get("dt_total") or 0),
+                        "svd_total": int(hwmap_data["svd_dt"].get("svd_total") or 0),
+                    }
+                    if isinstance((hwmap_data or {}).get("svd_dt"), dict) else None
+                ),
                 "peripherals": [
                     {
-                        "name": p.get("name") or p.get("label") or "",
-                        "node": p.get("path") or p.get("node") or "",
-                        "base": p.get("base_hex") or p.get("base") or "",
-                        "status": p.get("status") or "",
-                        "compatible": list(p.get("compatible") or [])[:4],
+                        "name": _safe_text(p.get("name") or p.get("label"), 160),
+                        "node": _safe_text(p.get("path") or p.get("node"), 240),
+                        "base": _safe_text(p.get("base_hex") or p.get("base"), 80),
+                        "status": _safe_text(p.get("status"), 32),
+                        "compatible": _bounded_text_list(p.get("compatible"), 4),
+                        "pinctrl": _bounded_text_list(p.get("pinctrl"), 4),
+                        "pins": _bounded_text_list(p.get("pins"), 16),
                     }
-                    for p in list((hwmap_data or {}).get("peripherals") or [])[:120]
+                    for p in _bounded_rows((hwmap_data or {}).get("peripherals"), 120)
                     if isinstance(p, dict)
                 ],
                 "correlation_items": [
                     {
-                        "kind": it.get("kind") or "",
-                        "verdict": it.get("verdict") or "",
-                        "dt_side": it.get("dt_side") or "",
-                        "board_side": it.get("board_side") or "",
-                        "components": list(it.get("components") or [])[:12],
-                        "nets": list(it.get("nets") or [])[:12],
+                        "kind": _safe_text(it.get("kind"), 48),
+                        "verdict": _safe_text(it.get("verdict"), 48),
+                        "dt_side": _safe_text(it.get("dt_side"), 240),
+                        "board_side": _safe_text(it.get("board_side"), 240),
+                        "components": _bounded_text_list(it.get("components"), 12),
+                        "nets": _bounded_text_list(it.get("nets"), 12),
                     }
-                    for it in list(board_corr.get("items") or [])[:120]
+                    for it in _bounded_rows(board_corr.get("items"), 120)
                     if isinstance(it, dict)
                 ],
             },
@@ -1288,28 +1522,25 @@ def run_full_pipeline(
                         "mmio_hex": item.get("mmio_hex") or "",
                         "category": item.get("category") or "",
                         "functions": [
-                            {"name": fn.get("name") or "", "ea": fn.get("ea")}
-                            for fn in list(item.get("functions") or [])[:8]
+                            {"name": _safe_text(fn.get("name"), 160), "ea": _cfg_address(fn.get("ea"))}
+                            for fn in _bounded_rows(item.get("functions"), 8)
                             if isinstance(fn, dict)
                         ],
                     }
-                    for item in list((static_mmio or {}).get("items") or [])[:120]
+                    for item in _bounded_rows((static_mmio or {}).get("items"), 120)
                     if isinstance(item, dict)
                 ],
+                "function_index": static_functions,
+                "function_index_truncated": static_functions_truncated,
                 "cfg_anchors": cfg_anchors,
                 "container_format": firmware_partitions.get("format") or "",
                 "partitions": [
-                    {
-                        "name": str(part.get("name") or "")[:160],
-                        "offset": int(part.get("offset") or 0),
-                        "size": int(part.get("size") or 0),
-                        "format": str(part.get("format") or "")[:32],
-                    }
+                    _firmware_partition_record(part)
                     for part in (firmware_partitions.get("partitions") or [])[:MAX_FIRMWARE_PARTITIONS]
                     if isinstance(part, dict)
                 ],
                 "partitions_truncated": bool(firmware_partitions.get("truncated")),
-                "partitions_error": str(firmware_partitions.get("error") or "")[:240],
+                "partitions_error": _safe_text(firmware_partitions.get("error"), 240),
             },
             "models": {
                 "present": bool(analyzed_models),
@@ -1329,7 +1560,7 @@ def run_full_pipeline(
             "high": sum(1 for f in findings if f["severity"] == "high"),
             "medium": sum(1 for f in findings if f["severity"] == "medium"),
             "low": sum(1 for f in findings if f["severity"] == "low"),
-            "elapsed_ms": round((time.time() - t0) * 1000, 1),
+            "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
         }
         identity_paths = []
         for candidate in (
