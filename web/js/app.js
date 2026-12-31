@@ -62,7 +62,7 @@ const S = {
   proj: { list: [], id: "", doc: null },
   hw: {
     state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null, cross: null, pipeline: null,
-    crossRunSeq: 0, openSeq: 0, viewSeq: 0, serialSeq: 0,
+    crossRunSeq: 0, openSeq: 0, viewSeq: 0, serialSeq: 0, debugSeq: 0,
     showHiddenText: false,
     evidenceFilter: { query: "", layer: "", provenance: "", minConfidence: "", expanded: false }, evidenceZoom: 1,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
@@ -2956,12 +2956,14 @@ async function hwRenderDebug() {
   const box = $("#hwDebug");
   const sum = $("#hwDebugSummary");
   if (!box || !sum) return;
-  if (!S.hw.state) {
+  const state = S.hw.state;
+  const seq = ++S.hw.debugSeq;
+  if (!state) {
     box.innerHTML = "";
     sum.textContent = "";
     return;
   }
-  if (S.hw.state.kind === "pinout") {
+  if (state.kind === "pinout") {
     sum.textContent = "";
     box.textContent = "PDF 引脚表没有电气连接信息，请在引脚页查看和搜索。";
     return;
@@ -2970,6 +2972,7 @@ async function hwRenderDebug() {
   sum.textContent = "";
   try {
     const r = await api("/api/hw/debug");
+    if (state !== S.hw.state || seq !== S.hw.debugSeq) return;
     S.hw.debug = r;
     const buses = r.buses || [];
     const mcu = r.mcu || [];
@@ -3027,6 +3030,7 @@ async function hwRenderDebug() {
     }
     box.innerHTML = parts.join("") || `<div class="panehint">没有可显示的接口信息</div>`;
   } catch (e) {
+    if (state !== S.hw.state || seq !== S.hw.debugSeq) return;
     S.hw.debug = null;
     box.innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
   }
@@ -4666,6 +4670,7 @@ async function hwClose() {
   // Invalidate serial work before waiting for the backend close response so a
   // slow close cannot let an in-flight probe repopulate the panel.
   S.hw.serialSeq = (S.hw.serialSeq || 0) + 1;
+  S.hw.debugSeq = (S.hw.debugSeq || 0) + 1;
   const serialResult = $("#hwSerialResult");
   if (serialResult) serialResult.textContent = "";
   const serialPass = $("#hwSerialPass");
