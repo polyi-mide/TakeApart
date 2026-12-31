@@ -14,6 +14,7 @@
     analysis: null,
     comparison: null,
     busy: false,
+    requestSeq: 0,
   };
 
   function nativeTargetPath() {
@@ -271,6 +272,7 @@
       toast("请先选择或输入待分析的本地文件路径", "error");
       return;
     }
+    const requestSeq = ++NATIVE_UI.requestSeq;
     // A header-only read is a new target inspection.  Do not let a previous
     // full analysis win the renderer's data precedence and make the user
     // believe the new path was analyzed.  The same reset also prevents a
@@ -283,26 +285,34 @@
     setNativeBusy(true, labels[mode]);
     try {
       if (mode === "header") {
-        NATIVE_UI.header = await api("/api/static/native-header", { method: "POST", body: req });
+        const header = await api("/api/static/native-header", { method: "POST", body: req });
+        if (requestSeq !== NATIVE_UI.requestSeq) return;
+        NATIVE_UI.header = header;
         NATIVE_UI.tab = "overview";
       } else if (mode === "analyze") {
-        NATIVE_UI.analysis = await api("/api/static/native-analyze", { method: "POST", body: req });
+        const analysis = await api("/api/static/native-analyze", { method: "POST", body: req });
+        if (requestSeq !== NATIVE_UI.requestSeq) return;
+        NATIVE_UI.analysis = analysis;
         NATIVE_UI.header = NATIVE_UI.analysis.image || null;
         if (NATIVE_UI.tab === "compare") NATIVE_UI.tab = "overview";
       } else if (mode === "compare") {
         const res = await api("/api/static/native-compare", { method: "POST", body: req });
+        if (requestSeq !== NATIVE_UI.requestSeq) return;
         NATIVE_UI.analysis = res;
         NATIVE_UI.comparison = res.provider_comparison || null;
         NATIVE_UI.tab = "compare";
       }
       renderNativeTab();
     } catch (e) {
+      if (requestSeq !== NATIVE_UI.requestSeq) return;
       toast(e.message, "error", 6000);
       const chip = $("#nativeChip");
       if (chip) { chip.className = "chip err"; chip.textContent = "失败"; }
     } finally {
-      setNativeBusy(false);
-      updateNativeHeader();
+      if (requestSeq === NATIVE_UI.requestSeq) {
+        setNativeBusy(false);
+        updateNativeHeader();
+      }
     }
   }
 
@@ -361,15 +371,32 @@
     }).join("");
   }
 
+  // A slow response from an earlier click must never overwrite a newer
+  // refresh, or repopulate a modal after the user has closed it.  This is
+  // especially easy to hit while a Ghidra job is changing task state.
+  let taskRequestSeq = 0;
+  window.taInvalidatePanelModal = (id) => {
+    if (id === "taskModal") taskRequestSeq += 1;
+    if (id === "skillsModal") skillsRequestSeq += 1;
+    if (id === "pipeDiffModal") {
+      pipeOptionsSeq += 1;
+      pipeRunSeq += 1;
+      const btn = $("#btnPipeDiffRun");
+      if (btn) btn.disabled = false;
+    }
+  };
   async function openTaskModal() {
+    const requestSeq = ++taskRequestSeq;
     openModal("taskModal");
     const list = $("#taskModalList");
     if (list) list.innerHTML = `<div class="panehint">正在读取子系统任务状态…</div>`;
     try {
       const snap = await api("/api/tasks");
+      if (requestSeq !== taskRequestSeq) return;
       S.tasks.last = snap;
       renderTaskModal(snap);
     } catch (e) {
+      if (requestSeq !== taskRequestSeq) return;
       if (list) list.innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
     }
   }
@@ -401,13 +428,17 @@
     return null;
   }
 
+  let pipeOptionsSeq = 0;
+  let pipeRunSeq = 0;
   async function loadPipeDiffOptions() {
+    const requestSeq = ++pipeOptionsSeq;
     const selL = $("#pipeDiffLeft");
     const selR = $("#pipeDiffRight");
     if (!selL || !selR) return;
     const prevL = selL.value;
     const prevR = selR.value;
     const cur = await currentPipeReport();
+    if (requestSeq !== pipeOptionsSeq) return;
     const opts = [];
     if (cur) {
       const ps = cur.summary || {};
@@ -525,21 +556,28 @@
     }
     const btn = $("#btnPipeDiffRun");
     if (btn) btn.disabled = true;
+    const requestSeq = ++pipeRunSeq;
     try {
       const [left, right] = await Promise.all([resolvePipeReport(leftKey), resolvePipeReport(rightKey)]);
       const diff = await api("/api/pipeline/diff", { method: "POST", body: { left, right, max_items: 256 } });
+      if (requestSeq !== pipeRunSeq) return;
       DIFF_UI.result = diff;
       renderPipeDiff(diff);
     } catch (e) {
+      if (requestSeq !== pipeRunSeq) return;
       toast(e.message, "error", 6000);
     } finally {
-      if (btn) btn.disabled = false;
+      if (requestSeq === pipeRunSeq && btn) btn.disabled = false;
     }
   }
 
   async function openPipeDiffModal() {
     openModal("pipeDiffModal");
     await loadPipeDiffOptions();
+    // The modal may have been closed or reopened while the current-report
+    // request was in flight.  Do not render an old result into a hidden/new
+    // dialog after the request sequence has been invalidated.
+    if (document.querySelector("#pipeDiffModal")?.classList.contains("hidden")) return;
     renderPipeDiff(DIFF_UI.result);
   }
 
@@ -581,15 +619,19 @@
     }).join("");
   }
 
+  let skillsRequestSeq = 0;
   async function loadSkills(query) {
+    const requestSeq = ++skillsRequestSeq;
     const list = $("#skillsList");
     if (list) list.innerHTML = `<div class="panehint">正在读取离线工作流…</div>`;
     try {
       const q = String(query || "").trim();
       const url = q ? `/api/agent/skills?query=${encodeURIComponent(q)}` : "/api/agent/skills";
       const data = await api(url);
+      if (requestSeq !== skillsRequestSeq) return;
       renderSkills(data, !!q);
     } catch (e) {
+      if (requestSeq !== skillsRequestSeq) return;
       if (list) list.innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
     }
   }
@@ -628,6 +670,19 @@
         renderNativeTab();
       });
     }
+    const nativePath = $("#nativePath");
+    if (nativePath) {
+      nativePath.addEventListener("input", () => {
+        // Editing the target invalidates visible results immediately. A slow
+        // response from the previous path is ignored by requestSeq below.
+        NATIVE_UI.requestSeq += 1;
+        NATIVE_UI.header = null;
+        NATIVE_UI.analysis = null;
+        NATIVE_UI.comparison = null;
+        setNativeBusy(false);
+        renderNativeTab();
+      });
+    }
     const nativeModal = $("#nativeModal");
     if (nativeModal) {
       nativeModal.addEventListener("click", async (e) => {
@@ -657,7 +712,10 @@
     const taskModal = $("#taskModal");
     if (taskModal) {
       taskModal.addEventListener("click", (e) => {
-        if (e.target.id === "taskModal" || e.target.dataset.close) closeModal("taskModal");
+        if (e.target.id === "taskModal" || e.target.dataset.close) {
+          taskRequestSeq += 1;
+          closeModal("taskModal");
+        }
       });
     }
 
@@ -723,7 +781,11 @@
     const pipeDiffModal = $("#pipeDiffModal");
     if (pipeDiffModal) {
       pipeDiffModal.addEventListener("click", (e) => {
-        if (e.target.id === "pipeDiffModal" || e.target.dataset.close) closeModal("pipeDiffModal");
+        if (e.target.id === "pipeDiffModal" || e.target.dataset.close) {
+          pipeOptionsSeq += 1;
+          pipeRunSeq += 1;
+          closeModal("pipeDiffModal");
+        }
       });
     }
 
@@ -749,11 +811,13 @@
     if (skillsModal) {
       skillsModal.addEventListener("click", (e) => {
         if (e.target.id === "skillsModal" || e.target.dataset.close) {
+          skillsRequestSeq += 1;
           closeModal("skillsModal");
           return;
         }
         const fillBtn = e.target.closest("[data-skill-fill]");
         if (fillBtn) {
+          skillsRequestSeq += 1;
           closeModal("skillsModal");
           setWorkspace("agent");
           const inp = $("#agInput");
@@ -773,6 +837,9 @@
         const m = $("#" + id);
         if (m && !m.classList.contains("hidden")) {
           e.preventDefault();
+          if (id === "taskModal") taskRequestSeq += 1;
+          if (id === "skillsModal") skillsRequestSeq += 1;
+          if (id === "pipeDiffModal") { pipeOptionsSeq += 1; pipeRunSeq += 1; }
           closeModal(id);
           return;
         }

@@ -103,6 +103,7 @@ jobs:
           python tests/smoke_data_paths.py
           python tests/smoke_upload_limits.py
           python tests/smoke_agent_transport.py
+          python tests/smoke_agent_config.py
           python tests/smoke_model_runner.py
           python tests/smoke_agent_transcript.py
           python tests/smoke_agent_scope.py

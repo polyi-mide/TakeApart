@@ -133,14 +133,35 @@ def _parse_macho_header(raw, base=0):
     if len(raw) < 8:
         return None
     magic = bytes(raw[:4])
-    if magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
-        nfat = _u(raw, 4, 4, "big" if magic == b"\xca\xfe\xba\xbe" else "little") or 0
+    fat_specs = {
+        b"\xca\xfe\xba\xbe": ("big", 20, 4),  # FAT_MAGIC
+        b"\xbe\xba\xfe\xca": ("little", 20, 4),  # FAT_CIGAM
+        b"\xca\xfe\xba\xbf": ("big", 32, 8),  # FAT_MAGIC_64
+        b"\xbf\xba\xfe\xca": ("little", 32, 8),  # FAT_CIGAM_64
+    }
+    if magic in fat_specs:
+        endian, record_size, width = fat_specs[magic]
+        nfat = _u(raw, 4, 4, endian) or 0
+        table_size = 8 + nfat * record_size
         if not 0 < nfat <= 32:
             return {"format": "Mach-O universal", "valid": False, "reason": "fat 片段数量无效"}
+        if table_size > 4096 or len(raw) < table_size:
+            return {"format": "Mach-O universal", "valid": False,
+                    "reason": "fat 架构记录表不完整"}
+        for index in range(nfat):
+            off = 8 + index * record_size
+            payload_off = _u(raw, off + 8, width, endian)
+            payload_size = _u(raw, off + 8 + width, width, endian)
+            if payload_off is None or payload_size is None or payload_size <= 0:
+                return {"format": "Mach-O universal", "valid": False,
+                        "reason": "fat 架构记录的载荷范围无效"}
+            if payload_off > (1 << 63) or payload_size > (1 << 63) - payload_off:
+                return {"format": "Mach-O universal", "valid": False,
+                        "reason": "fat 架构记录的载荷范围溢出"}
         return {"format": "Mach-O universal", "valid": True, "reason": "",
                 "arch": "universal", "bits": 0,
-                "endianness": "big" if magic == b"\xca\xfe\xba\xbe" else "little",
-                "machine": None, "nfat_arch": nfat, "entry": 0,
+                "endianness": endian,
+                "machine": None, "nfat_arch": nfat, "fat64": record_size == 32, "entry": 0,
                 "runtime_entry": _safe_int(base)}
     spec = _MACHO_MAGIC.get(magic)
     if spec is None:

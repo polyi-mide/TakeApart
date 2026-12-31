@@ -1982,6 +1982,17 @@ _PADDLE_DTYPE_NAMES = {
 }
 
 
+def _paddle_int64(value):
+    """Decode protobuf's unsigned varint representation of an int64 field."""
+    value = int(value)
+    # Paddle's TensorDesc.dim is repeated int64.  Negative dynamic dimensions
+    # such as -1 are encoded as the two's-complement 64-bit value and would
+    # otherwise leak into the UI as 18446744073709551615.
+    if value >= (1 << 63):
+        value -= 1 << 64
+    return value
+
+
 def _paddle_decode_text(mm, span, cap=1000):
     """Decode a bounded protobuf string without retaining a mmap view."""
     return _pb_text(mm, span, cap)
@@ -1998,12 +2009,12 @@ def _paddle_tensor_desc(mm, span):
                 # TensorDesc.dim is a repeated int64 field.  Paddle's
                 # protobuf is emitted unpacked by the exporter in older
                 # releases and packed in newer ones, so handle both forms.
-                dims.append(int(val))
+                dims.append(_paddle_int64(val))
             elif fn == 2 and wt == 2:
                 pos = val[0]
                 while pos < val[1] and len(dims) < 16:
                     item, pos = _pb_varint(mm, pos, val[1])
-                    dims.append(int(item))
+                    dims.append(_paddle_int64(item))
     except _PBError:
         pass
     return dtype, dims

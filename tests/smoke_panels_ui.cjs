@@ -50,6 +50,22 @@ assert.match(panels, /const taskId = r\.task_id \|\| r\.id/,
   "task center must render lifecycle task_id returned by /api/tasks");
 assert.match(panels, /const updated = r\.updated \|\| r\.updated_at/,
   "task center must render lifecycle updated timestamp");
+assert.match(panels, /let taskRequestSeq = 0[\s\S]*if \(requestSeq !== taskRequestSeq\) return;/,
+  "task center must ignore stale responses after a newer refresh or close");
+assert.match(panels, /let skillsRequestSeq = 0[\s\S]*if \(requestSeq !== skillsRequestSeq\) return;/,
+  "offline skill planner must ignore stale responses after a newer query or close");
+assert.match(panels, /requestSeq: 0[\s\S]*if \(requestSeq !== NATIVE_UI\.requestSeq\) return;/,
+  "native triage must ignore stale results after the target path changes");
+assert.match(panels, /nativePath\.addEventListener\("input"[\s\S]{0,420}NATIVE_UI\.requestSeq \+= 1/,
+  "native triage must invalidate old results while editing its target path");
+assert.match(panels, /let pipeOptionsSeq = 0[\s\S]*if \(requestSeq !== pipeOptionsSeq\) return;/,
+  "pipeline diff option loading must ignore stale modal responses");
+assert.match(panels, /let pipeRunSeq = 0[\s\S]*if \(requestSeq !== pipeRunSeq\) return;/,
+  "pipeline diff results must ignore a run superseded by a newer run or close");
+assert.match(panels, /async function openPipeDiffModal\(\)[\s\S]{0,600}classList\.contains\("hidden"\)\) return;/,
+  "pipeline diff must not render after its modal was closed while loading");
+assert.match(app, /taInvalidatePanelModal[\s\S]{0,220}closeModal\(id\)/,
+  "global Escape must invalidate panel requests before hiding a modal");
 assert.match(app, /String\(h\.kind \|\| ""\)\.toLowerCase\(\) === "ubifs"/,
   "firmware extraction must only attach the optional key path to UBIFS requests");
 assert.match(app, /body\.key_path = keyPath/,

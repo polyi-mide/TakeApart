@@ -270,6 +270,29 @@ class Images(unittest.TestCase):
         self.assertTrue(header["valid"])
         self.assertEqual(header["arch"], "x86-64")
 
+    def test_macho_universal_table_is_bounded(self):
+        from takeapart import native_core
+        truncated = bytearray(8)
+        truncated[:4] = b"\xca\xfe\xba\xbe"
+        put(">I", truncated, 4, 1)
+        header = native_core.native_header(truncated)
+        self.assertFalse(header["valid"])
+        self.assertIn("记录表", header["reason"])
+        src = self.folder / "truncated-fat.macho"
+        src.write_bytes(truncated)
+        self.assertFalse(any(h["kind"] == "macho" for h in firmware.scan_firmware(str(src))["hits"]))
+
+        fat = bytearray(0x120)
+        fat[:4] = b"\xca\xfe\xba\xbe"
+        put(">I", fat, 4, 1)
+        put(">IIIII", fat, 8, 0x01000007, 3, 0x100, 0x20, 2)
+        valid = native_core.native_header(fat)
+        self.assertTrue(valid["valid"])
+        self.assertEqual(valid["nfat_arch"], 1)
+        self.assertFalse(valid["fat64"])
+        src.write_bytes(fat)
+        self.assertTrue(any(h["kind"] == "macho" for h in firmware.scan_firmware(str(src))["hits"]))
+
     def test_android_boot_v0_is_split_into_payloads(self):
         page = 4096
         kernel = b"KERNEL-PAYLOAD"

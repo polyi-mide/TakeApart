@@ -2294,7 +2294,12 @@ function wireEvents() {
       const open = $$(".modal").filter((m) => !m.classList.contains("hidden"));
       if (open.length) {
         e.preventDefault();
-        closeModal(open[open.length - 1].id);
+        const id = open[open.length - 1].id;
+        // Extended panels use this hook to invalidate an in-flight response
+        // before the global Escape handler hides their modal. Without it a
+        // slow task/skills/pipeline request could repopulate a closed dialog.
+        if (typeof window.taInvalidatePanelModal === "function") window.taInvalidatePanelModal(id);
+        closeModal(id);
         return;
       }
     }

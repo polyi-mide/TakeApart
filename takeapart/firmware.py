@@ -240,6 +240,8 @@ SIGNATURES = [
     ("macho", "Mach-O", b"\xfe\xed\xfa\xce", 0, None),
     ("macho", "Mach-O universal", b"\xca\xfe\xba\xbe", 0, None),
     ("macho", "Mach-O universal", b"\xbe\xba\xfe\xca", 0, None),
+    ("macho", "Mach-O universal 64", b"\xca\xfe\xba\xbf", 0, None),
+    ("macho", "Mach-O universal 64", b"\xbf\xba\xfe\xca", 0, None),
     ("pe", "PE", b"MZ", 0, None),
     ("gzip", "gzip", b"\x1f\x8b\x08", 0, None),
     ("xz", "xz", b"\xfd7zXZ\x00", 0, None),
@@ -337,10 +339,36 @@ def _macho_header_ok(data, pos, read_abs=None):
     if len(head) < 8:
         return False
     magic = bytes(head[:4])
-    if magic in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
-        order = ">" if magic == b"\xca\xfe\xba\xbe" else "<"
+    fat_specs = {
+        b"\xca\xfe\xba\xbe": (">", 20, 4),  # FAT_MAGIC
+        b"\xbe\xba\xfe\xca": ("<", 20, 4),  # FAT_CIGAM
+        b"\xca\xfe\xba\xbf": (">", 32, 8),  # FAT_MAGIC_64
+        b"\xbf\xba\xfe\xca": ("<", 32, 8),  # FAT_CIGAM_64
+    }
+    if magic in fat_specs:
+        order, record_size, width = fat_specs[magic]
         nfat = struct.unpack_from(order + "I", head, 4)[0]
-        return 0 < nfat <= 32 and (len(head) >= 8 or read_abs is not None)
+        table_size = 8 + nfat * record_size
+        if not 0 < nfat <= 32 or table_size > 4096:
+            return False
+        if len(head) < table_size:
+            if read_abs is None:
+                return False
+            head = read_abs(pos, table_size)
+        if len(head) < table_size:
+            return False
+        for index in range(nfat):
+            record = head[8 + index * record_size:8 + (index + 1) * record_size]
+            if len(record) < record_size:
+                return False
+            payload_off = int.from_bytes(record[8:8 + width], "big" if order == ">" else "little")
+            payload_size = int.from_bytes(record[8 + width:8 + width * 2],
+                                          "big" if order == ">" else "little")
+            if payload_size <= 0 or payload_off > (1 << 63) or payload_size > (1 << 63) - payload_off:
+                return False
+            if read_abs is not None and len(read_abs(pos + payload_off + payload_size - 1, 1)) != 1:
+                return False
+        return True
     spec = _MACHO_MAGIC.get(magic)
     if spec is None or len(head) < (32 if spec[1] == 64 else 28):
         return False

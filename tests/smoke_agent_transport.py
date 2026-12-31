@@ -106,6 +106,18 @@ def main():
         else:
             raise AssertionError("slow response was not bounded")
         assert time.monotonic() - started < 2.5
+        # A sub-second caller deadline must not be rounded up to the old
+        # one-second floor.  This catches slow local providers that otherwise
+        # made a configured 150 ms timeout wait for the full response.
+        started = time.monotonic()
+        try:
+            _post_json_interruptible(url, {"model": "test"},
+                                     {"Content-Type": "application/json"}, 0.15)
+        except (TimeoutError, RuntimeError, OSError):
+            pass
+        else:
+            raise AssertionError("150 ms response deadline was not enforced")
+        assert time.monotonic() - started < 0.8
         print("AGENT TRANSPORT SMOKE: PASS")
     finally:
         srv.shutdown()

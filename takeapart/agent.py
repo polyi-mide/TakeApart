@@ -56,6 +56,40 @@ AGENT_DEFAULTS = {
     "share_full_results": False,
 }
 
+
+def _config_int(value, default, minimum, maximum):
+    """Normalize a user-editable integer from config without crashing state APIs."""
+    try:
+        value = int(value)
+    except (TypeError, ValueError, OverflowError):
+        value = int(default)
+    return max(int(minimum), min(value, int(maximum)))
+
+
+def _config_float(value, default, minimum, maximum):
+    """Normalize a user-editable finite float from config."""
+    try:
+        value = float(value)
+        if not math.isfinite(value):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        value = float(default)
+    return max(float(minimum), min(value, float(maximum)))
+
+
+def _config_bool(value, default=False):
+    """Normalize booleans from hand-edited JSON without treating 'false' as true."""
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"1", "true", "yes", "on"}:
+            return True
+        if text in {"0", "false", "no", "off", ""}:
+            return False
+        return bool(default)
+    if value is None:
+        return bool(default)
+    return bool(value)
+
 TOOL_RESULT_MAX = 15000
 MAX_SESSIONS = 20  # 应用数据目录的 agent_sessions 最多保留的对话记录份数（含工具结果，可能敏感）
 TOOL_CACHE_MAX = 64  # 工具结果缓存条目上限（按目标路径 + 参数 + 文件时间戳隔离）
@@ -365,10 +399,14 @@ def _post_json_interruptible(url, body, headers, timeout, abort=None):
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise RuntimeError("模型接口地址必须是 http:// 或 https:// URL")
     endpoint = _validate_model_endpoint(parts)
-    limit = max(1.0, min(float(timeout or 120), 600.0))
+    # Keep sub-second deadlines intact.  The public setting normally uses a
+    # five-second minimum, but this transport helper is also used by tests and
+    # cancellation paths that need a short hard wall-clock bound.
+    limit = max(0.05, min(float(timeout or 120), 600.0))
     deadline = time.monotonic() + limit
     conn_cls = _PinnedHTTPSConnection if parts.scheme == "https" else _PinnedHTTPConnection
-    conn = conn_cls(endpoint["host"], endpoint["port"], endpoint["ip"], timeout=1.0)
+    conn = conn_cls(endpoint["host"], endpoint["port"], endpoint["ip"],
+                    timeout=min(1.0, limit))
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
@@ -1729,9 +1767,9 @@ class AgentManager:
             "model": cfg.get("model"),
             "cli_cmd": cfg.get("cli_cmd"),
             "max_steps": cfg.get("max_steps"),
-            "request_timeout": max(5, min(int(cfg.get("request_timeout") or 120), 600)),
-            "confirm_writes": bool(cfg.get("confirm_writes")),
-            "share_full_results": bool(cfg.get("share_full_results")),
+            "request_timeout": _config_int(cfg.get("request_timeout"), 120, 5, 600),
+            "confirm_writes": _config_bool(cfg.get("confirm_writes"), True),
+            "share_full_results": _config_bool(cfg.get("share_full_results"), False),
             "api_key_set": bool(key),
             "api_key_hint": ("…" + key[-4:]) if len(key) >= 3 else "",
             "api_key_error": self._key_error,
@@ -2068,7 +2106,7 @@ class AgentManager:
     def _run(self):
         cfg = self.load_config()
         try:
-            max_steps = max(1, min(int(cfg.get("max_steps") or 16), 40))
+            max_steps = _config_int(cfg.get("max_steps"), 16, 1, 40)
             for step in range(max_steps):
                 if self.abort.is_set():
                     self._event("note", text="已停止")
@@ -2396,7 +2434,7 @@ class AgentManager:
 
     def _approval_reason_for_config(self, spec, args, cfg):
         reason = self._approval_reason(spec, args)
-        if reason == "写操作" and not cfg.get("confirm_writes", True):
+        if reason == "写操作" and not _config_bool(cfg.get("confirm_writes"), True):
             return ""
         return reason
 
@@ -2479,7 +2517,7 @@ class AgentManager:
         url = base if base.endswith("/chat/completions") else base + "/chat/completions"
         wire = []
         summarize_tools = (not _is_local_base(base)
-                           and not bool(cfg.get("share_full_results")))
+                           and not _config_bool(cfg.get("share_full_results"), False))
         for m in self._wire_messages(summarize_tools=summarize_tools):
             if m.get("role") == "tool":
                 m = {"role": "tool", "tool_call_id": m.get("tool_call_id") or "",
@@ -2488,7 +2526,7 @@ class AgentManager:
         body = {
             "model": model,
             "messages": wire,
-            "temperature": float(cfg.get("temperature") or 0.2),
+            "temperature": _config_float(cfg.get("temperature"), 0.2, 0.0, 2.0),
             "stream": False,
         }
         tools = []
@@ -2505,7 +2543,7 @@ class AgentManager:
         try:
             data = _post_json_interruptible(
                 url, body, headers,
-                max(5, min(int(cfg.get("request_timeout") or 120), 600)),
+                _config_int(cfg.get("request_timeout"), 120, 5, 600),
                 abort=self.abort)
         except ModelHTTPError as e:
             if e.status in (401, 403):

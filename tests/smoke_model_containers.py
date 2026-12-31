@@ -183,7 +183,8 @@ def main():
         def msg(number, body):
             return fld(number, 2, vi(len(body)) + body)
 
-        tensor_desc = fld(1, 0, vi(5)) + fld(2, 0, vi(2)) + fld(2, 0, vi(3))
+        tensor_desc = (fld(1, 0, vi(5)) + fld(2, 0, vi(2)) +
+                       fld(2, 0, vi((1 << 64) - 1)) + fld(2, 0, vi(3)))
         lod_desc = msg(1, tensor_desc)
         var_type = fld(1, 0, vi(7)) + msg(3, lod_desc)
         var_desc = txt(1, "weight") + msg(2, var_type) + fld(3, 0, vi(1))
@@ -198,7 +199,7 @@ def main():
         paddle = modelfmt.analyze(paddle_path)
         assert paddle["format"] == "paddle_proto"
         assert paddle["counts"]["tensors"] == 1 and paddle["counts"]["layers"] == 1, paddle
-        assert paddle["tensors"][0]["shape"] == [2, 3]
+        assert paddle["tensors"][0]["shape"] == [2, -1, 3]
         assert paddle["tensors"][0]["persistable"] is True
         assert paddle["layers"][0]["op_type"] == "conv2d"
         assert any("pdiparams" in note for note in paddle["notes"])
