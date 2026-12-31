@@ -62,7 +62,7 @@ const S = {
   proj: { list: [], id: "", doc: null },
   hw: {
     state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null, cross: null, pipeline: null,
-    crossRunSeq: 0, openSeq: 0, viewSeq: 0, serialSeq: 0, debugSeq: 0,
+    crossRunSeq: 0, openSeq: 0, viewSeq: 0, serialSeq: 0, debugSeq: 0, closeBusy: false,
     showHiddenText: false,
     evidenceFilter: { query: "", layer: "", provenance: "", minConfidence: "", expanded: false }, evidenceZoom: 1,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
@@ -4671,6 +4671,10 @@ async function hwSyncState() {
 }
 
 async function hwClose() {
+  if (S.hw.closeBusy) return;
+  S.hw.closeBusy = true;
+  const closeBtn = $("#btnHwClose");
+  if (closeBtn) closeBtn.disabled = true;
   // Invalidate an in-flight pipeline before waiting for the backend. This
   // prevents a slow close response from allowing old evidence to reappear.
   S.hw.crossRunSeq = (S.hw.crossRunSeq || 0) + 1;
@@ -4686,6 +4690,9 @@ async function hwClose() {
   if (serialPass) serialPass.value = "";
   const serialBtn = $("#btnHwSerialProbe");
   if (serialBtn) { serialBtn.disabled = false; serialBtn.textContent = "只读采集"; }
+  // Invalidate HWMAP/DTB cross-layer requests before the backend close call.
+  // A slow close must not let a late mapping response describe the old board.
+  if (window.taOnHwClosed) window.taOnHwClosed();
   S.hw.state = null;
   S.hw.cross = null;
   S.hw.pipeline = null;
@@ -4729,7 +4736,6 @@ async function hwClose() {
   $("#hwStatusLine").textContent = "";
   $("#hwViewport").innerHTML = "";
   if (window.taSyncHwViews) window.taSyncHwViews(null);
-  if (window.taOnHwClosed) window.taOnHwClosed();
   hwApplyTextVisibility();
   hwResetPreviewSrc();
   $("#hwViewport").classList.add("hidden");
@@ -4742,6 +4748,8 @@ async function hwClose() {
   $("#hwEmpty").innerHTML = '<div class="hwemptytitle">打开硬件文件</div>' +
     '<div>Altium 原理图、PCB、封装库和工程 · KiCad 6–8 (.kicad_sch / .kicad_pcb) · PDF 引脚表</div>' +
     '<div class="dim small">本地离线解析，无需安装 EDA 软件。扫描版 PDF 自动使用 Windows OCR</div>';
+  S.hw.closeBusy = false;
+  if (closeBtn) closeBtn.disabled = false;
 }
 
 function wireHardware() {

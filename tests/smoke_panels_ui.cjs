@@ -57,6 +57,8 @@ assert.match(app, /S\.hw\.serialSeq\s*=\s*\(S\.hw\.serialSeq\s*\|\|\s*0\)\s*\+\s
   "closing hardware must invalidate serial work and re-enable the probe button");
 assert.match(app, /async function hwClose\(\)[\s\S]*S\.hw\.serialSeq[\s\S]*await api\("\/api\/hw\/close"/,
   "serial work must be invalidated before waiting for the hardware close request");
+assert.match(app, /async function hwClose\(\)[\s\S]*window\.taOnHwClosed\(\)[\s\S]*await api\("\/api\/hw\/close"/,
+  "HWMAP cross-layer work must be invalidated before waiting for hardware close");
 assert.match(app, /async function hwRenderDebug\(\)[\s\S]*const state = S\.hw\.state[\s\S]*const seq = \+\+S\.hw\.debugSeq[\s\S]*if \(state !== S\.hw\.state \|\| seq !== S\.hw\.debugSeq\) return;/,
   "stale hardware debug responses must not repopulate a closed or replaced board");
 assert.match(app, /await hwLoadSvg\(st\.path, viewSeq\);[\s\S]*catch \(e\) \{[\s\S]*if \(openSeq !== S\.hw\.openSeq \|\| viewSeq !== S\.hw\.viewSeq\) return false;/,
