@@ -1126,6 +1126,7 @@ class GdbSession:
             emit(read_new())
             if at["popen"].poll() is not None:
                 emit(read_new(), final=True)
+                lifecycle.untrack(at["popen"])
                 break
 
     def _cleanup_attach(self):
