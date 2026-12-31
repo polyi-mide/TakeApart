@@ -127,6 +127,8 @@ assert.match(app, /function hwPipelineSourceSignature\(body\)[\s\S]*static: Stri
   "cross-layer results must bind to the current asset and static target signature");
 assert.match(app, /const sourceSig = hwPipelineSourceSignature\(pbody\)[\s\S]*sourceSig === hwPipelineSourceSignature\(hwBuildPipelineBody\(\)\)/,
   "cross-layer completion must discard results when an input asset changed while running");
+assert.match(app, /async function hwResumeSession\(sessionId\)[\s\S]*const resumeSeq = \(S\.hw\.resumeSeq \|\| 0\) \+ 1[\s\S]*if \(resumeSeq !== S\.hw\.resumeSeq\) return;/,
+  "resuming a stored cross-layer session must ignore a late response after a newer session or board change");
 assert.match(app, /let openRequestSeq = 0[\s\S]*const requestSeq = \+\+openRequestSeq[\s\S]*pollOpenJob\(requestSeq\)/,
   "static opening must bind the Ghidra job to one request generation");
 assert.match(app, /async function pollOpenJob\(requestSeq = openRequestSeq\)[\s\S]*if \(requestSeq !== openRequestSeq\) return false;/,

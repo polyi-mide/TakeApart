@@ -67,7 +67,7 @@ const S = {
   proj: { list: [], id: "", doc: null },
   hw: {
     state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null, cross: null, pipeline: null,
-    crossRunSeq: 0, openSeq: 0, viewSeq: 0, serialSeq: 0, debugSeq: 0, closeBusy: false,
+    crossRunSeq: 0, resumeSeq: 0, openSeq: 0, viewSeq: 0, serialSeq: 0, debugSeq: 0, closeBusy: false,
     showHiddenText: false,
     evidenceFilter: { query: "", layer: "", provenance: "", minConfidence: "", expanded: false }, evidenceZoom: 1,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
@@ -2750,6 +2750,7 @@ async function openHardware(path) {
     S.hw.evidenceFilter = { query: "", layer: "", provenance: "", minConfidence: "", expanded: false };
     S.hw.evidenceZoom = 1;
     S.hw.crossRunSeq = (S.hw.crossRunSeq || 0) + 1;
+    S.hw.resumeSeq = (S.hw.resumeSeq || 0) + 1;
     S.hw.showHiddenText = false;
     S.hw.mode = st.has_preview ? "preview" : "vector";
     $("#hwPath").value = st.path || path;
@@ -4020,6 +4021,8 @@ async function hwLoadSessions() {
 
 async function hwResumeSession(sessionId) {
   if (!sessionId) return;
+  const resumeSeq = (S.hw.resumeSeq || 0) + 1;
+  S.hw.resumeSeq = resumeSeq;
   try {
     let report;
     try {
@@ -4035,10 +4038,12 @@ async function hwResumeSession(sessionId) {
         method: "POST", body: { allow_changed_inputs: true },
       });
     }
+    if (resumeSeq !== S.hw.resumeSeq) return;
     S.hw.pipeline = report;
     hwRenderCross();
     toast("分析会话已恢复并重新生成报告", "ok", 3500);
   } catch (e) {
+    if (resumeSeq !== S.hw.resumeSeq) return;
     toast(e.message, "error", 6000);
   }
 }
@@ -4725,6 +4730,7 @@ async function hwClose() {
   // Invalidate an in-flight pipeline before waiting for the backend. This
   // prevents a slow close response from allowing old evidence to reappear.
   S.hw.crossRunSeq = (S.hw.crossRunSeq || 0) + 1;
+  S.hw.resumeSeq = (S.hw.resumeSeq || 0) + 1;
   S.hw.openSeq = (S.hw.openSeq || 0) + 1;
   S.hw.viewSeq = (S.hw.viewSeq || 0) + 1;
   // Invalidate serial work before waiting for the backend close response so a
