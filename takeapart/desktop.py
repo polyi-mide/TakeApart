@@ -259,8 +259,8 @@ def open_fallback_window(url):
 def _capture_webview_pid(win, pid_set):
     """提取 pywebview WinForms 窗口底层 WebView2 的 BrowserProcessId（msedgewebview2.exe）。
 
-    注意：CoreWebView2 属性只能在 WinForms STA UI 线程读取；pywebview 的 loaded/closed 事件跑在后台线程，
-    直接访问会抛 InvalidOperationException，因此必须通过 native.Invoke 切回 UI 线程读取。
+    注意：CoreWebView2 属性只能在 WinForms STA UI 线程读取；pywebview 的 loaded/closed 事件跑在后台线程。
+    关闭事件不能用同步 ``Invoke``，因为 WinForms 可能正在退出消息循环，调用方会永久等待。
     """
     try:
         native = getattr(win, "native", None)
@@ -278,13 +278,17 @@ def _capture_webview_pid(win, pid_set):
             except Exception:
                 pass
 
-        try:
-            from System import Func, Type
-            if getattr(native, "InvokeRequired", False):
-                native.Invoke(Func[Type](_read))
-            else:
-                _read()
-        except Exception:
+        if getattr(native, "InvokeRequired", False):
+            # loaded/closed 都可能由 pywebview 的事件线程触发。BeginInvoke 只排队，
+            # 不等待 UI/COM 线程，避免关窗时把事件线程和 WinForms 互相锁住。
+            try:
+                from System import Action
+                begin = getattr(native, "BeginInvoke", None)
+                if callable(begin) and not getattr(native, "IsDisposed", False):
+                    begin(Action(_read))
+            except Exception:
+                pass
+        else:
             _read()
     except Exception:
         pass
@@ -299,21 +303,17 @@ def _dispose_webview_window(win, pid_set=None):
     """
     if win is None:
         return
-    if pid_set is not None:
-        _capture_webview_pid(win, pid_set)
     try:
         native = getattr(win, "native", None)
         if native is None:
             return
-        try:
-            from Microsoft.Win32 import SystemEvents
-            SystemEvents.UserPreferenceChanged -= native.on_system_theme_changed
-        except Exception:
-            pass
 
         def _do_dispose():
-            if pid_set is not None:
-                _capture_webview_pid(win, pid_set)
+            try:
+                from Microsoft.Win32 import SystemEvents
+                SystemEvents.UserPreferenceChanged -= native.on_system_theme_changed
+            except Exception:
+                pass
             try:
                 wv = getattr(native, "webview", None)
                 if wv is not None:
@@ -326,14 +326,22 @@ def _dispose_webview_window(win, pid_set=None):
             except Exception:
                 pass
 
-        try:
-            from System import Func, Type
-            if getattr(native, "InvokeRequired", False) and not getattr(native, "IsDisposed", False):
-                native.Invoke(Func[Type](_do_dispose))
-            else:
-                _do_dispose()
-        except Exception:
-            _do_dispose()
+        if getattr(native, "IsDisposed", False):
+            return
+        if getattr(native, "InvokeRequired", False):
+            # Never synchronously Invoke from a pywebview closed callback. The
+            # native window may already be waiting for that callback to return.
+            try:
+                from System import Action
+                begin = getattr(native, "BeginInvoke", None)
+                if callable(begin):
+                    begin(Action(_do_dispose))
+            except Exception:
+                # The process-level cleanup in main() will still collect the
+                # BrowserProcessId. Skipping is safer than blocking shutdown.
+                pass
+            return
+        _do_dispose()
     except Exception:
         pass
 
@@ -418,6 +426,9 @@ class DesktopApi:
 
         def _on_closed(k=kind, w_ref=child):
             self._children.pop(k, None)
+            # Do not capture the PID here. The closed callback is raised from
+            # pywebview's event thread and CoreWebView2 access would require a
+            # synchronous UI Invoke at exactly the point the window is closing.
             _dispose_webview_window(w_ref, self._browser_pids)
 
         child.events.loaded += _on_loaded
@@ -429,10 +440,27 @@ class DesktopApi:
         self._children.clear()
         for child in items:
             _capture_webview_pid(child, self._browser_pids)
-            try:
-                child.destroy()
-            except Exception:
-                pass
+            def _destroy(w_ref=child):
+                try:
+                    w_ref.destroy()
+                except Exception:
+                    pass
+
+            # ``pywebview.Window.destroy`` itself performs a synchronous
+            # WinForms Invoke.  The main ``closing`` event is also delivered
+            # from an event thread, so queue the destroy onto the native UI
+            # control instead of blocking the close callback here.
+            native = getattr(child, "native", None)
+            if native is not None and getattr(native, "InvokeRequired", False):
+                try:
+                    from System import Action
+                    begin = getattr(native, "BeginInvoke", None)
+                    if callable(begin):
+                        begin(Action(_destroy))
+                except Exception:
+                    pass
+            else:
+                _destroy()
             _dispose_webview_window(child, self._browser_pids)
 
 
