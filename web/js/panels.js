@@ -832,7 +832,9 @@
 
     // Close any newly added modal cleanly with Escape.
     document.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape") return;
+      // app.js closes the topmost modal first. Do not let this secondary
+      // listener close a second stacked dialog from the same key event.
+      if (e.key !== "Escape" || e.defaultPrevented) return;
       for (const id of ["nativeModal", "taskModal", "pipeDiffModal", "skillsModal"]) {
         const m = $("#" + id);
         if (m && !m.classList.contains("hidden")) {

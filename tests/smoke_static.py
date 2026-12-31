@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from takeapart.static_engine import StaticEngine
+from takeapart import lifecycle
 
 DATA = ROOT / "data"
 SAMPLE = ROOT / "samples" / "keygenme.exe"
@@ -29,6 +30,11 @@ def main():
         job = wait_job(eng)
         print("    job:", job["state"], job.get("error") or "")
         meta = job["meta"]
+        worker_pid = eng.worker_pid()
+        assert worker_pid and any(
+            row.get("pid") == worker_pid and row.get("alive")
+            for row in lifecycle.tracked_process_snapshot().get("rows", [])
+        ), "Ghidra worker must remain lifecycle-tracked while open"
         print("    meta:", {k: meta[k] for k in ("format", "proc", "bits", "base", "entry", "func_count")})
 
         print("[2] functions")

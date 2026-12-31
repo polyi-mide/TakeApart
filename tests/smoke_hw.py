@@ -86,11 +86,15 @@ else:
 print("[4] project file + reset")
 with tempfile.TemporaryDirectory() as td:
     proj = Path(td) / "demo.PrjPcb"
-    proj.write_text("[Document1]\nDocumentPath=demo.PcbDoc\n", encoding="utf-8")
+    # The same PCB can be listed with two relative spellings.  The project
+    # loader should resolve and parse it once, instead of retaining duplicate
+    # board entries and wasting memory.
+    proj.write_text("[Document1]\nDocumentPath=demo.PcbDoc\n[Document2]\nDocumentPath=./demo.PcbDoc\n", encoding="utf-8")
     (Path(td) / "demo.PcbDoc").write_bytes(b"")
     st = HW.open(str(proj))
     print("    docs:", st["documents"])
-    assert st["kind"] == "project" and st["documents"] == ["demo.PcbDoc"]
+    assert st["kind"] == "project" and st["documents"] == ["demo.PcbDoc", "./demo.PcbDoc"]
+    assert st["summary"]["pcbs"] == 1, st["summary"]
     assert st["has_svg"] and not st["has_preview"]
 HW.reset()
 assert HW.state() == {"open": False}

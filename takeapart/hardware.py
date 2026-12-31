@@ -3581,12 +3581,17 @@ def _load_project_impl(path):
         warnings.append("工程文档超过 %d 份，仅处理前 %d 份" % (MAX_PROJECT_DOCUMENTS, MAX_PROJECT_DOCUMENTS))
     parsed = []
     pcb_files = []
+    seen_resolved_docs = set()
     total_document_bytes = 0
     for rel in docs:
         low = rel.lower()
         if low.endswith(".pcbdoc"):
             rp = _resolve_proj_doc(base, rel)
             if rp is not None:
+                doc_key = os.path.normcase(os.path.abspath(str(rp)))
+                if doc_key in seen_resolved_docs:
+                    continue
+                seen_resolved_docs.add(doc_key)
                 try:
                     sz = rp.stat().st_size
                 except OSError:
@@ -3599,6 +3604,10 @@ def _load_project_impl(path):
         if p is None:
             warnings.append("工程引用的原理图不存在：%s" % rel)
             continue
+        doc_key = os.path.normcase(os.path.abspath(str(p)))
+        if doc_key in seen_resolved_docs:
+            continue
+        seen_resolved_docs.add(doc_key)
         try:
             doc_size = int(p.stat().st_size)
             if doc_size > MAX_PROJECT_DOCUMENT_BYTES:

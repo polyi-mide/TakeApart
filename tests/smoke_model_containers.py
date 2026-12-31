@@ -205,6 +205,35 @@ def main():
         assert any("pdiparams" in note for note in paddle["notes"])
         params = modelfmt.analyze(Path(tmp) / "inference.pdiparams")
         assert params["format"] == "paddle_params" and params["counts"]["metadata_names"] == 0
+
+        # Caffe binary NetParameter is protobuf as well.  The parser should
+        # expose its bounded layer/blob envelope instead of returning an empty
+        # generic container report, while leaving weight bytes opaque.
+        blob = fld(1, 0, vi(1)) + fld(2, 0, vi(3)) + fld(3, 0, vi(4))
+        blob += fld(4, 0, vi(5)) + fld(5, 2, vi(8) + b"\0" * 8)
+        # Legacy V1LayerParameter uses bottom=2, top=3, name=4, type=5,
+        # blobs=6.  Keep this fixture faithful to caffe.proto so field
+        # interpretation cannot regress while testing the parser.
+        caffe_layer = txt(2, "data") + txt(3, "conv1") + txt(4, "conv1")
+        caffe_layer += fld(5, 0, vi(4)) + msg(6, blob)
+        caffe_layer2 = txt(2, "conv1") + txt(3, "conv1") + txt(4, "relu1")
+        caffe_layer2 += fld(5, 0, vi(18))
+        caffe_path = Path(tmp) / "synthetic.caffemodel"
+        caffe_path.write_bytes(msg(2, caffe_layer) + msg(2, caffe_layer2))
+        caffe = modelfmt.analyze(caffe_path)
+        assert caffe["format"] == "protobuf"
+        assert caffe["counts"]["layers"] == 2 and caffe["counts"]["blobs"] == 1, caffe
+        assert caffe["layers"][0]["name"] == "conv1"
+        assert caffe["layers"][0]["type"] == "CONVOLUTION"
+        assert caffe["layers"][0]["blob_bytes"] == 18, caffe
+        modern_path = Path(tmp) / "modern.caffemodel"
+        modern_layer = txt(1, "modern_conv") + txt(2, "Convolution")
+        modern_layer += txt(3, "data") + txt(4, "modern_conv") + msg(7, blob)
+        modern_path.write_bytes(msg(100, modern_layer))
+        modern = modelfmt.analyze(modern_path)
+        assert modern["counts"]["layers"] == 1 and modern["counts"]["blobs"] == 1, modern
+        assert modern["layers"][0]["name"] == "modern_conv"
+        assert modern["layers"][0]["type"] == "Convolution"
     print("MODEL CONTAINERS: PASS")
 
 

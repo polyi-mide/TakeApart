@@ -214,7 +214,9 @@ jobs:
         run: python tests/smoke_probe.py
 
       - name: Debugger and worker lifecycle
-        run: python tests/smoke_runtime_fixes.py
+        run: |
+          python tests/smoke_runtime_fixes.py
+          python tests/smoke_debug.py
 
       - name: API and assistant end-to-end smoke
         shell: pwsh

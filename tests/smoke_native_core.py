@@ -101,6 +101,17 @@ def main():
     assert malformed["image"]["valid"] is False
     assert malformed["stats"]["functions"] == 0
 
+    # A universal Mach-O table whose slice points beyond EOF is still a
+    # truncated container.  It must not be marked valid merely because the
+    # fat header itself fits the bounded prefix.
+    fat = bytearray(b"\xca\xfe\xba\xbe" + (1).to_bytes(4, "big"))
+    fat += (7).to_bytes(4, "big") + (3).to_bytes(4, "big")
+    fat += (0x100).to_bytes(4, "big") + (0x200).to_bytes(4, "big")
+    fat += (0).to_bytes(4, "big")
+    fat_image = native_core.load_image(fat, name="truncated-fat")
+    assert fat_image["format"] == "Mach-O universal" and not fat_image["valid"], fat_image
+    assert "载荷" in fat_image["reason"], fat_image
+
     # Malformed ELF files can advertise many overlapping PT_LOAD segments.
     # The loader's total segment budget must prevent repeated copies of the
     # same bounded byte window from multiplying memory use.

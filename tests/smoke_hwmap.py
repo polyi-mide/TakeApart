@@ -249,6 +249,25 @@ def test_dtb_and_container(tmp: Path):
     assert any("0x2400" in n for n in hm_emb["notes"]), hm_emb["notes"]
     hm_off = svd_dtb.load_hw_map(str(img_path), offset=0x2400)
     assert hm_off["chosen"]["console"]["base_hex"] == "0xfeb50000"
+    try:
+        svd_dtb.load_hw_map(str(img_path), offset=-1)
+    except ValueError as exc:
+        assert "非负整数" in str(exc), exc
+    else:
+        raise AssertionError("negative FDT offset was silently auto-scanned")
+    malformed = bytearray(container)
+    # Keep the magic and size plausible, but point the structure block outside
+    # the declared blob. Explicit-offset loading must reject this instead of
+    # returning a partial empty map.
+    struct.pack_into(">I", malformed, 0x2400 + 8, 0x7FFFFFF0)
+    bad_path = tmp / "bad-resource.img"
+    bad_path.write_bytes(malformed)
+    try:
+        svd_dtb.load_hw_map(str(bad_path), offset=0x2400)
+    except ValueError as exc:
+        assert "结构偏移" in str(exc), exc
+    else:
+        raise AssertionError("malformed explicit FDT offsets were accepted")
     # 验证剥离 /__symbols__（仅保留 /aliases serial2 + ethernet0）以及多段 reg-names（PCIe apb+dbi）与零循环引用垃圾
     stripped_fdt = _build_fdt({
         "model": "Stripped DTB Test",

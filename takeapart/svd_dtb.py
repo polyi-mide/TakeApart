@@ -2009,16 +2009,30 @@ def load_hw_map(path: str, offset: int = 0) -> dict:
     p = Path(str(path or "").strip().strip('"')).expanduser()
     if not p.is_file():
         raise RuntimeError(f"文件不存在：{p}")
-    if offset and int(offset) > 0:
-        off = int(offset)
+    # An explicit negative offset used to be silently treated as zero and
+    # triggered an unrelated auto-scan.  Reject it at the API boundary so a
+    # caller cannot accidentally inspect a different embedded FDT than the
+    # one it requested.
+    try:
+        off = int(offset or 0)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("设备树偏移必须为非负整数") from exc
+    if off < 0:
+        raise ValueError("设备树偏移必须为非负整数")
+    if off:
         with p.open("rb") as f:
             f.seek(off)
             hdr = f.read(40)
             if len(hdr) < 40 or hdr[:4] != b"\xd0\x0d\xfe\xed":
                 raise ValueError(f"偏移 0x{off:x} 处不是合法的二进制设备树（FDT magic 0xd00dfeed）")
-            tsize = struct.unpack_from(">I", hdr, 4)[0]
+            tsize, off_struct, off_strings = struct.unpack_from(">III", hdr, 4)
+            version, last_version = struct.unpack_from(">II", hdr, 20)
             if not (48 <= tsize <= MAX_FDT_BLOB_BYTES):
                 raise ValueError(f"偏移 0x{off:x} 处设备树大小异常（{tsize} 字节）")
+            if (not 40 <= off_struct < tsize or not 40 <= off_strings < tsize
+                    or version < 2 or version > 32 or last_version < 2
+                    or last_version > version):
+                raise ValueError(f"偏移 0x{off:x} 处设备树结构偏移或版本无效")
             f.seek(off)
             blob = f.read(tsize)
         root, aliases, ph_map = _parse_fdt_tree(blob)

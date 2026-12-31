@@ -1966,7 +1966,129 @@ def _analyze_protobuf(p: Path, size: int):
     summary = [["格式", "Protobuf 容器"], ["文件大小", _fmt_bytes(size)],
                ["头部可打印比例", f"{ratio:.0%}"],
                ["头 16 字节", " ".join(f"{b:02x}" for b in head[:16])]]
-    notes = ["未识别具体 protobuf 架构（可能是 CoreML / Caffe / Paddle 等）；v1 做容器级探测，可查看字符串与十六进制"]
+    notes = ["未识别具体 protobuf 架构（可能是 CoreML / Paddle 等）；可查看字符串与十六进制"]
+
+    # Caffe binary models are protobuf messages too, but the generic container
+    # result used to discard the most useful information.  Parse only the
+    # bounded NetParameter/LayerParameter envelope here.  Blob payloads remain
+    # opaque, so this never materializes the 50+ MiB weight arrays.
+    if p.suffix.lower() == ".caffemodel":
+        layers = []
+        layer_types = Counter()
+        blob_count = 0
+        blob_bytes = 0
+        truncated = False
+        # caffe.proto V1LayerParameter.LayerType.  The numeric values are
+        # sparse and differ from the field numbers in LayerParameter.
+        legacy_types = {
+            0: "NONE", 1: "ACCURACY", 2: "BNLL", 3: "CONCAT",
+            4: "CONVOLUTION", 5: "DATA", 6: "DROPOUT",
+            7: "EUCLIDEAN_LOSS", 8: "FLATTEN", 9: "HDF5_DATA",
+            10: "HDF5_OUTPUT", 11: "IM2COL", 12: "IMAGE_DATA",
+            13: "INFOGAIN_LOSS", 14: "INNER_PRODUCT", 15: "LRN",
+            16: "MULTINOMIAL_LOGISTIC_LOSS", 17: "POOLING", 18: "RELU",
+            19: "SIGMOID", 20: "SOFTMAX", 21: "SOFTMAX_LOSS",
+            22: "SPLIT", 23: "TANH", 24: "WINDOW_DATA",
+            25: "ELTWISE", 26: "POWER", 27: "SIGMOID_CROSS_ENTROPY_LOSS",
+            28: "HINGE_LOSS", 29: "MEMORY_DATA", 30: "ARGMAX",
+            31: "THRESHOLD", 32: "DUMMY_DATA", 33: "SLICE",
+            34: "MVN", 35: "ABSVAL", 36: "SILENCE",
+            37: "CONTRASTIVE_LOSS", 38: "EXP", 39: "DECONVOLUTION",
+        }
+        try:
+            with open(p, "rb") as fp:
+                mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+                try:
+                    root_fields = 0
+                    for fn, wt, span, _ in _pb_fields(mm, 0, size):
+                        root_fields += 1
+                        if root_fields > 10000:
+                            truncated = True
+                            break
+                        # Caffe's legacy NetParameter stores layers in field 2,
+                        # while current exports use field 100.
+                        if wt != 2 or fn not in (2, 100):
+                            continue
+                        name = ""
+                        layer_type = ""
+                        legacy_type = None
+                        bottoms, tops = [], []
+                        local_blobs = 0
+                        local_blob_bytes = 0
+                        layer_fields = []
+                        for field_index, field_row in enumerate(_pb_fields(mm, span[0], span[1])):
+                            if field_index >= 20000:
+                                truncated = True
+                                break
+                            layer_fields.append(field_row)
+                        # Legacy V1LayerParameter has type=5 (varint),
+                        # bottom=2, top=3, name=4, blobs=6. Modern
+                        # LayerParameter has name=1, type=2, bottom=3,
+                        # top=4, blobs=7. Decide from the legacy enum field
+                        # before interpreting repeated strings.
+                        for lf, lwt, value, _ in layer_fields:
+                            if lwt == 0 and lf == 5:
+                                legacy_type = int(value)
+                                break
+                        try:
+                            for lf, lwt, value, _ in layer_fields:
+                                if lwt == 2 and lf in (1, 2, 3, 4):
+                                    text = _pb_text(mm, value, 256)
+                                    if legacy_type is not None:
+                                        if lf == 2:
+                                            bottoms.append(text)
+                                        elif lf == 3:
+                                            tops.append(text)
+                                        elif lf == 4:
+                                            name = name or text
+                                    else:
+                                        if lf == 1:
+                                            name = text
+                                        elif lf == 2:
+                                            layer_type = text
+                                        elif lf == 3:
+                                            bottoms.append(text)
+                                        elif lf == 4:
+                                            tops.append(text)
+                                elif lwt == 2 and lf in ((6,) if legacy_type is not None else (7,)):
+                                    local_blobs += 1
+                                    local_blob_bytes += value[1] - value[0]
+                        except _PBError:
+                            truncated = True
+                        # Legacy V1 layers carry their display name in field 4
+                        # and the authoritative enum type in field 5.
+                        if legacy_type is not None:
+                            layer_type = legacy_types.get(legacy_type, f"TYPE_{legacy_type}")
+                        layer_type = _clip(layer_type or "?", 80)
+                        layer_types[layer_type] += 1
+                        blob_count += local_blobs
+                        blob_bytes += local_blob_bytes
+                        if len(layers) < MAX_EXT_OPS:
+                            layers.append({"name": _clip(name or f"layer_{len(layers) + 1}", 160),
+                                           "type": layer_type,
+                                           "bottom": bottoms[:8], "top": tops[:8],
+                                           "blobs": local_blobs,
+                                           "blob_bytes": local_blob_bytes})
+                        else:
+                            truncated = True
+                finally:
+                    mm.close()
+        except (OSError, _PBError, ValueError):
+            truncated = True
+        if layers:
+            top_types = [[name, count] for name, count in layer_types.most_common(40)]
+            summary = [["格式", "Caffe 模型（protobuf）"], ["文件大小", _fmt_bytes(size)],
+                       ["层数", sum(layer_types.values())], ["权重 Blob", blob_count],
+                       ["权重 Blob 字节", _fmt_bytes(blob_bytes)],
+                       ["层类型", ", ".join(f"{name}×{count}" for name, count in top_types[:8])]]
+            notes = []
+            if truncated:
+                notes.append(f"层列表超过 {MAX_EXT_OPS} 行或存在截断，仅展示前 {MAX_EXT_OPS} 层")
+            return {"summary": summary, "metadata": [], "tensors": [],
+                    "tensor_types": top_types, "layers": layers, "findings": [],
+                    "notes": notes, "truncated": truncated,
+                    "counts": {"layers": sum(layer_types.values()), "blobs": blob_count}}
+        notes.insert(0, "Caffe protobuf 未解析出层记录，文件可能使用非标准导出格式")
     return {"summary": summary, "metadata": [], "tensors": [], "tensor_types": [],
             "findings": [], "notes": notes, "counts": {}}
 

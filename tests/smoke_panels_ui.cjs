@@ -54,6 +54,24 @@ assert.match(panels, /let taskRequestSeq = 0[\s\S]*if \(requestSeq !== taskReque
   "task center must ignore stale responses after a newer refresh or close");
 assert.match(panels, /let skillsRequestSeq = 0[\s\S]*if \(requestSeq !== skillsRequestSeq\) return;/,
   "offline skill planner must ignore stale responses after a newer query or close");
+assert.match(features, /const HWMAP_UI = \{[\s\S]*requestSeq: 0 \}/,
+  "hardware map UI must keep a request sequence for state and correlation calls");
+assert.match(features, /async function refreshHwmapData\(preferTab\)[\s\S]*const requestSeq = \+\+HWMAP_UI\.requestSeq[\s\S]*if \(requestSeq !== HWMAP_UI\.requestSeq\) return false;/,
+  "hardware map refresh must discard stale state or MMIO responses");
+assert.match(features, /window\.taLoadHwmap = async function[\s\S]*const requestSeq = \+\+HWMAP_UI\.requestSeq[\s\S]*if \(requestSeq !== HWMAP_UI\.requestSeq\) return;/,
+  "hardware map loading must not render a superseded target");
+assert.match(features, /const runHwmapCorrelate = async[\s\S]*const requestSeq = \+\+HWMAP_UI\.requestSeq[\s\S]*if \(requestSeq !== HWMAP_UI\.requestSeq\) return;/,
+  "SVD/DTB correlation must ignore a response after another map request");
+assert.match(features, /window\.taOnStaticClosed = function \(\) \{[\s\S]*HWMAP_UI\.requestSeq \+= 1;/,
+  "closing a static target must invalidate a pending hardware map load");
+assert.match(features, /async function refreshStaticAfterHwmap\(requestSeq = HWMAP_UI\.requestSeq\)[\s\S]*return requestSeq === HWMAP_UI\.requestSeq;/,
+  "hardware map static refresh must stop when its request is superseded");
+assert.match(features, /\} catch \(e\) \{[\s\S]*if \(requestSeq !== HWMAP_UI\.requestSeq\) return;[\s\S]*加载失败：/,
+  "stale hardware map failures must not overwrite the current modal");
+assert.match(features, /finally \{[\s\S]*if \(requestSeq === HWMAP_UI\.requestSeq && btn\)/,
+  "an old hardware map load must not re-enable a newer request's button");
+assert.match(features, /const requestSeq = \+\+HWMAP_UI\.requestSeq;[\s\S]*api\("\/api\/hwmap\/close"[\s\S]*if \(requestSeq !== HWMAP_UI\.requestSeq\) return;/,
+  "closing the hardware map must ignore a late close response");
 assert.match(panels, /requestSeq: 0[\s\S]*if \(requestSeq !== NATIVE_UI\.requestSeq\) return;/,
   "native triage must ignore stale results after the target path changes");
 assert.match(panels, /nativePath\.addEventListener\("input"[\s\S]{0,420}NATIVE_UI\.requestSeq \+= 1/,
@@ -74,6 +92,18 @@ assert.match(app, /async function pollOpenJob\(requestSeq = openRequestSeq\)[\s\
   "static job polling must discard a response after the target is closed");
 assert.match(app, /async function staticClose\(silent = false, invalidate = true\)[\s\S]*if \(invalidate\) openRequestSeq \+= 1;/,
   "closing a static target must invalidate in-flight open requests");
+assert.match(app, /resources: \{ last: null, busy: false, requestSeq: 0 \}[\s\S]*const requestSeq = \+\+S\.resources\.requestSeq[\s\S]*S\.resources\.busy = true[\s\S]*if \(requestSeq !== S\.resources\.requestSeq\) return;/,
+  "resource telemetry must serialize refreshes and ignore stale responses");
+assert.match(app, /async function releaseResources\(\)[\s\S]*finally \{[\s\S]*S\.resources\.busy = false;[\s\S]*await refreshResources\(\);/,
+  "resource release must refresh after clearing its busy flag");
+assert.match(app, /function openModal\(id\) \{[\s\S]*const el = \$\("#" \+ id\)[\s\S]*if \(el\) el\.classList\.remove\("hidden"\)/,
+  "optional popup pages must tolerate a missing modal element");
+assert.match(app, /el\.setAttribute\("role", "dialog"\)[\s\S]*el\.setAttribute\("aria-hidden", "false"\)/,
+  "modal opening must expose a dialog role and visible accessibility state");
+assert.match(app, /function closeModal\(id\)[\s\S]*el\.setAttribute\("aria-hidden", "true"\)[\s\S]*previous\.focus\(\)/,
+  "modal closing must hide the dialog and restore keyboard focus");
+assert.match(panels, /document\.addEventListener\("keydown", \(e\) => \{[\s\S]*e\.key !== "Escape" \|\| e\.defaultPrevented\) return;/,
+  "panel Escape handling must not close a second stacked modal after the global handler");
 assert.match(app, /String\(h\.kind \|\| ""\)\.toLowerCase\(\) === "ubifs"/,
   "firmware extraction must only attach the optional key path to UBIFS requests");
 assert.match(app, /body\.key_path = keyPath/,

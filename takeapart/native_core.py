@@ -158,6 +158,12 @@ def _parse_macho_header(raw, base=0):
             if payload_off > (1 << 63) or payload_size > (1 << 63) - payload_off:
                 return {"format": "Mach-O universal", "valid": False,
                         "reason": "fat 架构记录的载荷范围溢出"}
+            # A fat header is not valid merely because its table fits.  A
+            # truncated upload could otherwise be reported as a usable native
+            # container while every advertised slice lies past EOF.
+            if payload_off + payload_size > len(raw):
+                return {"format": "Mach-O universal", "valid": False,
+                        "reason": "fat 架构载荷不完整或超出文件范围"}
         return {"format": "Mach-O universal", "valid": True, "reason": "",
                 "arch": "universal", "bits": 0,
                 "endianness": endian,

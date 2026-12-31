@@ -280,6 +280,10 @@ class StaticEngine:
             raise
         # 立即登记 self._proc：若在握手期间用户点了“关闭”或退出程序，force_kill 能直接杀掉刚派生的子进程并打断 accept
         self._proc = proc
+        # Keep the worker in the process lifecycle registry as well.  This is
+        # the last-resort owner when an open/handshake path loses its engine
+        # reference during shutdown.
+        lifecycle.track(proc)
         if self._shutting_down or self._abort_open:
             try:
                 listener.close()
@@ -302,6 +306,7 @@ class StaticEngine:
             if self._proc is proc:
                 self._proc = None
             lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+            self._sync_proc_tracking(proc)
             if self._shutting_down or self._abort_open:
                 raise RuntimeError("静态分析已取消")
             if rc is not None:
@@ -392,10 +397,34 @@ class StaticEngine:
         self._close_ipc(f, conn)
         if proc is not None:
             lifecycle.kill_tree(proc, timeout=4.0, wait=1.5)
+            self._sync_proc_tracking(proc)
+
+    @staticmethod
+    def _sync_proc_tracking(proc):
+        """Retain a worker only when a kill attempt could not end it."""
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                lifecycle.track(proc)
+            else:
+                lifecycle.untrack(proc)
+        except Exception:
+            # A process object that cannot be queried must remain owned so a
+            # later lifecycle sweep gets another chance to terminate it.
+            lifecycle.track(proc)
 
     def alive(self):
         proc = self._proc
-        return proc is not None and proc.poll() is None
+        if proc is None:
+            return False
+        try:
+            running = proc.poll() is None
+        except Exception:
+            running = True
+        if not running:
+            lifecycle.untrack(proc)
+        return running
 
     # ---------------- request ----------------
     def request(self, cmd, args=None, timeout=None):
@@ -720,6 +749,7 @@ class StaticEngine:
         self._close_ipc(f, conn)
         if proc is not None:
             lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+            self._sync_proc_tracking(proc)
         self._cleanup_stale_projects()
 
     def cancel_and_close(self, timeout=1.5):

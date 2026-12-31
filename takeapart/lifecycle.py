@@ -440,20 +440,51 @@ def untrack(proc):
         _tracked.discard(proc)
 
 
-def kill_tracked():
-    """结束登记在案的临时子进程（例如模型试跑运行器）。"""
+def kill_tracked(max_seconds=None):
+    """结束登记在案的临时子进程（例如模型试跑运行器）。
+
+    ``max_seconds`` is a total budget for the whole registry sweep.  Shutdown
+    is often invoked from an application exit deadline, so allowing every
+    tracked process to consume its own kill timeout could otherwise turn a
+    nominally bounded shutdown into an unbounded wait when a worker is hung.
+    Processes not reached before the budget expires remain tracked for a later
+    retry and are counted as failed cleanup attempts.
+    """
+    deadline = None
+    if max_seconds is not None:
+        try:
+            budget = max(0.0, float(max_seconds))
+        except (TypeError, ValueError, OverflowError):
+            budget = 0.0
+        deadline = time.monotonic() + budget
     with _tracked_lock:
         procs = list(_tracked)
         _tracked.clear()
     attempted = alive_before = killed = failed = 0
     failed_procs = []
-    for p in procs:
+    for index, p in enumerate(procs):
+        if deadline is not None and time.monotonic() >= deadline:
+            # Keep the unvisited entries registered.  They may still be alive
+            # and the next shutdown/status sweep must not lose ownership.
+            failed_procs.extend(procs[index:])
+            failed += len(procs) - index
+            break
         attempted += 1
         try:
             was_alive = p.poll() is None
             alive_before += int(was_alive)
             if was_alive:
-                kill_tree(p, timeout=3.0, wait=1.0)
+                if deadline is None:
+                    kill_timeout = wait_timeout = 3.0
+                else:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    if remaining <= 0.0:
+                        failed += 1
+                        failed_procs.append(p)
+                        continue
+                    kill_timeout = min(3.0, remaining)
+                    wait_timeout = min(1.0, remaining)
+                kill_tree(p, timeout=kill_timeout, wait=wait_timeout)
                 if p.poll() is None:
                     failed += 1
                     failed_procs.append(p)

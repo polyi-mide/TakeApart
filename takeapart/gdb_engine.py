@@ -931,6 +931,10 @@ class GdbSession:
             except OSError:
                 pass
             raise RuntimeError(f"启动目标失败: {e}")
+        # The redirected inferior is owned by this session, but it is still a
+        # real child process.  Register it independently so a server shutdown
+        # can recover it even if the GDB session is already wedged.
+        lifecycle.track(popen)
         self._attach = {"popen": popen, "f_in": f_in, "f_out": f_out,
                         "out": out_path, "tail_stop": False, "pos": 0, "buf": b""}
         self._owns_inferior = True
@@ -1132,6 +1136,14 @@ class GdbSession:
         at["tail_stop"] = True
         try:
             lifecycle.kill_tree(at.get("popen"), timeout=3.0, wait=1.0)
+        except Exception:
+            pass
+        try:
+            attached_proc = at.get("popen")
+            if attached_proc is not None and attached_proc.poll() is None:
+                lifecycle.track(attached_proc)
+            elif attached_proc is not None:
+                lifecycle.untrack(attached_proc)
         except Exception:
             pass
         for key in ("f_in", "f_out"):
@@ -1341,6 +1353,14 @@ class GdbSession:
             at["tail_stop"] = True
             try:
                 lifecycle.kill_tree(at.get("popen"), timeout=2.0, wait=0.5)
+            except Exception:
+                pass
+            try:
+                attached_proc = at.get("popen")
+                if attached_proc is not None and attached_proc.poll() is None:
+                    lifecycle.track(attached_proc)
+                elif attached_proc is not None:
+                    lifecycle.untrack(attached_proc)
             except Exception:
                 pass
             for key in ("f_in", "f_out"):

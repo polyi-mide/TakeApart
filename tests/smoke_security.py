@@ -21,6 +21,7 @@ import base64
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -33,8 +34,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 _vendor_py = ROOT / "vendor" / "python" / "python.exe"
 PY = _vendor_py if _vendor_py.exists() else Path(sys.executable)
-PORT = 8799
-BASE = f"http://127.0.0.1:{PORT}"
+PORT = 0
+BASE = ""
 TOKEN_FILE = ROOT / "data" / "session.token"
 CFG = ROOT / "data" / "config.json"
 
@@ -44,6 +45,21 @@ def _token():
         return TOKEN_FILE.read_text(encoding="utf-8").strip()
     except OSError:
         return ""
+
+
+def _free_port():
+    """Pick an OS-assigned local port so parallel smoke jobs do not collide."""
+    requested = os.environ.get("TAKEAPART_SECURITY_PORT", "").strip()
+    if requested:
+        try:
+            port = int(requested)
+        except ValueError:
+            port = 0
+        if 1024 <= port <= 65535:
+            return port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
 
 def req(method, path, body=None, token="auto", headers=None, timeout=60):
@@ -483,6 +499,9 @@ def _restore_token(old):
 
 
 def main():
+    global PORT, BASE
+    PORT = _free_port()
+    BASE = f"http://127.0.0.1:{PORT}"
     backup = CFG.read_text(encoding="utf-8") if CFG.exists() else None
     old_token = TOKEN_FILE.read_text(encoding="utf-8") if TOKEN_FILE.exists() else None
     try:

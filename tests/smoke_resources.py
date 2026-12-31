@@ -56,6 +56,28 @@ def main():
         if kill_child.poll() is None:
             lifecycle.kill_tree(kill_child)
         lifecycle.untrack(kill_child)
+    # A shutdown deadline must be able to stop the registry sweep before it
+    # spends one kill timeout per worker.  A zero budget is deterministic and
+    # should preserve the unvisited live owner for a later retry.
+    class _HungProcess:
+        pid = 0
+
+        @staticmethod
+        def poll():
+            return None
+
+    hung = _HungProcess()
+    lifecycle.track(hung)
+    try:
+        bounded_started = time.monotonic()
+        bounded = lifecycle.kill_tracked(max_seconds=0)
+        bounded_elapsed = time.monotonic() - bounded_started
+        assert bounded["attempted"] == 0
+        assert bounded["failed"] == 1
+        assert bounded_elapsed < 0.5
+        assert lifecycle.tracked_process_snapshot()["alive"] == 1
+    finally:
+        lifecycle.untrack(hung)
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2)"])
     try:
         for _ in range(10):

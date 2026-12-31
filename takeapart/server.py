@@ -396,10 +396,22 @@ def shutdown_all(deadline=9.0):
     未返回）也不会拖住其余步骤，最后 Job Object 兜底。可重复调用。
     """
     started = time.monotonic()
-    if not _shutdown_lock.acquire(timeout=deadline):
+    try:
+        budget = max(0.0, float(deadline))
+    except (TypeError, ValueError, OverflowError):
+        budget = 9.0
+    if budget > 0.0:
+        acquired = _shutdown_lock.acquire(timeout=budget)
+    else:
+        acquired = _shutdown_lock.acquire(blocking=False)
+    if not acquired:
         return False
     try:
-        lifecycle.kill_tracked()
+        # Every cleanup phase shares one wall-clock budget.  A hung process
+        # must not make the supposedly bounded shutdown wait once per tracked
+        # worker before the actual components get a chance to close.
+        remaining = max(0.0, started + budget - time.monotonic())
+        lifecycle.kill_tracked(max_seconds=remaining)
         steps = [
             ("agent", agent.stop),
             ("emulator", emu.stop),
@@ -420,8 +432,9 @@ def shutdown_all(deadline=9.0):
             t.start()
             threads.append(t)
         for t in threads:
-            t.join(timeout=max(0.0, started + deadline - time.monotonic()))
-        lifecycle.kill_tracked()
+            t.join(timeout=max(0.0, started + budget - time.monotonic()))
+        remaining = max(0.0, started + budget - time.monotonic())
+        lifecycle.kill_tracked(max_seconds=remaining)
         lifecycle.cleanup_stale_temp()
         release_memory_all()
         # Extracted firmware may contain decrypted plaintext.  Remove the
@@ -2455,7 +2468,17 @@ def _model_run_impl(req: ModelRunReq):
                             proc.stdout.close()
                         except OSError:
                             pass
-                    lifecycle.untrack(proc)
+                    # If a force kill was denied or timed out, keep ownership
+                    # in the lifecycle registry so shutdown/resource telemetry
+                    # can retry instead of silently orphaning the runner.
+                    try:
+                        still_alive = proc.poll() is None
+                    except Exception:
+                        still_alive = False
+                    if still_alive:
+                        lifecycle.track(proc)
+                    else:
+                        lifecycle.untrack(proc)
     except HTTPException:
         raise
     except Exception as e:

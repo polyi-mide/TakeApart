@@ -1,6 +1,7 @@
 """Large-scan ordering regression for structural firmware containers."""
 
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,6 +22,16 @@ def main():
     kinds = {h["kind"] for h in out}
     assert {"rkfw", "fit", "ext"} <= kinds, kinds
     assert [h["offset"] for h in out] == sorted(h["offset"] for h in out)
+    with tempfile.TemporaryDirectory() as td:
+        sample = Path(td) / "sample.bin"
+        sample.write_bytes(b"TAKEAPART")
+        for kwargs in ({"size": -1}, {"max_hits": -1}):
+            try:
+                firmware.deep_scan_firmware(str(sample), **kwargs)
+            except ValueError as exc:
+                assert "非负整数" in str(exc), (kwargs, exc)
+            else:
+                raise AssertionError(f"negative deep-scan argument accepted: {kwargs}")
     print("FIRMWARE PRIORITY SMOKE: PASS", len(out), sorted(kinds))
 
 

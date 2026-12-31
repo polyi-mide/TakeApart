@@ -62,7 +62,7 @@ const S = {
   proj: { list: [], id: "", doc: null },
   hw: {
     state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null, cross: null, pipeline: null,
-    crossRunSeq: 0, openSeq: 0,
+    crossRunSeq: 0, openSeq: 0, viewSeq: 0,
     showHiddenText: false,
     evidenceFilter: { query: "", layer: "", provenance: "", minConfidence: "", expanded: false }, evidenceZoom: 1,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
@@ -77,7 +77,7 @@ const S = {
     cfg: null, brain: null, local: null, toolSig: "",
     approving: false, quickBusy: false, mcp: null, mcpBusy: false,
   },
-  resources: { last: null, busy: false },
+  resources: { last: null, busy: false, requestSeq: 0 },
   tasks: { last: null, busy: false },
 };
 
@@ -127,16 +127,22 @@ function status(msg, isErr) {
 async function refreshResources() {
   const chip = $("#resourceChip");
   if (!chip || S.resources.busy) return;
+  const requestSeq = ++S.resources.requestSeq;
+  S.resources.busy = true;
   try {
     const r = await api("/api/resources");
+    if (requestSeq !== S.resources.requestSeq) return;
     S.resources.last = r;
     chip.className = "ghost small";
     chip.textContent = `资源 ${resourceText(r.total_rss)} · 子进程 ${r.children || 0}`;
     chip.title = `主进程 ${resourceText(r.rss)}，进程树 ${resourceText(r.total_rss)}。点击清理空闲缓存，不关闭当前会话`;
     if (Number(r.total_rss || 0) >= 8 * 1024 * 1024 * 1024) chip.classList.add("resource-warn");
   } catch (e) {
+    if (requestSeq !== S.resources.requestSeq) return;
     chip.textContent = "资源：不可用";
     chip.title = e.message || "资源接口不可用";
+  } finally {
+    if (requestSeq === S.resources.requestSeq) S.resources.busy = false;
   }
 }
 async function refreshTasks() {
@@ -172,7 +178,6 @@ async function releaseResources() {
     const r = await api("/api/resources/release", { method: "POST" });
     const reclaimed = Number(r.reclaimed || 0);
     toast(`已清理空闲缓存${reclaimed ? `，回收约 ${resourceText(reclaimed)}` : ""}`, "ok", 4500);
-    await refreshResources();
   } catch (e) {
     toast(e.message, "error", 5000);
   } finally {
@@ -346,6 +351,24 @@ function hwmapIsFile(path) {
 // still starting must invalidate the whole workflow before a late poll can
 // repopulate the closed view.
 let openRequestSeq = 0;
+let stringsRequestSeq = 0;
+let staticViewEpoch = 0;
+let decompRequestSeq = 0;
+let pseudoRequestSeq = 0;
+let hexRequestSeq = 0;
+let xrefRequestSeq = 0;
+let segmentsRequestSeq = 0;
+let disasmRequestSeq = 0;
+
+function invalidateStaticPaneRequests() {
+  staticViewEpoch += 1;
+  decompRequestSeq += 1;
+  pseudoRequestSeq += 1;
+  hexRequestSeq += 1;
+  xrefRequestSeq += 1;
+  segmentsRequestSeq += 1;
+  disasmRequestSeq += 1;
+}
 
 async function openFile(path) {
   if (S.openBusy) return;
@@ -368,6 +391,8 @@ async function openFile(path) {
     return;
   }
   const requestSeq = ++openRequestSeq;
+  stringsRequestSeq += 1;
+  invalidateStaticPaneRequests();
   if (S.meta && S.meta.path !== path) {
     // 切换静态目标：先关闭旧目标并结束 Ghidra worker，避免 JVM 原生内存累积
     await staticClose(true, false);
@@ -556,6 +581,8 @@ function cnFormat(f) {
 
 async function staticClose(silent = false, invalidate = true) {
   if (invalidate) openRequestSeq += 1;
+  if (invalidate) stringsRequestSeq += 1;
+  if (invalidate) invalidateStaticPaneRequests();
   const had = !!(S.meta || S.openBusy);
   if (had) {
     try { await api("/api/static/close", { method: "POST" }); }
@@ -728,7 +755,8 @@ function markActiveFunc() {
 async function openFunction(ea, name, requestSeq = openRequestSeq) {
   S.curFuncEA = ea;
   S.curFuncName = name || "";
-  await loadDisasmCtx({ ea, any: 0, max: 4000 }, { select: ea, scroll: true, requestSeq });
+  const loaded = await loadDisasmCtx({ ea, any: 0, max: 4000 }, { select: ea, scroll: true, requestSeq });
+  if (!loaded) return;
   if (requestSeq !== openRequestSeq) return;
   markActiveFunc();
   if (S.view === "decomp") loadDecomp(ea);
@@ -738,17 +766,19 @@ async function openFunction(ea, name, requestSeq = openRequestSeq) {
 async function gotoEA(ea, requestSeq = null) {
   const opts = { select: ea, scroll: true };
   if (requestSeq != null) opts.requestSeq = requestSeq;
-  await loadDisasmCtx({ ea, any: 1, max: 300 }, opts);
+  const loaded = await loadDisasmCtx({ ea, any: 1, max: 300 }, opts);
+  if (!loaded) return;
   if (requestSeq != null && requestSeq !== openRequestSeq) return;
   showView("disasm");
 }
 
 async function loadDisasmCtx(ctx, opts = {}) {
   const url = `/api/static/disasm?ea=${ctx.ea}&any=${ctx.any}&max=${ctx.max}`;
+  const requestSeq = ++disasmRequestSeq;
   status("读取反汇编…");
   try {
     const data = await api(url);
-    if (opts.requestSeq != null && opts.requestSeq !== openRequestSeq) return false;
+    if (requestSeq !== disasmRequestSeq || (opts.requestSeq != null && opts.requestSeq !== openRequestSeq)) return false;
     S.disasmCtx = ctx;
     if (ctx.any === 0) { S.curFuncEA = data.start; if (!S.curFuncName) S.curFuncName = data.name || ""; }
     else { S.curFuncEA = 0; S.curFuncName = data.name || ""; }
@@ -760,9 +790,10 @@ async function loadDisasmCtx(ctx, opts = {}) {
     status(`已载入 ${data.name || hx(ctx.ea)}（${(data.lines || []).length} 行）`);
     return true;
   } catch (e) {
-    if (opts.requestSeq != null && opts.requestSeq !== openRequestSeq) return false;
+    if (requestSeq !== disasmRequestSeq || (opts.requestSeq != null && opts.requestSeq !== openRequestSeq)) return false;
     status(e.message, true);
     toast(e.message, "error", 5000);
+    return false;
   }
 }
 
@@ -836,21 +867,28 @@ async function loadDecomp(ea) {
   if (!S.meta) { toast("先打开文件", "error"); return; }
   if (!ea) ea = S.curEA;
   if (!ea) return;
+  const epoch = staticViewEpoch;
+  const requestSeq = ++decompRequestSeq;
+  const path = S.meta.path;
   $("#decomp").innerHTML = `<pre class="dim">反编译中…</pre>`;
   try {
     const data = await api(`/api/static/decompile?ea=${ea}`);
+    if (epoch !== staticViewEpoch || requestSeq !== decompRequestSeq || !S.meta || S.meta.path !== path) return;
     $("#decomp").innerHTML = `<pre>${colorC(data.text, true)}</pre>`;
     $("#decomp").dataset.ea = data.ea;
     updateCurLoc(data.name, data.ea);
   } catch (e) {
+    if (epoch !== staticViewEpoch || requestSeq !== decompRequestSeq || !S.meta || S.meta.path !== path) return;
     try {
       const p = await api(`/api/static/pseudo?ea=${ea}`);
+      if (epoch !== staticViewEpoch || requestSeq !== decompRequestSeq || !S.meta || S.meta.path !== path) return;
       $("#decomp").innerHTML =
         `<pre><span class="cmt">// 反编译器未生成函数级 C（${esc(e.message)}）。以下为反汇编启发式伪 C，仅供阅读；可切到“伪C”页签单独查看。</span></pre>` +
         `<pre>${colorC(p.text, true)}</pre>`;
       $("#decomp").dataset.ea = p.ea;
       updateCurLoc(p.name, p.ea);
     } catch (e2) {
+      if (epoch !== staticViewEpoch || requestSeq !== decompRequestSeq || !S.meta || S.meta.path !== path) return;
       $("#decomp").innerHTML = `<pre><span class="cmt">// ${esc(e.message)}</span></pre>`;
     }
   }
@@ -860,13 +898,18 @@ async function loadPseudo(ea) {
   if (!S.meta) { toast("先打开文件", "error"); return; }
   if (!ea) ea = S.curEA;
   if (!ea) return;
+  const epoch = staticViewEpoch;
+  const requestSeq = ++pseudoRequestSeq;
+  const path = S.meta.path;
   $("#pseudo").innerHTML = `<pre class="dim">生成伪 C…</pre>`;
   try {
     const data = await api(`/api/static/pseudo?ea=${ea}`);
+    if (epoch !== staticViewEpoch || requestSeq !== pseudoRequestSeq || !S.meta || S.meta.path !== path) return;
     $("#pseudo").innerHTML = `<pre>${colorC(data.text, true)}</pre>`;
     $("#pseudo").dataset.ea = data.ea;
     updateCurLoc(data.name, data.ea);
   } catch (e) {
+    if (epoch !== staticViewEpoch || requestSeq !== pseudoRequestSeq || !S.meta || S.meta.path !== path) return;
     $("#pseudo").innerHTML = `<pre><span class="cmt">// ${esc(e.message)}</span></pre>`;
   }
 }
@@ -878,8 +921,12 @@ async function readHex(ea, size) {
   if (!ea) ea = S.curEA;
   size = Number(size) || 512;
   size = Math.max(16, Math.min(size, 65536));
+  const epoch = staticViewEpoch;
+  const requestSeq = ++hexRequestSeq;
+  const path = S.meta.path;
   try {
     const data = await api(`/api/static/hex?ea=${ea}&size=${size}`);
+    if (epoch !== staticViewEpoch || requestSeq !== hexRequestSeq || !S.meta || S.meta.path !== path) return;
     $("#hexAddr").value = hx(data.ea);
     $("#hexLen").value = size;
     $("#patchAddr").value = hx(data.ea);
@@ -889,6 +936,7 @@ async function readHex(ea, size) {
       return `<div class="hexline"><span class="ha">${hx(l.addr)}</span><span class="hb">${hex}</span><span class="hc">${ascii}</span></div>`;
     }).join("") || `<div class="panehint">无法读取</div>`;
   } catch (e) {
+    if (epoch !== staticViewEpoch || requestSeq !== hexRequestSeq || !S.meta || S.meta.path !== path) return;
     toast(e.message, "error");
   }
 }
@@ -898,10 +946,14 @@ async function toggleXrefs() {
   const box = $("#xrefBox");
   if (!S.curEA) { toast("先选中一个地址", "error"); return; }
   if (!box.classList.contains("hidden") && Number(box.dataset.ea) === S.curEA) {
+    xrefRequestSeq += 1;
     box.classList.add("hidden");
     return;
   }
   const ea = S.curEA;
+  const epoch = staticViewEpoch;
+  const requestSeq = ++xrefRequestSeq;
+  const path = S.meta.path;
   box.dataset.ea = ea;
   box.classList.remove("hidden");
   box.innerHTML = `<div class="xrefempty">查询引用…</div>`;
@@ -910,6 +962,7 @@ async function toggleXrefs() {
       api(`/api/static/xrefs?ea=${ea}&dir=to`),
       api(`/api/static/xrefs?ea=${ea}&dir=from`),
     ]);
+    if (epoch !== staticViewEpoch || requestSeq !== xrefRequestSeq || !S.meta || S.meta.path !== path) return;
     const sec = (title, items) => {
       if (!items.length) return `<div class="xrefsec">${title}</div><div class="xrefempty">无</div>`;
       return `<div class="xrefsec">${title}（${items.length}）</div>` + items.map((x) =>
@@ -921,6 +974,7 @@ async function toggleXrefs() {
     };
     box.innerHTML = sec(`← 引用到此 ${hx(ea)}`, to.items || []) + sec(`由此引用`, from.items || []);
   } catch (e) {
+    if (epoch !== staticViewEpoch || requestSeq !== xrefRequestSeq || !S.meta || S.meta.path !== path) return;
     box.innerHTML = `<div class="xrefempty">${esc(e.message)}</div>`;
   }
 }
@@ -1107,17 +1161,19 @@ const STR_CAP = 4000;
 
 async function loadStrings() {
   if (S.stringsLoaded || !S.meta) return;
+  const requestSeq = ++stringsRequestSeq;
   S.stringsLoaded = true;
   const path = S.meta.path;
   $("#strList").innerHTML = `<div class="panehint">读取中…</div>`;
   try {
     const data = await api("/api/static/strings?min_len=4&max=20000");
-    if (!S.meta || S.meta.path !== path) return;
+    if (requestSeq !== stringsRequestSeq || !S.meta || S.meta.path !== path) return;
     S.strings = data.strings || [];
     S.stringsTruncated = !!data.truncated;
     if (S.stringsTruncated) toast("字符串列表已截断", "");
     renderStrings($("#strFilter").value);
   } catch (e) {
+    if (requestSeq !== stringsRequestSeq) return;
     S.stringsLoaded = false;
     toast(e.message, "error");
   }
@@ -1227,13 +1283,18 @@ async function loadImports(requestSeq = openRequestSeq) {
 async function loadSegments() {
   if (S.segmentsLoaded || !S.meta) return;
   S.segmentsLoaded = true;
+  const epoch = staticViewEpoch;
+  const requestSeq = ++segmentsRequestSeq;
+  const path = S.meta.path;
   try {
     const data = await api("/api/static/segments");
+    if (epoch !== staticViewEpoch || requestSeq !== segmentsRequestSeq || !S.meta || S.meta.path !== path) return;
     $("#segList").innerHTML = (data.segments || []).map((s) =>
       `<div class="sitem" data-ea="${s.start}" title="${esc(s.name)}">
         <span class="sa">${hx(s.start)}</span>${esc(s.name)} <span class="sa">${hx(s.end - s.start)}</span>
       </div>`).join("") || `<div class="panehint">没有段信息</div>`;
   } catch (e) {
+    if (epoch !== staticViewEpoch || requestSeq !== segmentsRequestSeq || !S.meta || S.meta.path !== path) return;
     S.segmentsLoaded = false;
     toast(e.message, "error");
   }
@@ -2621,6 +2682,7 @@ async function openHardware(path) {
   if (!path) { toast("请输入硬件文件路径", "error"); return; }
   if (S.hw.busy) return;
   const openSeq = ++S.hw.openSeq;
+  const viewSeq = ++S.hw.viewSeq;
   S.hw.busy = true;
   const btn = $("#btnHwOpen");
   btn.disabled = true;
@@ -2645,7 +2707,7 @@ async function openHardware(path) {
     S.hw.showHiddenText = false;
     S.hw.mode = st.has_preview ? "preview" : "vector";
     $("#hwPath").value = st.path || path;
-    await hwRenderAll(st, openSeq);
+    await hwRenderAll(st, openSeq, viewSeq);
     if (openSeq !== S.hw.openSeq) return;
     setWorkspace("hardware");
     toast(`已解析 ${st.name || basename(path)}`, "ok");
@@ -2660,8 +2722,8 @@ async function openHardware(path) {
   }
 }
 
-async function hwRenderAll(st, openSeq = S.hw.openSeq) {
-  if (openSeq !== S.hw.openSeq) return false;
+async function hwRenderAll(st, openSeq = S.hw.openSeq, viewSeq = S.hw.viewSeq) {
+  if (openSeq !== S.hw.openSeq || viewSeq !== S.hw.viewSeq) return false;
   hwSyncAnnotations(st);
   const chip = $("#hwKindChip");
   chip.className = "chip ok";
@@ -2693,8 +2755,8 @@ async function hwRenderAll(st, openSeq = S.hw.openSeq) {
   hwClearSelection(true);
   if (st.has_svg) {
     try {
-      await hwLoadSvg(st.path);
-      if (openSeq !== S.hw.openSeq) return false;
+      await hwLoadSvg(st.path, viewSeq);
+      if (openSeq !== S.hw.openSeq || viewSeq !== S.hw.viewSeq) return false;
     } catch (e) {
       $("#hwStatusLine").textContent = "矢量视图加载失败：" + e.message;
     }
@@ -2702,7 +2764,7 @@ async function hwRenderAll(st, openSeq = S.hw.openSeq) {
     $("#hwViewport").innerHTML = "";
   }
   if (st.has_preview) {
-    hwLoadPreview(st.path);
+    hwLoadPreview(st.path, viewSeq);
   } else {
     hwResetPreviewSrc();
   }
@@ -2720,7 +2782,7 @@ async function hwRenderAll(st, openSeq = S.hw.openSeq) {
   return true;
 }
 
-async function hwLoadSvg(path) {
+async function hwLoadSvg(path, viewSeq = S.hw.viewSeq) {
   const r = await fetch("/api/hw/svg", {
     cache: "no-store",
     headers: API_TOKEN ? { "X-TakeApart-Token": API_TOKEN } : {},
@@ -2731,7 +2793,7 @@ async function hwLoadSvg(path) {
     throw new Error(detail);
   }
   const text = await r.text();
-  if (path && (!S.hw.state || S.hw.state.path !== path)) return;
+  if (viewSeq !== S.hw.viewSeq || (path && (!S.hw.state || S.hw.state.path !== path))) return;
   const vp = $("#hwViewport");
   vp.innerHTML = text;
   hwApplyLayerVisibility();
@@ -2748,7 +2810,7 @@ function hwResetPreviewSrc() {
   img.removeAttribute("src");
 }
 
-async function hwLoadPreview(path) {
+async function hwLoadPreview(path, viewSeq = S.hw.viewSeq) {
   const img = $("#hwPreviewImg");
   try {
     const r = await fetch(`/api/hw/preview?t=${Date.now()}`, {
@@ -2757,7 +2819,7 @@ async function hwLoadPreview(path) {
     });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const blob = await r.blob();
-    if (path && (!S.hw.state || S.hw.state.path !== path)) return;
+    if (viewSeq !== S.hw.viewSeq || (path && (!S.hw.state || S.hw.state.path !== path))) return;
     if (img.dataset.blob) {
       try { URL.revokeObjectURL(img.dataset.blob); } catch (e) { /* ignore */ }
     }
@@ -2765,6 +2827,7 @@ async function hwLoadPreview(path) {
     img.dataset.blob = url;
     img.src = url;
   } catch (e) {
+    if (viewSeq !== S.hw.viewSeq) return;
     hwResetPreviewSrc();
     $("#hwStatusLine").textContent = "位图预览加载失败：" + e.message;
   }
@@ -4484,6 +4547,7 @@ function hwSetZoom(z) {
 
 async function hwSyncState() {
   const openSeq = S.hw.openSeq;
+  const viewSeq = S.hw.viewSeq;
   try {
     const hs = await api("/api/hw/state");
     if (openSeq !== S.hw.openSeq) return;
@@ -4505,7 +4569,7 @@ async function hwSyncState() {
     S.hw.showHiddenText = false;
     S.hw.mode = hs.has_preview ? "preview" : "vector";
     $("#hwPath").value = hs.path || "";
-    await hwRenderAll(hs, openSeq);
+    await hwRenderAll(hs, openSeq, viewSeq);
   } catch (e) { /* ignore */ }
 }
 
@@ -4514,6 +4578,7 @@ async function hwClose() {
   // prevents a slow close response from allowing old evidence to reappear.
   S.hw.crossRunSeq = (S.hw.crossRunSeq || 0) + 1;
   S.hw.openSeq = (S.hw.openSeq || 0) + 1;
+  S.hw.viewSeq = (S.hw.viewSeq || 0) + 1;
   S.hw.state = null;
   S.hw.cross = null;
   S.hw.pipeline = null;
@@ -6230,8 +6295,31 @@ function wireProjects() {
 }
 
 /* ============================ modal helpers ============================ */
-function openModal(id) { $("#" + id).classList.remove("hidden"); }
-function closeModal(id) { $("#" + id).classList.add("hidden"); }
+const modalLastFocus = new Map();
+function openModal(id) {
+  const el = $("#" + id);
+  if (el) el.classList.remove("hidden");
+  if (!el) return;
+  modalLastFocus.set(id, document.activeElement);
+  el.setAttribute("role", "dialog");
+  el.setAttribute("aria-modal", "true");
+  el.setAttribute("aria-hidden", "false");
+  const first = el.querySelector("[autofocus]")
+    || el.querySelector("input:not([disabled]), select:not([disabled]), textarea:not([disabled])")
+    || el.querySelector("button:not([disabled])");
+  if (first) setTimeout(() => { if (!el.classList.contains("hidden")) first.focus(); }, 0);
+}
+function closeModal(id) {
+  const el = $("#" + id);
+  if (el) el.classList.add("hidden");
+  if (!el) return;
+  el.setAttribute("aria-hidden", "true");
+  const previous = modalLastFocus.get(id);
+  modalLastFocus.delete(id);
+  if (previous && previous.isConnected && !previous.closest(".hidden")) {
+    setTimeout(() => previous.focus(), 0);
+  }
+}
 
 /* ============================ init ============================ */
 (async function init() {

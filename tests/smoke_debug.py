@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from takeapart.gdb_engine import GdbSession
+from takeapart import lifecycle
 
 GDB = str(ROOT / "vendor" / "gdb" / "gdb.exe")
 KEYGENME = ROOT / "samples" / "keygenme.exe"
@@ -80,6 +81,10 @@ def main():
         res = s.run(stop_at_main=True, stdin_file=stdin_path)
         print("    mode:", res.get("mode"), "pid:", res.get("pid"))
         assert res.get("mode") == "attach-stdin"
+        tracked = lifecycle.tracked_process_snapshot()
+        assert any(row.get("pid") == res.get("pid") and row.get("alive")
+                   for row in tracked.get("rows", [])), \
+            "stdin-attached inferior must remain lifecycle-tracked"
         hit = wait_func(s, "main")
         assert hit == "main", f"did not stop at main (got {hit})"
         snap = s.snapshot()

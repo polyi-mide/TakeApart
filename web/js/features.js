@@ -382,7 +382,7 @@
   };
 
   /* -------------------- 3. 设备树 (.dtb/.dts) · SVD 外设映射与软硬联动工作台 -------------------- */
-  const HWMAP_UI = { tab: "xrefs", state: null, mmio: null, filter: "", correlateOverride: null };
+  const HWMAP_UI = { tab: "xrefs", state: null, mmio: null, filter: "", correlateOverride: null, requestSeq: 0 };
 
   function renderHwmapSlots() {
     const box = $("#hwmapSlots");
@@ -441,9 +441,11 @@
   }
 
   window.taOnStaticClosed = function () {
+    HWMAP_UI.requestSeq += 1;
     HWMAP_UI.mmio = null;
   };
   window.taOnHwClosed = function () {
+    HWMAP_UI.requestSeq += 1;
     if (HWMAP_UI.state && HWMAP_UI.state.open) {
       HWMAP_UI.state.board_correlation = { available: false, items: [], summary: {} };
     }
@@ -657,15 +659,22 @@
   }
 
   async function refreshHwmapData(preferTab) {
+    const requestSeq = ++HWMAP_UI.requestSeq;
+    let state;
     try {
-      HWMAP_UI.state = await api("/api/hwmap/state");
+      state = await api("/api/hwmap/state");
     } catch (e) {
-      HWMAP_UI.state = { open: false };
+      state = { open: false };
     }
+    if (requestSeq !== HWMAP_UI.requestSeq) return false;
+    HWMAP_UI.state = state;
     if (S.meta) {
       try {
-        HWMAP_UI.mmio = await api("/api/static/mmio");
+        const mmio = await api("/api/static/mmio");
+        if (requestSeq !== HWMAP_UI.requestSeq) return false;
+        HWMAP_UI.mmio = mmio;
       } catch (e) {
+        if (requestSeq !== HWMAP_UI.requestSeq) return false;
         HWMAP_UI.mmio = null;
       }
     } else {
@@ -676,16 +685,22 @@
     } else if (!S.meta && HWMAP_UI.state && HWMAP_UI.state.open && HWMAP_UI.tab === "xrefs") {
       HWMAP_UI.tab = (HWMAP_UI.state.svd_dt || (S.hw && S.hw.state)) ? "board" : "periphs";
     }
-    renderHwmapTab();
+    if (requestSeq !== HWMAP_UI.requestSeq) return false;
+    if (!document.querySelector("#mmioModal")?.classList.contains("hidden")) renderHwmapTab();
+    return true;
   }
 
-  async function refreshStaticAfterHwmap() {
-    if (!S.meta) return;
+  async function refreshStaticAfterHwmap(requestSeq = HWMAP_UI.requestSeq) {
+    if (!S.meta || requestSeq !== HWMAP_UI.requestSeq) return false;
     try {
       await loadNames();
+      if (requestSeq !== HWMAP_UI.requestSeq) return false;
       if (S.curFuncEA) await openFunction(S.curFuncEA, S.curFuncName);
       else if (S.curEA) await gotoEA(S.curEA);
-    } catch (e) { /* ignore */ }
+      return requestSeq === HWMAP_UI.requestSeq;
+    } catch (e) {
+      return requestSeq === HWMAP_UI.requestSeq;
+    }
   }
 
   window.taLoadHwmap = async function (path, offset = 0) {
@@ -696,13 +711,21 @@
     $("#mmioSummary").textContent = `正在解析 ${basename(path)} 并对齐硬件映射…`;
     const btn = $("#btnHwmapLoad");
     if (btn) { btn.disabled = true; btn.textContent = "解析中…"; }
+    const requestSeq = ++HWMAP_UI.requestSeq;
     try {
       const st = await api("/api/hwmap/load", { method: "POST", body: { path, offset: Number(offset) || 0, apply_static: true } });
+      if (requestSeq !== HWMAP_UI.requestSeq) return;
       HWMAP_UI.state = st;
       HWMAP_UI.correlateOverride = null;
       if (S.meta) {
-        try { HWMAP_UI.mmio = await api("/api/static/mmio"); } catch (e) { HWMAP_UI.mmio = null; }
-        await refreshStaticAfterHwmap();
+        try {
+          HWMAP_UI.mmio = await api("/api/static/mmio");
+          if (requestSeq !== HWMAP_UI.requestSeq) return;
+        } catch (e) {
+          if (requestSeq !== HWMAP_UI.requestSeq) return;
+          HWMAP_UI.mmio = null;
+        }
+        if (!await refreshStaticAfterHwmap(requestSeq)) return;
       }
       if (st.svd_dt) {
         HWMAP_UI.tab = "board";
@@ -711,14 +734,19 @@
       } else {
         HWMAP_UI.tab = (HWMAP_UI.mmio && (HWMAP_UI.mmio.items || []).length) ? "xrefs" : ((S.hw && S.hw.state) ? "board" : "periphs");
       }
+      if (requestSeq !== HWMAP_UI.requestSeq) return;
       renderHwmapTab();
       const s = st.stats || {};
       toast(`已加载 ${st.title || st.name}（启用外设 ${s.peripherals_enabled || 0} 个${st.applied_to_static ? " · 已注入 Ghidra 反编译" : ""}）`, "ok", 4500);
     } catch (e) {
+      if (requestSeq !== HWMAP_UI.requestSeq) return;
       $("#mmioSummary").textContent = "加载失败：" + e.message;
       toast(e.message, "error", 6000);
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = "加载并注入"; }
+      if (requestSeq === HWMAP_UI.requestSeq && btn) {
+        btn.disabled = false;
+        btn.textContent = "加载并注入";
+      }
     }
   };
 
@@ -759,15 +787,19 @@
 
   async function hwSwitchView(viewId, afterSelect) {
     if (!S.hw.state || !viewId) return;
+    const viewSeq = ++S.hw.viewSeq;
     try {
       $("#hwStatusLine").textContent = `正在切换视图 ${viewId} …`;
       const st = await api("/api/hw/view", { method: "POST", body: { view: viewId } });
+      if (viewSeq !== S.hw.viewSeq) return;
       S.hw.state = st;
       S.hw.zoom = 1;
       S.hw.mode = st.has_preview ? "preview" : "vector";
-      await hwRenderAll(st);
+      await hwRenderAll(st, S.hw.openSeq, viewSeq);
+      if (viewSeq !== S.hw.viewSeq) return;
       if (afterSelect) afterSelect();
     } catch (e) {
+      if (viewSeq !== S.hw.viewSeq) return;
       toast(e.message, "error", 5000);
     }
   }
@@ -776,6 +808,11 @@
     const st = S.hw.state;
     const box = $("#hwSelection");
     if (!st || !box) return;
+    const requestSeq = (S.hw.crossProbeSeq || 0) + 1;
+    S.hw.crossProbeSeq = requestSeq;
+    const viewSeq = S.hw.viewSeq;
+    const statePath = st.path || "";
+    box.querySelectorAll(".hwxprobe").forEach((el) => el.remove());
     const comp = S.hw.activeComp || "";
     const net = S.hw.activeNet || "";
     if (!comp && !net) return;
@@ -784,7 +821,8 @@
     try {
       const qs = new URLSearchParams({ designator: comp, net }).toString();
       const loc = await api(`/api/hw/locate?${qs}`);
-      if (S.hw.activeComp !== comp || S.hw.activeNet !== net) return;
+      if (requestSeq !== S.hw.crossProbeSeq || viewSeq !== S.hw.viewSeq || !S.hw.state
+          || S.hw.state.path !== statePath || S.hw.activeComp !== comp || S.hw.activeNet !== net) return;
       const btns = [];
       for (const sh of (loc.sch || []).slice(0, 6)) {
         if (sh.view && sh.view !== st.active_view) {
@@ -1115,33 +1153,47 @@
     const btnHwmapClose = $("#btnHwmapClose");
     if (btnHwmapClose) {
       btnHwmapClose.addEventListener("click", async () => {
+        const requestSeq = ++HWMAP_UI.requestSeq;
         try {
           await api("/api/hwmap/close", { method: "POST" });
+          if (requestSeq !== HWMAP_UI.requestSeq) return;
           HWMAP_UI.state = { open: false };
           HWMAP_UI.correlateOverride = null;
           if ($("#hwmapPath")) $("#hwmapPath").value = "";
           if (S.meta) {
-            try { HWMAP_UI.mmio = await api("/api/static/mmio"); } catch (e) { HWMAP_UI.mmio = null; }
+            try {
+              const mmio = await api("/api/static/mmio");
+              if (requestSeq !== HWMAP_UI.requestSeq) return;
+              HWMAP_UI.mmio = mmio;
+            } catch (e) {
+              if (requestSeq !== HWMAP_UI.requestSeq) return;
+              HWMAP_UI.mmio = null;
+            }
           }
+          if (requestSeq !== HWMAP_UI.requestSeq) return;
           renderHwmapTab();
           toast("已卸载设备树/SVD 映射并释放缓存", "ok", 2500);
         } catch (e) {
+          if (requestSeq !== HWMAP_UI.requestSeq) return;
           toast(e.message, "error");
         }
       });
     }
     const runHwmapCorrelate = async (pathA = "", pathB = "") => {
+      const requestSeq = ++HWMAP_UI.requestSeq;
       try {
         const pair = await api("/api/hwmap/correlate", {
           method: "POST",
           body: { path_a: pathA, path_b: pathB },
         });
+        if (requestSeq !== HWMAP_UI.requestSeq) return;
         HWMAP_UI.correlateOverride = pair;
         HWMAP_UI.tab = "board";
         renderHwmapTab();
         toast(`核对完成：${pair.chip_message || ""}（匹配 ${pair.matched || 0}/${pair.dt_total || 0}）`,
           pair.chip_status === "mismatch" ? "error" : "ok", 4200);
       } catch (e) {
+        if (requestSeq !== HWMAP_UI.requestSeq) return;
         toast(e.message, "error", 5500);
       }
     };

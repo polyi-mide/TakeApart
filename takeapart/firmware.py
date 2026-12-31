@@ -989,9 +989,20 @@ def deep_scan_firmware(path: str, offset: int = 0, size: int = DEFAULT_DEEP,
     offset = _offset(offset)
     if offset >= total:
         raise RuntimeError("偏移超出文件范围")
-    want = int(size or DEFAULT_DEEP)
+    try:
+        want = int(size or DEFAULT_DEEP)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("深度扫描范围必须为非负整数") from exc
+    if want < 0:
+        raise ValueError("深度扫描范围必须为非负整数")
     want = max(1, min(want, MAX_DEEP, total - offset))
-    max_hits = max(1, min(int(max_hits or 400), 1000))
+    try:
+        max_hits = int(max_hits or 400)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("深度扫描命中数必须为非负整数") from exc
+    if max_hits < 0:
+        raise ValueError("深度扫描命中数必须为非负整数")
+    max_hits = max(1, min(max_hits, 1000))
     key = (str(p.resolve()), st.st_dev, st.st_ino, st.st_mtime_ns, total, offset, want, max_hits)
     epoch, cached = _DEEP_CACHE.lookup(key)
     if cached is not None:
