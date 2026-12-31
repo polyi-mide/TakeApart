@@ -129,6 +129,12 @@ assert.match(app, /const sourceSig = hwPipelineSourceSignature\(pbody\)[\s\S]*so
   "cross-layer completion must discard results when an input asset changed while running");
 assert.match(app, /async function hwResumeSession\(sessionId\)[\s\S]*const resumeSeq = \(S\.hw\.resumeSeq \|\| 0\) \+ 1[\s\S]*if \(resumeSeq !== S\.hw\.resumeSeq\) return;/,
   "resuming a stored cross-layer session must ignore a late response after a newer session or board change");
+assert.match(app, /async function hwLoadSessions\(\)[\s\S]*const toolSeq = \(S\.hw\.toolSeq \|\| 0\) \+ 1[\s\S]*if \(toolSeq !== S\.hw\.toolSeq\) return;/,
+  "stored cross-layer session lists must ignore late responses after a board/tool change");
+assert.match(app, /async function hwLoadExtensions\(\)[\s\S]*const toolSeq = \(S\.hw\.toolSeq \|\| 0\) \+ 1[\s\S]*if \(toolSeq !== S\.hw\.toolSeq\) return;/,
+  "hardware extension lists must ignore late responses after a board/tool change");
+assert.match(app, /async function hwRunExtension\(name\)[\s\S]*S\.hw\.state\.path !== path/,
+  "extension evidence must stay bound to the board that started the request");
 assert.match(app, /let openRequestSeq = 0[\s\S]*const requestSeq = \+\+openRequestSeq[\s\S]*pollOpenJob\(requestSeq\)/,
   "static opening must bind the Ghidra job to one request generation");
 assert.match(app, /async function pollOpenJob\(requestSeq = openRequestSeq\)[\s\S]*if \(requestSeq !== openRequestSeq\) return false;/,

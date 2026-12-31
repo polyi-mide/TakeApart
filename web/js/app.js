@@ -67,7 +67,7 @@ const S = {
   proj: { list: [], id: "", doc: null },
   hw: {
     state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null, cross: null, pipeline: null,
-    crossRunSeq: 0, resumeSeq: 0, openSeq: 0, viewSeq: 0, serialSeq: 0, debugSeq: 0, closeBusy: false,
+    crossRunSeq: 0, resumeSeq: 0, toolSeq: 0, openSeq: 0, viewSeq: 0, serialSeq: 0, debugSeq: 0, closeBusy: false,
     showHiddenText: false,
     evidenceFilter: { query: "", layer: "", provenance: "", minConfidence: "", expanded: false }, evidenceZoom: 1,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
@@ -2751,6 +2751,7 @@ async function openHardware(path) {
     S.hw.evidenceZoom = 1;
     S.hw.crossRunSeq = (S.hw.crossRunSeq || 0) + 1;
     S.hw.resumeSeq = (S.hw.resumeSeq || 0) + 1;
+    S.hw.toolSeq = (S.hw.toolSeq || 0) + 1;
     S.hw.showHiddenText = false;
     S.hw.mode = st.has_preview ? "preview" : "vector";
     $("#hwPath").value = st.path || path;
@@ -4010,11 +4011,15 @@ function hwRenderSessions(rows) {
 async function hwLoadSessions() {
   const box = hwToolsBox();
   if (!box) return;
+  const toolSeq = (S.hw.toolSeq || 0) + 1;
+  S.hw.toolSeq = toolSeq;
   box.innerHTML = `<div class="panehint">正在读取会话清单…</div>`;
   try {
     const data = await api("/api/pipeline/sessions");
+    if (toolSeq !== S.hw.toolSeq) return;
     hwRenderSessions(data && data.sessions);
   } catch (e) {
+    if (toolSeq !== S.hw.toolSeq) return;
     box.innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
   }
 }
@@ -4051,9 +4056,12 @@ async function hwResumeSession(sessionId) {
 async function hwLoadExtensions() {
   const box = hwToolsBox();
   if (!box) return;
+  const toolSeq = (S.hw.toolSeq || 0) + 1;
+  S.hw.toolSeq = toolSeq;
   box.innerHTML = `<div class="panehint">正在读取只读扩展清单…</div>`;
   try {
     const data = await api("/api/extensions");
+    if (toolSeq !== S.hw.toolSeq) return;
     const rows = Array.isArray(data && data.extensions) ? data.extensions.slice(0, 32) : [];
     box.innerHTML = rows.length ? `<div class="panehint">当前服务内置只读扩展</div>` + rows.map((row) => {
       const name = String(row && row.name || "");
@@ -4065,6 +4073,7 @@ async function hwLoadExtensions() {
       </div>`;
     }).join("") : `<div class="panehint">没有可用扩展</div>`;
   } catch (e) {
+    if (toolSeq !== S.hw.toolSeq) return;
     box.innerHTML = `<div class="panehint">${esc(e.message)}</div>`;
   }
 }
@@ -4072,15 +4081,19 @@ async function hwLoadExtensions() {
 async function hwRunExtension(name) {
   const path = (S.hw.state && S.hw.state.path) || "";
   if (!path) { toast("请先打开硬件文件，再运行只读扩展", "error"); return; }
+  const toolSeq = (S.hw.toolSeq || 0) + 1;
+  S.hw.toolSeq = toolSeq;
   try {
     const result = await api(`/api/extensions/${encodeURIComponent(name)}`, {
       method: "POST", body: { path },
     });
+    if (toolSeq !== S.hw.toolSeq || !S.hw.state || S.hw.state.path !== path) return;
     const evidence = Array.isArray(result && result.evidence) ? result.evidence : [];
     const box = hwToolsBox();
     if (box) box.insertAdjacentHTML("afterbegin", `<div class="hwcrossblock"><div class="hwname">${esc(name)} 已完成</div><div class="dim small">${esc(JSON.stringify(evidence).slice(0, 1200))}${result && result.truncated ? " · 输出已截断" : ""}</div></div>`);
     toast(`只读扩展 ${name} 已完成`, "ok", 2600);
   } catch (e) {
+    if (toolSeq !== S.hw.toolSeq) return;
     toast(e.message, "error", 6000);
   }
 }
@@ -4731,6 +4744,7 @@ async function hwClose() {
   // prevents a slow close response from allowing old evidence to reappear.
   S.hw.crossRunSeq = (S.hw.crossRunSeq || 0) + 1;
   S.hw.resumeSeq = (S.hw.resumeSeq || 0) + 1;
+  S.hw.toolSeq = (S.hw.toolSeq || 0) + 1;
   S.hw.openSeq = (S.hw.openSeq || 0) + 1;
   S.hw.viewSeq = (S.hw.viewSeq || 0) + 1;
   // Invalidate serial work before waiting for the backend close response so a
