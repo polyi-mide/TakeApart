@@ -170,10 +170,18 @@ def _login(ser: Any, username: str, password: str, deadline: float | None = None
     transcript = _read_until_any(ser, first_wait, (b"login:", b"username:", b"password:"))
     lower = transcript.lower()
     if b"login:" not in lower and b"username:" not in lower:
-        if b"password:" in lower and password:
+        if b"password:" in lower:
+            if not password:
+                raise SerialProbeError("板端要求密码，请提供仅用于本次探测的密码")
             _write(ser, password.encode("utf-8") + b"\n")
             wait = 0.8 if deadline is None else min(0.8, max(0.05, deadline - time.monotonic()))
-            _read_until_any(ser, wait, (b"login:", b"username:", b"password:", b"# ", b"$ "))
+            result = _read_until_any(
+                ser, wait,
+                (b"login incorrect", b"authentication failure", b"login:", b"username:", b"# ", b"$ "),
+            ).lower()
+            if (b"login incorrect" in result or b"authentication failure" in result
+                    or b"login:" in result or b"username:" in result):
+                raise SerialProbeError("板端登录失败")
         return
     if not username or not USER_RE.fullmatch(username):
         raise SerialProbeError("板端要求登录，请提供仅用于本次探测的用户名")

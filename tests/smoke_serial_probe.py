@@ -89,6 +89,20 @@ class LoginFakeSerial(FakeSerial):
         return super().write(data)
 
 
+class PasswordOnlyFakeSerial(FakeSerial):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._queue = bytearray(b"Password: ")
+
+    def write(self, data: bytes):
+        text = data.decode("utf-8", "replace").strip()
+        if text == "test-only-pass":
+            self.writes.append(bytes(data))
+            self._queue.extend(b"root@board:~# ")
+            return len(data)
+        return super().write(data)
+
+
 class SerialProbeTest(unittest.TestCase):
     def setUp(self):
         self.instances: list[FakeSerial] = []
@@ -151,6 +165,13 @@ class SerialProbeTest(unittest.TestCase):
         self.assertTrue(any(w == b"root\n" for w in instance.writes))
         self.assertTrue(any(w == b"test-only-pass\n" for w in instance.writes))
         self.assertNotIn("test-only-pass", repr(result))
+
+    def test_password_only_prompt_has_explicit_errors(self):
+        empty = PasswordOnlyFakeSerial()
+        with self.assertRaisesRegex(serial_probe.SerialProbeError, "要求密码"):
+            serial_probe._login(empty, "", "")
+        supplied = PasswordOnlyFakeSerial()
+        serial_probe._login(supplied, "", "test-only-pass")
 
 
 if __name__ == "__main__":
