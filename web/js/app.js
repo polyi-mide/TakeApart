@@ -4663,6 +4663,15 @@ async function hwClose() {
   S.hw.crossRunSeq = (S.hw.crossRunSeq || 0) + 1;
   S.hw.openSeq = (S.hw.openSeq || 0) + 1;
   S.hw.viewSeq = (S.hw.viewSeq || 0) + 1;
+  // Invalidate serial work before waiting for the backend close response so a
+  // slow close cannot let an in-flight probe repopulate the panel.
+  S.hw.serialSeq = (S.hw.serialSeq || 0) + 1;
+  const serialResult = $("#hwSerialResult");
+  if (serialResult) serialResult.textContent = "";
+  const serialPass = $("#hwSerialPass");
+  if (serialPass) serialPass.value = "";
+  const serialBtn = $("#btnHwSerialProbe");
+  if (serialBtn) { serialBtn.disabled = false; serialBtn.textContent = "只读采集"; }
   S.hw.state = null;
   S.hw.cross = null;
   S.hw.pipeline = null;
@@ -4693,13 +4702,6 @@ async function hwClose() {
   $("#hwNets").innerHTML = "";
   $("#hwDebug").innerHTML = "";
   $("#hwDebugSummary").textContent = "";
-  S.hw.serialSeq++;
-  const serialResult = $("#hwSerialResult");
-  if (serialResult) serialResult.textContent = "";
-  const serialPass = $("#hwSerialPass");
-  if (serialPass) serialPass.value = "";
-  const serialBtn = $("#btnHwSerialProbe");
-  if (serialBtn) { serialBtn.disabled = false; serialBtn.textContent = "只读采集"; }
   $("#hwAudit").innerHTML = "";
   $("#hwAuditSummary").textContent = "";
   $("#hwCross").innerHTML = "";

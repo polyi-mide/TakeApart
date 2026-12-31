@@ -53,8 +53,10 @@ assert.match(app, /passEl\.value = ""[\s\S]*btn\.disabled = false/,
   "serial probe must clear the password and restore the button after completion");
 assert.match(app, /finally \{[\s\S]*if \(seq === S\.hw\.serialSeq\) \{[\s\S]*passEl\.value = ""[\s\S]*btn\.disabled = false/,
   "a stale serial response must not clear a newer request's password field");
-assert.match(app, /S\.hw\.serialSeq\+\+[\s\S]*serialBtn\.disabled = false[\s\S]*serialBtn\.textContent = "只读采集"/,
+assert.match(app, /S\.hw\.serialSeq\s*=\s*\(S\.hw\.serialSeq\s*\|\|\s*0\)\s*\+\s*1[\s\S]*serialBtn\.disabled = false[\s\S]*serialBtn\.textContent = "只读采集"/,
   "closing hardware must invalidate serial work and re-enable the probe button");
+assert.match(app, /async function hwClose\(\)[\s\S]*S\.hw\.serialSeq[\s\S]*await api\("\/api\/hw\/close"/,
+  "serial work must be invalidated before waiting for the hardware close request");
 assert.match(app, /confirm_read_only:\s*true/,
   "serial probe must explicitly opt into the fixed read-only command set");
 assert.match(panels, /mode === "header"[\s\S]{0,260}NATIVE_UI\.analysis = null[\s\S]{0,160}NATIVE_UI\.comparison = null/,

@@ -69,6 +69,26 @@ class FakeSerial:
         self.closed = True
 
 
+class LoginFakeSerial(FakeSerial):
+    """Prompting fixture to exercise the one-shot username/password path."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._queue = bytearray(b"login: ")
+
+    def write(self, data: bytes):
+        text = data.decode("utf-8", "replace").strip()
+        if text == "root":
+            self.writes.append(bytes(data))
+            self._queue.extend(b"Password: ")
+            return len(data)
+        if text == "test-only-pass":
+            self.writes.append(bytes(data))
+            self._queue.extend(b"root@board:~# ")
+            return len(data)
+        return super().write(data)
+
+
 class SerialProbeTest(unittest.TestCase):
     def setUp(self):
         self.instances: list[FakeSerial] = []
@@ -119,6 +139,18 @@ class SerialProbeTest(unittest.TestCase):
         self.assertNotIn("abc", value)
         self.assertNotIn("legacy", value)
         self.assertGreaterEqual(value.count("<redacted>"), 3)
+
+    def test_prompted_login_is_one_shot_and_port_closes(self):
+        instance = LoginFakeSerial(port="COM14", baudrate=1500000, timeout=0.15, write_timeout=1)
+        fake_module = SimpleNamespace(Serial=lambda **_kwargs: instance)
+        with patch.object(serial_probe, "_serial_module", return_value=fake_module):
+            result = serial_probe.probe("COM14", 1_500_000, username="root", password="test-only-pass")
+        self.assertTrue(result["read_only"])
+        self.assertEqual(result["command_count"], 7)
+        self.assertTrue(instance.closed)
+        self.assertTrue(any(w == b"root\n" for w in instance.writes))
+        self.assertTrue(any(w == b"test-only-pass\n" for w in instance.writes))
+        self.assertNotIn("test-only-pass", repr(result))
 
 
 if __name__ == "__main__":
