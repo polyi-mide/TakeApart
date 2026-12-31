@@ -5,12 +5,13 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest.mock import patch
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from takeapart.agent import ModelHTTPError, _is_local_base, _post_json_interruptible
+from takeapart.agent import AgentManager, ModelHTTPError, _is_local_base, _post_json_interruptible
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -71,6 +72,26 @@ def main():
         err = ModelHTTPError(401, '{"api_key":"provider-secret", "message":"bad key"}')
         assert "provider-secret" not in err.detail
         assert "[REDACTED]" in err.detail
+        class DummyAgent:
+            abort = threading.Event()
+
+            def _wire_messages(self, **_kwargs):
+                return []
+
+            def _model_tool_specs(self):
+                return []
+
+        with patch("takeapart.agent._post_json_interruptible", return_value={
+                "error": {"api_key": "provider-secret", "authorization": "Bearer token-secret"}}):
+            try:
+                AgentManager._complete_openai(DummyAgent(), {
+                    "base_url": "http://127.0.0.1:11434/v1", "model": "test"})
+            except RuntimeError as exc:
+                text = str(exc)
+                assert "provider-secret" not in text and "token-secret" not in text
+                assert "[REDACTED]" in text
+            else:
+                raise AssertionError("empty provider response was accepted")
         print("[0] SSRF destination policy")
         assert _is_local_base("http://127.0.0.1:11434/v1")
         assert _is_local_base("http://[::1]:11434/v1")

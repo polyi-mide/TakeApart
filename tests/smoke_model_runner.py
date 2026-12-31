@@ -75,6 +75,48 @@ def main():
                     assert exc.status_code == 403
                 else:
                     raise AssertionError("server-style model runner was accepted")
+
+            print("[1] runner cancellation owns only the registered process")
+
+            class FakeProc:
+                def __init__(self):
+                    self.alive = True
+
+                def poll(self):
+                    return None if self.alive else 0
+
+            token, cancel, done = server._model_runner_begin()
+            proc = FakeProc()
+            with server._MODEL_RUN_STATE_LOCK:
+                server._MODEL_RUN_STATE["proc"] = proc
+            done.set()
+            with patch.object(server.lifecycle, "kill_tree",
+                              side_effect=lambda p, **_: setattr(p, "alive", False)) as kill:
+                stopped = server._model_runner_stop(wait=0.1)
+            assert cancel.is_set() and kill.call_count == 1
+            assert stopped["stopped"] and not stopped["alive"]
+            server._model_runner_finish(token)
+
+            token, cancel, done = server._model_runner_begin()
+            proc = FakeProc()
+            with server._MODEL_RUN_STATE_LOCK:
+                server._MODEL_RUN_STATE["proc"] = proc
+            done.set()
+            with patch.object(server.lifecycle, "kill_tree",
+                              side_effect=lambda p, **_: setattr(p, "alive", False)) as kill:
+                closed = server.model_close()
+            assert closed["closed"] and kill.call_count == 1
+            server._model_runner_finish(token)
+
+            token, cancel, _ = server._model_runner_begin()
+            cancel.set()
+            try:
+                server._model_runner_cancelled(cancel)
+            except HTTPException as exc:
+                assert exc.status_code == 409
+            else:
+                raise AssertionError("cancelled runner was allowed past pre-spawn check")
+            server._model_runner_finish(token)
     print("MODEL RUNNER POLICY SMOKE: PASS")
 
 

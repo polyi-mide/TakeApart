@@ -88,6 +88,11 @@ async function _mdlCloseImpl() {
   MDL.path = "";
   MDL.data = null;
   MDL.stringsLoaded = false;
+  // Stop a local one-shot runner before clearing the backend. The runner route
+  // holds the model heavy gate for its whole lifetime, so calling close first
+  // would return 429 and leave a long-running process alive after the window
+  // disappeared.
+  try { await api("/api/model/stop", { method: "POST" }); } catch (e) { /* best effort */ }
   // Always clear the backend too. A page refresh can leave a model context in
   // the server while the new page has no local MDL.path to report.
   try { await api("/api/model/close", { method: "POST" }); } catch (e) { /* best effort */ }

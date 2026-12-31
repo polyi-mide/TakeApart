@@ -134,6 +134,13 @@ _hwmap_state = {"data": None, "dt_peer": None, "svd_peer": None, "applied_static
 _pipeline_lock = threading.Lock()
 _pipeline_state = {"report": None, "session_id": ""}
 _MODEL_RUN_LOCK = threading.Lock()
+# The model runner is the only long-lived child process that the model page
+# may cancel. Keep its handle and cancellation event explicitly owned by this
+# process instead of inferring ownership from a PID or command line.
+_MODEL_RUN_STATE_LOCK = threading.RLock()
+_MODEL_RUN_STATE = {"token": None, "cancel": None, "proc": None, "done": None}
+_MODEL_RUN_STOP_WAIT = 8.0
+_MODEL_CLOSE_GATE_WAIT = 2.0
 _NATIVE_HEAVY_GATE = threading.BoundedSemaphore(1)
 # A second request analysing a multi-gigabyte model or firmware image can
 # duplicate several large allocations.  Fail fast instead of queuing work in
@@ -165,6 +172,66 @@ def _heavy_gate(gate, detail):
             return _try_heavy_gate(gate, detail, fn, *args, **kwargs)
         return wrapped
     return decorate
+
+
+def _model_runner_begin():
+    """Reserve a cancellation slot before model-run validation or spawn."""
+    cancel = threading.Event()
+    done = threading.Event()
+    token = object()
+    with _MODEL_RUN_STATE_LOCK:
+        _MODEL_RUN_STATE.update(token=token, cancel=cancel, proc=None, done=done)
+    return token, cancel, done
+
+
+def _model_runner_set_process(token, proc):
+    """Attach a spawned process unless a close already cancelled the run."""
+    with _MODEL_RUN_STATE_LOCK:
+        if _MODEL_RUN_STATE.get("token") is not token:
+            return False
+        if _MODEL_RUN_STATE.get("cancel") is not None and _MODEL_RUN_STATE["cancel"].is_set():
+            return False
+        _MODEL_RUN_STATE["proc"] = proc
+        return True
+
+
+def _model_runner_cancelled(cancel):
+    if cancel is not None and cancel.is_set():
+        raise HTTPException(status_code=409, detail="模型试跑已取消")
+
+
+def _model_runner_finish(token):
+    with _MODEL_RUN_STATE_LOCK:
+        if _MODEL_RUN_STATE.get("token") is not token:
+            return
+        done = _MODEL_RUN_STATE.get("done")
+        _MODEL_RUN_STATE.update(token=None, cancel=None, proc=None, done=None)
+    if done is not None:
+        done.set()
+
+
+def _model_runner_stop(wait=_MODEL_RUN_STOP_WAIT):
+    """Cancel only the currently registered TakeApart model runner."""
+    with _MODEL_RUN_STATE_LOCK:
+        cancel = _MODEL_RUN_STATE.get("cancel")
+        proc = _MODEL_RUN_STATE.get("proc")
+        done = _MODEL_RUN_STATE.get("done")
+        active = cancel is not None
+        if cancel is not None:
+            cancel.set()
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+        except Exception:
+            pass
+    finished = bool(done.wait(max(0.0, float(wait))) if done is not None else not active)
+    try:
+        alive = bool(proc is not None and proc.poll() is None)
+    except Exception:
+        alive = False
+    return {"stopped": bool(active and finished and not alive),
+            "active": bool(active and not finished), "alive": alive}
 
 
 def _clear_pipeline_cache():
@@ -1950,8 +2017,22 @@ def _current_model_path() -> str:
 
 
 @app.post("/api/model/close")
-@_heavy_gate(_MODEL_HEAVY_GATE, "已有模型任务正在运行，请稍候")
 def model_close():
+    # Close is the cancellation path for a local runner.  It must be able to
+    # run before attempting to acquire the same heavy gate held by /run.
+    _model_runner_stop()
+    deadline = time.monotonic() + _MODEL_CLOSE_GATE_WAIT
+    while not _MODEL_HEAVY_GATE.acquire(blocking=False):
+        if time.monotonic() >= deadline:
+            raise HTTPException(status_code=429, detail="已有模型任务正在运行，请稍候")
+        time.sleep(0.02)
+    try:
+        return _guard(_model_close_impl)
+    finally:
+        _MODEL_HEAVY_GATE.release()
+
+
+def _model_close_impl():
     had = bool(_model_cache or getattr(agent, "_model_data", None))
     _model_cache.clear()
     agent.forget_model()
@@ -1959,6 +2040,12 @@ def model_close():
     if had:
         lifecycle.trim_process_memory()
     return {"closed": True}
+
+
+@app.post("/api/model/stop")
+def model_stop():
+    """Stop only the active local model runner, without the heavy gate."""
+    return _model_runner_stop()
 
 
 @app.get("/api/model/probe")
@@ -2404,13 +2491,16 @@ def model_testcfg(req: ModelTestCfgReq):
 def model_run(req: ModelRunReq):
     if not _MODEL_RUN_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="已有模型试跑任务正在运行，请稍候")
+    token, cancel, _ = _model_runner_begin()
     try:
-        return _model_run_impl(req)
+        return _model_run_impl(req, token=token, cancel=cancel)
     finally:
+        _model_runner_finish(token)
         _MODEL_RUN_LOCK.release()
 
 
-def _model_run_impl(req: ModelRunReq):
+def _model_run_impl(req: ModelRunReq, *, token=None, cancel=None):
+    _model_runner_cancelled(cancel)
     src = _require_file(req.path)
     cfg = _load_model_test()
     if not cfg.get("enabled"):
@@ -2433,6 +2523,7 @@ def _model_run_impl(req: ModelRunReq):
     # Do not inherit a user-controlled PATH into the model runner. The
     # executable and its adjacent DLLs are enough for the supported runners.
     safe_env["PATH"] = exe_dir
+    _model_runner_cancelled(cancel)
     try:
         with tempfile.TemporaryDirectory(prefix="takeapart_runner_", dir=str(DATA)) as run_dir:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
@@ -2440,6 +2531,9 @@ def _model_run_impl(req: ModelRunReq):
                                     cwd=run_dir, env=safe_env,
                                     creationflags=creation,
                                     start_new_session=(os.name != "nt"))
+            if not _model_runner_set_process(token, proc):
+                lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+                raise HTTPException(status_code=409, detail="模型试跑已取消")
             lifecycle.track(proc)
             output = bytearray()
             output_truncated = [False]

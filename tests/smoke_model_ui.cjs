@@ -35,4 +35,7 @@ assertMatch(/async function mdlOpen\(path\)[\s\S]*if \(MDL\.closePromise\) await
 assertMatch(/mdlStringsInfo[\s\S]*const stringsBtn = \$\("#btnMdlStrings"\)[\s\S]*stringsBtn\.disabled = false;/,
   "model close/open must re-enable string scanning after a stale request");
 
+assertMatch(/async function _mdlCloseImpl\(\)[\s\S]*\/api\/model\/stop[\s\S]*\/api\/model\/close/,
+  "model close must stop a local runner before releasing model state");
+
 console.log("MODEL UI SMOKE: PASS");

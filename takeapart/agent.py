@@ -2565,7 +2565,8 @@ class AgentManager:
             raise RuntimeError(f"连接模型接口失败: {_safe_text(e, 4096)}")
         choices = data.get("choices") or []
         if not choices:
-            raise RuntimeError("模型返回为空: " + json.dumps(data, ensure_ascii=False)[:400])
+            detail = _redact_transcript_text(json.dumps(data, ensure_ascii=False)[:400])
+            raise RuntimeError("模型返回为空: " + detail)
         msg = choices[0].get("message") or {}
         calls = []
         raw_calls = msg.get("tool_calls") or []
