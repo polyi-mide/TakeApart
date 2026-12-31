@@ -116,6 +116,27 @@ def _read_for(ser: Any, seconds: float, limit: int = MAX_OUTPUT_BYTES) -> bytes:
     return bytes(out)
 
 
+def _read_until_any(ser: Any, seconds: float, needles: tuple[bytes, ...],
+                    limit: int = MAX_OUTPUT_BYTES) -> bytes:
+    """Read until one of the expected login markers appears or the bound ends."""
+    deadline = time.monotonic() + max(0.05, float(seconds))
+    wanted = tuple(x.lower() for x in needles if x)
+    out = bytearray()
+    while time.monotonic() < deadline and len(out) < limit:
+        try:
+            chunk = ser.read(min(4096, limit - len(out)))
+        except Exception as exc:
+            raise SerialProbeError("读取串口失败") from exc
+        if chunk:
+            out.extend(chunk)
+            lower = bytes(out).lower()
+            if any(marker in lower for marker in wanted):
+                return bytes(out)
+        else:
+            time.sleep(0.01)
+    return bytes(out)
+
+
 def _read_until(ser: Any, marker: bytes, deadline: float) -> bytes:
     out = bytearray()
     while time.monotonic() < deadline and len(out) < MAX_OUTPUT_BYTES:
@@ -146,26 +167,29 @@ def _login(ser: Any, username: str, password: str, deadline: float | None = None
         raise SerialProbeError("串口探测超过总耗时限制")
     _write(ser, b"\n")
     first_wait = 0.8 if deadline is None else min(0.8, max(0.05, deadline - time.monotonic()))
-    transcript = _read_for(ser, first_wait)
+    transcript = _read_until_any(ser, first_wait, (b"login:", b"username:", b"password:"))
     lower = transcript.lower()
     if b"login:" not in lower and b"username:" not in lower:
         if b"password:" in lower and password:
             _write(ser, password.encode("utf-8") + b"\n")
             wait = 0.8 if deadline is None else min(0.8, max(0.05, deadline - time.monotonic()))
-            _read_for(ser, wait)
+            _read_until_any(ser, wait, (b"login:", b"username:", b"password:", b"# ", b"$ "))
         return
     if not username or not USER_RE.fullmatch(username):
         raise SerialProbeError("板端要求登录，请提供仅用于本次探测的用户名")
     _write(ser, username.encode("utf-8") + b"\n")
     wait = LOGIN_TIMEOUT if deadline is None else min(LOGIN_TIMEOUT, max(0.05, deadline - time.monotonic()))
-    prompt = _read_for(ser, wait)
+    prompt = _read_until_any(ser, wait, (b"password:", b"login:", b"username:"))
     if b"password:" not in prompt.lower():
         raise SerialProbeError("串口登录未进入密码提示")
     if len(password.encode("utf-8", "replace")) > MAX_PASSWORD_BYTES:
         raise SerialProbeError("密码长度超过限制")
     _write(ser, password.encode("utf-8") + b"\n")
     wait = LOGIN_TIMEOUT if deadline is None else min(LOGIN_TIMEOUT, max(0.05, deadline - time.monotonic()))
-    result = _read_for(ser, wait).lower()
+    result = _read_until_any(
+        ser, wait,
+        (b"login incorrect", b"authentication failure", b"login:", b"username:", b"# ", b"$ "),
+    ).lower()
     if (b"login incorrect" in result or b"authentication failure" in result
             or b"login:" in result or b"username:" in result):
         raise SerialProbeError("板端登录失败")
