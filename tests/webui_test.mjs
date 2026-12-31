@@ -33,11 +33,14 @@ const SAMPLE = path.join(ROOT, "samples", "keygenme.exe");
 const FW_PKG = path.join(ROOT, "data", "fw_test_pkg.bin");
 // 每次运行用独立 profile：固定 profile 会让 Edge 复用旧实例，截到陈旧合成帧
 const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), "takeapart_edge_"));
-const STDIN = path.join(PROFILE, "stdin.txt");
+// 调试 stdin 遵循服务端的路径隔离规则，只允许项目目录或当前目标目录。
+// 使用项目 data 下的唯一文件，避免把系统临时目录误当成产品可读路径。
+const STDIN = path.join(ROOT, "data", `webui_stdin_${process.pid}_${Date.now()}.txt`);
 // 截图会进入公开的 README：拍之前把本机路径换成相对写法（见 ui_mask.mjs）
 const SHOT_MASKS = [[ROOT, "TakeApart"], [path.dirname(ROOT), ".."], [PROFILE, "temp"]];
 
 fs.mkdirSync(DOCS, { recursive: true });
+fs.mkdirSync(path.dirname(STDIN), { recursive: true });
 fs.writeFileSync(STDIN, "takeapart\n");
 
 if (!fs.existsSync(FW_PKG)) {
@@ -354,7 +357,11 @@ async function main() {
     document.querySelector('#btnDbgRun').click();
     return true;
   })()`);
-  await waitFor(`document.querySelectorAll('#regTable .regrow, #regTable tr').length > 4`, 45000, "registers after main stop");
+  await waitFor(`document.querySelectorAll('#regTable .regrow, #regTable tr').length > 4 || [...document.querySelectorAll('#toasts .toast')].some((e) => /stdin 文件|调试目标失败|运行失败|禁止|路径必须|路径不存在/.test(e.textContent))`, 45000, "registers after main stop");
+  const dbgError = await evaluate(`([...document.querySelectorAll('#toasts .toast')].map((e) => e.textContent).find((t) => /stdin 文件|调试目标失败|运行失败|禁止|路径必须|路径不存在/.test(t)) || '')`);
+  if (dbgError && !(await evaluate("document.querySelectorAll('#regTable .regrow, #regTable tr').length > 4"))) {
+    throw new Error("debug run rejected: " + dbgError);
+  }
   await sleep(800);
   const dbg = await evaluate(`({
     chip: document.querySelector('#dbgStatus').textContent.trim(),
@@ -619,5 +626,6 @@ main().catch((e) => { console.error("WEBUI TEST FAILED:", e.message); process.ex
       edge.kill();
     }
     await sleep(500);
+    try { fs.rmSync(STDIN, { force: true }); } catch { /* ignore */ }
     try { fs.rmSync(PROFILE, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); } catch { /* ignore */ }
   });

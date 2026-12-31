@@ -1,6 +1,6 @@
 /* TakeApart 模型分析工作区 —— 通用模型文件静态分析（只读，不加载、不执行模型代码） */
 const MDL = { path: "", data: null, busy: false, stringsLoaded: false, lastOffset: 0, closePromise: null };
-const MDL_RUN = { loaded: false, cfg: null, detected: {}, userSet: false };
+const MDL_RUN = { loaded: false, cfg: null, detected: {}, userSet: false, busy: false };
 const MDL_STRUCT_FMTS = new Set(["gguf", "safetensors"]);
 const MDL_META_EDITABLE = new Set(["UINT8", "INT8", "UINT16", "INT16", "UINT32", "INT32",
   "FLOAT32", "BOOL", "STRING", "UINT64", "INT64", "FLOAT64", "string"]);
@@ -564,13 +564,14 @@ async function mdlRunInit(force) {
 
 function mdlRunHintRefresh() {
   const en = $("#mdlRunEnable").checked;
+  const busy = !!MDL_RUN.busy;
   const det = MDL_RUN.detected || {};
   const extra = det.llama_cli ? `检测到 llama-cli：${det.llama_cli}`
     : det.ollama ? "检测到 ollama（需先导入模型；建议用 llama.cpp 的 llama-cli 直接跑 GGUF）"
     : "未检测到 llama-cli；可手动填写本机运行器命令";
   $("#mdlRunHint").textContent =
-    (en ? "已启用：只有点“运行”时才会启动本地进程" : "未启用（默认关闭）") + " · " + extra;
-  $("#btnMdlRun").disabled = !en;
+    (busy ? "运行中：请等待当前任务结束" : en ? "已启用：只有点“运行”时才会启动本地进程" : "未启用（默认关闭）") + " · " + extra;
+  $("#btnMdlRun").disabled = busy || !en;
 }
 
 async function mdlSaveRunCfg() {
@@ -589,8 +590,14 @@ async function mdlSaveRunCfg() {
 
 async function mdlRun() {
   if (!MDL.path) { toast("先打开模型文件", "error"); return; }
+  if (MDL_RUN.busy) return;
+  MDL_RUN.busy = true;
   const btn = $("#btnMdlRun");
   btn.disabled = true;
+  // Keep a stable machine-readable state. Localized status text alone made
+  // automation mistake an immediately rejected runner for a hung request.
+  btn.dataset.runState = "running";
+  btn.setAttribute("aria-busy", "true");
   $("#mdlRunInfo").textContent = "运行中…（首次加载大模型可能很慢）";
   $("#mdlRunOut").textContent = "";
   try {
@@ -602,11 +609,15 @@ async function mdlRun() {
     } });
     $("#mdlRunOut").textContent = r.output || "(无输出)";
     $("#mdlRunInfo").textContent = `退出码 ${r.code} · ${r.elapsed}s`;
+    btn.dataset.runState = r.ok === false || r.code !== 0 ? "error" : "done";
   } catch (e) {
     $("#mdlRunInfo").textContent = "失败";
     $("#mdlRunOut").textContent = e.message;
+    btn.dataset.runState = "error";
   } finally {
-    btn.disabled = !$("#mdlRunEnable").checked;
+    MDL_RUN.busy = false;
+    btn.removeAttribute("aria-busy");
+    mdlRunHintRefresh();
   }
 }
 

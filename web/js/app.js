@@ -1658,6 +1658,19 @@ function findBp(num) {
 function renderBreakpoints(st) {
   const list = $("#bpList");
   const bps = st.breakpoints || [];
+  // 轮询可能只更新命中次数。重建列表前保存尚未提交的编辑内容，
+  // 避免状态刷新把用户正在输入的条件和焦点一起丢掉。
+  const pendingEdits = new Map();
+  list.querySelectorAll(".bpedit").forEach((box) => {
+    if (box.classList.contains("hidden")) return;
+    const number = String(box.dataset.editbox || "");
+    if (!number) return;
+    pendingEdits.set(number, {
+      cond: box.querySelector("[data-cond]")?.value || "",
+      ignore: box.querySelector("[data-ignore]")?.value || "",
+      focus: document.activeElement && box.contains(document.activeElement),
+    });
+  });
   list.innerHTML = bps.map((b) => {
     const cond = b.cond ? ` · 条件 ${esc(b.cond)}` : "";
     const ign = b.ignore && String(b.ignore) !== "0" ? ` · 忽略前 ${esc(b.ignore)} 次` : "";
@@ -1680,6 +1693,17 @@ function renderBreakpoints(st) {
       </div>
     </div>`;
   }).join("") || `<div class="panehint">没有断点。可在上方添加，或在静态页选中地址后点“断点”。</div>`;
+  pendingEdits.forEach((edit, number) => {
+    const box = [...list.querySelectorAll(".bpedit")]
+      .find((item) => String(item.dataset.editbox || "") === number);
+    if (!box) return;
+    box.classList.remove("hidden");
+    const cond = box.querySelector("[data-cond]");
+    const ignore = box.querySelector("[data-ignore]");
+    if (cond) cond.value = edit.cond;
+    if (ignore) ignore.value = edit.ignore;
+    if (edit.focus && cond) cond.focus();
+  });
 }
 
 function renderConsole(st) {

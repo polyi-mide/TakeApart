@@ -118,6 +118,7 @@ const edge = spawn(EDGE, [
 let ws, msgId = 0;
 const pending = new Map();
 const errors = [];
+let expectedRunnerRejection = false;
 
 function send(method, params = {}) {
   return new Promise((resolve, reject) => {
@@ -211,6 +212,7 @@ async function main() {
       const e = msg.params.entry;
       // 保存前的 probe 探测用 404 表示“输出文件不存在”，属正常流程；网站图标缺失与功能无关
       if (/\/api\/model\/probe\?|favicon\.ico/.test(e.url || "")) return;
+      if (expectedRunnerRejection && /\/api\/model\/run(?:\?|$)/.test(e.url || "")) return;
       errors.push("log: " + e.text + (e.url ? " <" + e.url.slice(0, 80) + ">" : ""));
     }
   };
@@ -347,17 +349,42 @@ async function main() {
   await waitFor(`document.querySelector('#mdlRunHint').textContent.includes('已启用') && !document.querySelector('#btnMdlRun').disabled`, 10000, "runner enabled");
   await sleep(600);
   must((await api("GET", "/api/model/runtimes")).cfg.enabled === true, "enabled state not persisted");
-  await evaluate(`(() => {
-    document.querySelector('#mdlRunCmd').value = 'cmd.exe /c echo RB-RUN {model}';
-    document.querySelector('#btnMdlRun').click();
-    return true;
-  })()`);
-  await waitFor(`document.querySelector('#mdlRunInfo').textContent.includes('退出码')`, 60000, "runner finished");
-  const run = await evaluate(`({
-    out: document.querySelector('#mdlRunOut').textContent,
-    info: document.querySelector('#mdlRunInfo').textContent })`);
-  must(run.out.includes("RB-RUN") && run.info.includes("退出码 0"), "runner output unexpected: " + JSON.stringify(run));
-  console.log("    run:", run.info, "|", run.out.slice(0, 24));
+  // The production server deliberately accepts only a detected one-shot
+  // llama.cpp CLI. Older versions used cmd.exe as an echo fixture, which is
+  // rejected by design now and made this test wait for a success string until
+  // it timed out. Keep a real-run path opt-in for machines with a trusted
+  // runner, and otherwise verify the rejection completes in the UI.
+  const runtimes = await api("GET", "/api/model/runtimes");
+  const detected = runtimes.detected || {};
+  const runE2E = process.env.TAKEAPART_RUNNER_E2E === "1" && detected.llama_cli;
+  if (runE2E) {
+    const runner = String(detected.llama_cli).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    await evaluate(`(() => {
+      document.querySelector('#mdlRunCmd').value = '"${runner}" -m "{model}" -p "RB-RUN" -n 1 -c 64 -t 1';
+      document.querySelector('#btnMdlRun').click();
+      return true;
+    })()`);
+    await waitFor(`document.querySelector('#btnMdlRun').dataset.runState !== 'running'`, 60000, "runner finished");
+    const run = await evaluate(`({
+      out: document.querySelector('#mdlRunOut').textContent,
+      info: document.querySelector('#mdlRunInfo').textContent })`);
+    must(run.out.includes("RB-RUN") && run.info.includes("退出码 0"), "runner output unexpected: " + JSON.stringify(run));
+    console.log("    run:", run.info, "|", run.out.slice(0, 24));
+  } else {
+    expectedRunnerRejection = true;
+    await evaluate(`(() => {
+      document.querySelector('#mdlRunCmd').value = 'cmd.exe /c echo RB-RUN {model}';
+      document.querySelector('#btnMdlRun').click();
+      return true;
+    })()`);
+    await waitFor(`document.querySelector('#btnMdlRun').dataset.runState === 'error' && !document.querySelector('#btnMdlRun').disabled`, 10000, "runner rejection");
+    const rejected = await evaluate(`({
+      out: document.querySelector('#mdlRunOut').textContent,
+      info: document.querySelector('#mdlRunInfo').textContent })`);
+    expectedRunnerRejection = false;
+    must(rejected.info === "失败" && rejected.out.includes("只允许本地一次性"), "runner rejection unexpected: " + JSON.stringify(rejected));
+    console.log("    no trusted llama-cli; unsafe runner rejected without hanging");
+  }
   await evaluate(`(() => {
     const c = document.querySelector('#mdlRunEnable');
     c.checked = false;
