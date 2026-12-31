@@ -61,6 +61,8 @@ assert.match(app, /async function hwClose\(\)[\s\S]*if \(S\.hw\.closeBusy\) retu
   "duplicate hardware close clicks must share one backend close and restore the button");
 assert.match(app, /const closeAbort = typeof AbortController[\s\S]*setTimeout\(\(\) => closeAbort\.abort\(\), 8_000\)[\s\S]*signal: closeAbort\?\.signal/,
   "hardware close must have a bounded frontend wait so the small window cannot hang forever");
+assert.match(app, /\["#hwSerialPort", "#hwSerialUser", "#hwSerialPass"\][\s\S]*e\.key === "Enter"[\s\S]*hwSerialProbe\(\)/,
+  "serial probe fields must support the expected Enter-to-submit desktop workflow");
 assert.match(app, /async function hwClose\(\)[\s\S]*window\.taOnHwClosed\(\)[\s\S]*await api\("\/api\/hw\/close"/,
   "HWMAP cross-layer work must be invalidated before waiting for hardware close");
 assert.match(app, /async function hwRenderDebug\(\)[\s\S]*const state = S\.hw\.state[\s\S]*const seq = \+\+S\.hw\.debugSeq[\s\S]*if \(state !== S\.hw\.state \|\| seq !== S\.hw\.debugSeq\) return;/,

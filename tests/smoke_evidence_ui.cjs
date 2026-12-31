@@ -43,6 +43,8 @@ for (const needle of [
   "const remoteOpenAI =",
   "允许远程模型接收完整工具结果",
   "ack_share_full_results",
+  "delete keyInput.dataset.autofill",
+  "btnAgTest",
   "function hwLoadSessions",
   "function hwResumeSession",
   "function hwLoadExtensions",

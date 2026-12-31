@@ -6049,6 +6049,13 @@ async function agTestBrain() {
     msg.textContent = e.message;
     msg.className = "small agtesterr";
   } finally {
+    // The test endpoint accepts a one-shot key. Do not leave it in the
+    // password input or a preset's autofill marker after the request.
+    const keyInput = $("#agApiKey");
+    if (keyInput) {
+      keyInput.value = "";
+      delete keyInput.dataset.autofill;
+    }
     btn.disabled = false;
     btn.textContent = "测试连接";
   }
@@ -6090,6 +6097,11 @@ async function agSaveSettings() {
     const r = await api("/api/agent/config", { method: "POST", body });
     S.agent.cfg = r.config;
     renderAgentBrain(r.brain);
+    const keyInput = $("#agApiKey");
+    if (keyInput) {
+      keyInput.value = "";
+      delete keyInput.dataset.autofill;
+    }
     closeModal("agentModal");
     toast("助手设置已保存（Key 已用 DPAPI 加密存于本机 data/config.json）", "ok", 2600);
   } catch (e) { toast(e.message, "error", 5000); }
