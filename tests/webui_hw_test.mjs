@@ -24,9 +24,16 @@ function resolveBrowser() {
   return "msedge.exe";
 }
 const EDGE = resolveBrowser();
-const PORT = 9232;
+function configuredPort(name, fallback) {
+  const value = Number.parseInt(process.env[name] || "", 10);
+  return Number.isInteger(value) && value >= 1024 && value <= 65535 ? value : fallback;
+}
+// Parallel UI suites can provide isolated CDP and service ports. Keep the
+// historic defaults for the documented single-run command.
+const PORT = configuredPort("TAKEAPART_HW_CDP_PORT", 9232);
+const PORT_SRV = configuredPort("TAKEAPART_PORT", 8721);
 const TOKEN = (() => { try { return fs.readFileSync(path.join(ROOT, "data", "session.token"), "utf8").trim(); } catch { return ""; } })();
-const URL = "http://127.0.0.1:8721/?v=" + Date.now() + "&token=" + encodeURIComponent(TOKEN);
+const URL = `http://127.0.0.1:${PORT_SRV}/?v=${Date.now()}&token=${encodeURIComponent(TOKEN)}`;
 // Altium 样本目录：默认探 %TEMP%\altium2kicad\Tests，可用 TAKEAPART_HW_SAMPLES 指定
 const HW_DIR = process.env.TAKEAPART_HW_SAMPLES
   || path.join(os.tmpdir(), "altium2kicad", "Tests");
@@ -142,7 +149,7 @@ async function main() {
   await send("Emulation.setDeviceMetricsOverride", { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false });
 
   // 清空服务端硬件状态，保证从初始态进入
-  await fetch("http://127.0.0.1:8721/api/hw/close", { method: "POST", headers: { "X-TakeApart-Token": TOKEN } }).catch(() => {});
+  await fetch(`http://127.0.0.1:${PORT_SRV}/api/hw/close`, { method: "POST", headers: { "X-TakeApart-Token": TOKEN } }).catch(() => {});
   await send("Page.navigate", { url: URL });
   await sleep(1200);
   await waitFor(`document.querySelector('#wsHardware') !== null`, 20000, "index loaded");
@@ -296,7 +303,7 @@ async function main() {
   console.log("    audit:", JSON.stringify(audit));
   if (!audit.exportBtn || !audit.refreshBtn) throw new Error("audit controls missing");
   if (!audit.summary.includes("网络")) throw new Error("audit summary unexpected: " + audit.summary);
-  const mdRes = await fetch(`http://127.0.0.1:8721/api/hw/audit.md`, { headers: { "X-TakeApart-Token": TOKEN } });
+  const mdRes = await fetch(`http://127.0.0.1:${PORT_SRV}/api/hw/audit.md`, { headers: { "X-TakeApart-Token": TOKEN } });
   const mdText = await mdRes.text();
   if (!mdRes.ok || !mdText.includes("原理图安全审查报告")) throw new Error("audit markdown export failed: " + mdRes.status);
   console.log("    audit report chars:", mdText.length);
@@ -330,7 +337,7 @@ async function main() {
   if (!cross.textFull.includes("STM32F1")) throw new Error("cross result missing firmware chip hint: " + cross.text.slice(0, 200));
   if (!cross.textFull.includes("U-Boot")) throw new Error("cross result missing firmware marker: " + cross.text.slice(0, 200));
   if (!cross.hasThreat) throw new Error("cross result missing watchdog threat section");
-  const crossApi = await fetch("http://127.0.0.1:8721/api/hw/cross", {
+  const crossApi = await fetch(`http://127.0.0.1:${PORT_SRV}/api/hw/cross`, {
     method: "POST",
     headers: { "X-TakeApart-Token": TOKEN, "Content-Type": "application/json" },
     body: JSON.stringify({ firmware: crossFw, rootfs: "" }),
@@ -346,7 +353,7 @@ async function main() {
       || !(crossJson.threats.hypotheses || []).length) {
     throw new Error("cross API missing watchdog threats: " + JSON.stringify(crossJson.threats || {}).slice(0, 300));
   }
-  const crossMd = await fetch(`http://127.0.0.1:8721/api/hw/cross.md?firmware=${encodeURIComponent(crossFw)}`, {
+  const crossMd = await fetch(`http://127.0.0.1:${PORT_SRV}/api/hw/cross.md?firmware=${encodeURIComponent(crossFw)}`, {
     headers: { "X-TakeApart-Token": TOKEN },
   });
   const crossMdText = await crossMd.text();
@@ -391,7 +398,7 @@ async function main() {
 
   console.log("[7] errors:", errors.length ? errors : "none");
   if (errors.length) throw new Error("page errors detected");
-  await fetch("http://127.0.0.1:8721/api/hw/close", { method: "POST", headers: { "X-TakeApart-Token": TOKEN } }).catch(() => {});
+  await fetch(`http://127.0.0.1:${PORT_SRV}/api/hw/close`, { method: "POST", headers: { "X-TakeApart-Token": TOKEN } }).catch(() => {});
   console.log("HARDWARE WEBUI TEST: PASS");
 }
 

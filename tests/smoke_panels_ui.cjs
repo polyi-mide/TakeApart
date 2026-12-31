@@ -117,6 +117,12 @@ assert.match(app, /taInvalidatePanelModal[\s\S]{0,220}closeModal\(id\)/,
   "global Escape must invalidate panel requests before hiding a modal");
 assert.match(app, /let debugRequestSeq = 0[\s\S]*if \(requestSeq !== debugRequestSeq\) return null;/,
   "debug polling must ignore stale GDB state responses");
+assert.match(app, /dbgDetailRetrySeq:\s*-1[\s\S]*dbgDetailRetryCount:\s*0/,
+  "debug UI must keep a bounded retry budget for an initially empty stop snapshot");
+assert.match(app, /const detailSig = \[[\s\S]*Array\.isArray\(st\.regs\) \? st\.regs\.length : -1[\s\S]*Array\.isArray\(st\.frames\) \? st\.frames\.length : -1/,
+  "debug detail rendering must notice register/frame data becoming ready");
+assert.match(app, /if \(st\.stopped && !st\.exited && \(!Array\.isArray\(st\.regs\) \|\| st\.regs\.length === 0\)\)[\s\S]*refreshDebug\(true\)/,
+  "debug polling must retry a transient empty register snapshot");
 assert.match(app, /let openRequestSeq = 0[\s\S]*const requestSeq = \+\+openRequestSeq[\s\S]*pollOpenJob\(requestSeq\)/,
   "static opening must bind the Ghidra job to one request generation");
 assert.match(app, /async function pollOpenJob\(requestSeq = openRequestSeq\)[\s\S]*if \(requestSeq !== openRequestSeq\) return false;/,

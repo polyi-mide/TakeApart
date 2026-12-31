@@ -49,6 +49,11 @@ const S = {
   watchSeq: -1,
   dbgDisasmSig: "",
   dbgDetailSig: "",
+  // A stopped MI event can arrive just before GDB has answered the first
+  // register query.  Keep a bounded retry budget for that stop sequence so a
+  // transient empty snapshot cannot leave the register pane empty forever.
+  dbgDetailRetrySeq: -1,
+  dbgDetailRetryCount: 0,
   dbgView: "asm",
   dbgPseudoSig: "",
   dbgPseudoSeq: 0,
@@ -1564,6 +1569,9 @@ function renderDebug(st, force) {
   const detailSig = [
     st.active, st.running, st.stopped, st.exited, st.pid,
     st.stop_seq, st.frame_level, st.thread,
+    Array.isArray(st.regs) ? st.regs.length : -1,
+    Array.isArray(st.frames) ? st.frames.length : -1,
+    st.pc == null ? "" : st.pc,
     JSON.stringify(st.breakpoints || []),
   ].join("|");
   if (force || detailSig !== S.dbgDetailSig) {
@@ -1841,6 +1849,26 @@ async function refreshDebug(force) {
     // is stopping at main while the 900 ms background poll is still pending.
     if (requestSeq !== debugRequestSeq) return null;
     renderDebug(st, force);
+    // GDB may report the stop event before its first MI register response is
+    // ready.  Force at most two follow-up snapshots for that same stop.  The
+    // sequence guard prevents this retry from resurrecting an older target.
+    if (st.stopped && !st.exited && (!Array.isArray(st.regs) || st.regs.length === 0)) {
+      if (S.dbgDetailRetrySeq !== st.stop_seq) {
+        S.dbgDetailRetrySeq = st.stop_seq;
+        S.dbgDetailRetryCount = 0;
+      }
+      if (S.dbgDetailRetryCount < 2) {
+        S.dbgDetailRetryCount += 1;
+        setTimeout(() => {
+          if (requestSeq === debugRequestSeq && S.debug?.stop_seq === st.stop_seq) {
+            refreshDebug(true);
+          }
+        }, 80);
+      }
+    } else if (st.stop_seq !== S.dbgDetailRetrySeq) {
+      S.dbgDetailRetrySeq = st.stop_seq;
+      S.dbgDetailRetryCount = 0;
+    }
     return st;
   } catch (e) {
     /* polling must stay silent */
