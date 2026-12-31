@@ -232,6 +232,7 @@ class McpServer:
                 self.status = "error"
                 self.error = "%s 启动失败：%s" % (self.name, e)
                 raise McpError(self.error)
+            lifecycle.track(self.proc)
             if self._shutting_down:
                 self._kill_locked()
                 self.status = "stopped"
@@ -282,12 +283,24 @@ class McpServer:
             return
         # npx 会派生 node 子进程，必须整棵进程树结束，避免残留 MCP 服务；同时关闭标准流句柄释放管道
         lifecycle.kill_tree(p, timeout=4.0, wait=2.0)
+        self._sync_proc_tracking(p)
         for pipe in (p.stdin, p.stdout, p.stderr):
             if pipe is not None:
                 try:
                     pipe.close()
                 except Exception:
                     pass
+
+    @staticmethod
+    def _sync_proc_tracking(proc):
+        """Keep a provider registered when a kill attempt could not end it."""
+        try:
+            if proc.poll() is None:
+                lifecycle.track(proc)
+            else:
+                lifecycle.untrack(proc)
+        except Exception:
+            lifecycle.track(proc)
 
     def _fail_pending(self, msg):
         for ev, box in list(self._pending.values()):
@@ -340,6 +353,7 @@ class McpServer:
                     handle(raw)
                 # notifications/progress are intentionally ignored
         finally:
+            self._sync_proc_tracking(p)
             self._fail_pending("MCP 进程已退出")
             with self._lock:
                 if self.proc is p:
