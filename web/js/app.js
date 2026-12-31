@@ -2767,6 +2767,7 @@ async function hwRenderAll(st, openSeq = S.hw.openSeq, viewSeq = S.hw.viewSeq) {
       await hwLoadSvg(st.path, viewSeq);
       if (openSeq !== S.hw.openSeq || viewSeq !== S.hw.viewSeq) return false;
     } catch (e) {
+      if (openSeq !== S.hw.openSeq || viewSeq !== S.hw.viewSeq) return false;
       $("#hwStatusLine").textContent = "矢量视图加载失败：" + e.message;
     }
   } else {

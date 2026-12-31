@@ -59,6 +59,8 @@ assert.match(app, /async function hwClose\(\)[\s\S]*S\.hw\.serialSeq[\s\S]*await
   "serial work must be invalidated before waiting for the hardware close request");
 assert.match(app, /async function hwRenderDebug\(\)[\s\S]*const state = S\.hw\.state[\s\S]*const seq = \+\+S\.hw\.debugSeq[\s\S]*if \(state !== S\.hw\.state \|\| seq !== S\.hw\.debugSeq\) return;/,
   "stale hardware debug responses must not repopulate a closed or replaced board");
+assert.match(app, /await hwLoadSvg\(st\.path, viewSeq\);[\s\S]*catch \(e\) \{[\s\S]*if \(openSeq !== S\.hw\.openSeq \|\| viewSeq !== S\.hw\.viewSeq\) return false;/,
+  "stale SVG failures must not overwrite a newer hardware status line");
 assert.match(app, /confirm_read_only:\s*true/,
   "serial probe must explicitly opt into the fixed read-only command set");
 assert.match(panels, /mode === "header"[\s\S]{0,260}NATIVE_UI\.analysis = null[\s\S]{0,160}NATIVE_UI\.comparison = null/,
