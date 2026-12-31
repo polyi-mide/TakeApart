@@ -506,6 +506,7 @@ async function mdlSaveEdit() {
 
   let exists = false;
   try { await api(`/api/model/probe?path=${encodeURIComponent(out)}`); exists = true; } catch (e) { exists = false; }
+  if (requestSeq !== MDL.requestSeq || MDL.path !== src) return;
   if (exists && !window.confirm(`输出文件已存在，覆盖它？\n${out}`)) return;
 
   const btn = $("#btnMdlEditSave");
@@ -637,6 +638,9 @@ async function mdlRun() {
   $("#mdlRunOut").textContent = "";
   try {
     await mdlSaveRunCfg();
+    // The configuration request can be slow. Do not launch a runner for a
+    // model that was closed or replaced while the settings were being saved.
+    if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     const r = await api("/api/model/run", { method: "POST", body: {
       path,
       prompt: $("#mdlRunPrompt").value,

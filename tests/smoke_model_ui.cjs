@@ -22,6 +22,10 @@ assertMatch(/async function mdlSelfTest\(\)[\s\S]*const requestSeq = MDL\.reques
   "model self-test must ignore stale responses");
 assertMatch(/async function mdlRun\(\)[\s\S]*const requestSeq = MDL\.requestSeq[\s\S]*MDL\.path !== path/,
   "model runner results must not update a different model");
+assertMatch(/await mdlSaveRunCfg\(\);[\s\S]*if \(requestSeq !== MDL\.requestSeq \|\| MDL\.path !== path\) return;[\s\S]*\/api\/model\/run/,
+  "model runner must not start after the target changes while saving config");
+assertMatch(/await api\(`\/api\/model\/probe\?path=\$\{encodeURIComponent\(out\)\}`\);[\s\S]*if \(requestSeq !== MDL\.requestSeq \|\| MDL\.path !== src\) return;/,
+  "model edit must stop before writing when the target changes during output probing");
 assertMatch(/async function mdlOpen\(path\)[\s\S]*if \(MDL\.closePromise\) await MDL\.closePromise;/,
   "model open must wait for the page's initial close cleanup");
 assertMatch(/mdlStringsInfo[\s\S]*const stringsBtn = \$\("#btnMdlStrings"\)[\s\S]*stringsBtn\.disabled = false;/,
