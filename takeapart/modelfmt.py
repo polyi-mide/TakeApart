@@ -2626,7 +2626,7 @@ def rewrite_safetensors(src, dst, meta_updates=None, meta_delete=None,
         if len(prefix) < 9 or prefix[8:9] != b"{":
             raise ValueError("不是 safetensors 文件")
         hlen = struct.unpack("<Q", prefix[:8])[0]
-        if hlen <= 2 or hlen > 100 * 1024 * 1024 or hlen > size - 8:
+        if hlen <= 2 or hlen > MAX_SAFETENSORS_HEADER_BYTES or hlen > size - 8:
             raise ValueError("头部长度异常")
         f.seek(8)
         head = json.loads(f.read(hlen).decode("utf-8", "replace"))

@@ -246,6 +246,20 @@ def main():
         report = modelfmt.analyze(huge_shape)
         assert report["tensors"][0]["shape"] == []
         assert report["tensors"][0]["params"] == 1
+
+        # Editing must use the same safetensors header cap as analysis. A
+        # sparse hostile file should fail before allocating a 100 MiB header.
+        oversized = Path(tmp) / "oversized-header.safetensors"
+        oversized_len = modelfmt.MAX_SAFETENSORS_HEADER_BYTES + 1
+        with oversized.open("wb") as f:
+            f.write(struct.pack("<Q", oversized_len) + b"{")
+            f.truncate(8 + oversized_len)
+        try:
+            modelfmt.rewrite_safetensors(oversized, Path(tmp) / "oversized-out.safetensors")
+        except ValueError as exc:
+            assert "头部长度异常" in str(exc), exc
+        else:
+            raise AssertionError("oversized safetensors edit was accepted")
     print("MODEL CONTAINERS: PASS")
 
 
