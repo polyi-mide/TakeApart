@@ -28,6 +28,8 @@ for (const id of [
   "btnHwPipeDiff", "pipeDiffModal", "btnPipeDiffSnap", "btnPipeDiffRun",
   "btnAgSkills", "skillsModal", "btnSkillsPlan", "skillsList",
   "fwKeyPath", "btnFwKeyBrowse", "btnFwKeyClear",
+  "hwSerialPort", "hwSerialBaud", "hwSerialUser", "hwSerialPass", "hwSerialDmesg",
+  "btnHwSerialProbe", "hwSerialResult",
 ]) {
   assert.ok(html.includes(`id="${id}"`), `HTML missing element id="${id}"`);
 }
@@ -44,6 +46,17 @@ for (const endpoint of [
 ]) {
   assert.ok(panels.includes(endpoint), `panels.js missing backend endpoint ${endpoint}`);
 }
+assert.ok(app.includes("/api/hw/serial-probe"), "hardware UI missing serial probe endpoint");
+assert.match(app, /const seq = \+\+S\.hw\.serialSeq[\s\S]*if \(seq !== S\.hw\.serialSeq\) return;/,
+  "serial probe must discard stale responses after hardware close or a newer request");
+assert.match(app, /passEl\.value = ""[\s\S]*btn\.disabled = false/,
+  "serial probe must clear the password and restore the button after completion");
+assert.match(app, /finally \{[\s\S]*if \(seq === S\.hw\.serialSeq\) \{[\s\S]*passEl\.value = ""[\s\S]*btn\.disabled = false/,
+  "a stale serial response must not clear a newer request's password field");
+assert.match(app, /S\.hw\.serialSeq\+\+[\s\S]*serialBtn\.disabled = false[\s\S]*serialBtn\.textContent = "只读采集"/,
+  "closing hardware must invalidate serial work and re-enable the probe button");
+assert.match(app, /confirm_read_only:\s*true/,
+  "serial probe must explicitly opt into the fixed read-only command set");
 assert.match(panels, /mode === "header"[\s\S]{0,260}NATIVE_UI\.analysis = null[\s\S]{0,160}NATIVE_UI\.comparison = null/,
   "header-only native triage must clear stale full-analysis and comparison results");
 assert.match(panels, /const taskId = r\.task_id \|\| r\.id/,

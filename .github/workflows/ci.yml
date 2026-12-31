@@ -78,6 +78,7 @@ jobs:
           python tests/smoke_hwmap_slots.py
           python tests/smoke_reverse_skills.py
           python tests/smoke_static_engine.py
+          python tests/smoke_serial_probe.py
           node tests/smoke_ide_shortcuts.cjs
           node tests/smoke_popup_ui.cjs
           node tests/smoke_panels_ui.cjs

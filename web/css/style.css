@@ -1128,6 +1128,10 @@ aside, section { min-width: 0; min-height: 0; }
 
 .hwtools { margin: 8px 8px 0; align-items: center; }
 .hwtools .filter { margin: 0; flex: 1; }
+#hwSerialResult { margin: 6px 8px 0; overflow-wrap: anywhere; }
+#hwSerialResult details { margin-top: 5px; }
+#hwSerialResult summary { cursor: pointer; color: var(--link); }
+#hwSerialResult .seriallog { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 5px 0 0; padding: 7px; background: var(--code-bg); border: 1px solid var(--line); font: 10.5px/1.45 var(--mono); }
 .hwcrossform { flex-direction: column; align-items: stretch; }
 .hwcrossform .filter { width: 100%; flex: none; }
 .hwcrossform .filter + .filter { margin-top: 5px; }

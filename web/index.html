@@ -566,6 +566,20 @@
               <button id="btnHwProbe" class="ghost small" title="在动态调试页按本板芯片配置 SWD，不会自动复位">连接 SWD</button>
               <button id="btnHwBom" class="ghost small" title="把当前元件导出为 CSV（位号/型号/封装/坐标）">导出 BOM</button>
             </div>
+            <div class="row hwtools wraprow" aria-label="串口只读采集">
+              <input id="hwSerialPort" class="filter" spellcheck="false" inputmode="text" autocomplete="off" placeholder="串口 COM14 / /dev/ttyUSB0" title="仅用于本次只读采集，不会保存">
+              <select id="hwSerialBaud" class="filter" title="串口波特率">
+                <option value="115200">115200</option>
+                <option value="921600">921600</option>
+                <option value="1500000">1500000</option>
+                <option value="3000000">3000000</option>
+              </select>
+              <input id="hwSerialUser" class="filter" spellcheck="false" autocomplete="username" placeholder="用户名（可空）" title="只在板端出现登录提示时使用">
+              <input id="hwSerialPass" class="filter" type="password" autocomplete="new-password" placeholder="密码仅本次使用" title="请求结束后立即清空，不写入日志或存储">
+              <label class="dim small"><input id="hwSerialDmesg" type="checkbox"> 采集内核日志</label>
+              <button id="btnHwSerialProbe" class="ghost small" title="只执行固定的只读诊断命令，结果会与当前硬件/设备树关联">只读采集</button>
+            </div>
+            <div id="hwSerialResult" class="panehint" role="status" aria-live="polite"></div>
             <div id="hwDebug" class="list"></div>
           </div>
           <div id="hwPaneAudit" class="pane">

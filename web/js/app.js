@@ -62,7 +62,7 @@ const S = {
   proj: { list: [], id: "", doc: null },
   hw: {
     state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null, cross: null, pipeline: null,
-    crossRunSeq: 0, openSeq: 0, viewSeq: 0,
+    crossRunSeq: 0, openSeq: 0, viewSeq: 0, serialSeq: 0,
     showHiddenText: false,
     evidenceFilter: { query: "", layer: "", provenance: "", minConfidence: "", expanded: false }, evidenceZoom: 1,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
@@ -3032,6 +3032,81 @@ async function hwRenderDebug() {
   }
 }
 
+function hwSerialRender(result, seq) {
+  const box = $("#hwSerialResult");
+  if (!box || seq !== S.hw.serialSeq) return;
+  if (!result) {
+    box.textContent = "";
+    return;
+  }
+  const fields = result.fields || {};
+  const compat = Array.isArray(fields.compatible) ? fields.compatible.join(" · ") : "";
+  const corr = result.board_correlation || {};
+  const sm = corr.summary || {};
+  const lines = [
+    `<div><strong>串口只读采集完成</strong> · ${esc(result.port || "")} @ ${esc(result.baud || "")}</div>`,
+    `<div class="dim small">${esc(fields.model || "未识别板卡")} · ${esc(fields.arch || "架构未知")}${compat ? ` · ${esc(compat)}` : ""}</div>`,
+  ];
+  if (corr.available) {
+    lines.push(`<div class="dim small">软硬关联：匹配 ${esc(sm.matched || 0)} · 设备树独有 ${esc(sm.dt_only || 0)} · 原理图独有 ${esc(sm.board_only || 0)}</div>`);
+  } else if (corr.note) {
+    lines.push(`<div class="dim small">${esc(corr.note)}</div>`);
+  }
+  const commands = result.commands || {};
+  const safeOutputs = Object.entries(commands).filter(([name]) => name !== "dmesg").slice(0, 7);
+  const details = safeOutputs.map(([name, text]) =>
+    `<div><span class="chip gray">${esc(name)}</span> <span class="dim small">${esc(String(text || "").slice(0, 1000))}</span></div>`).join("");
+  lines.push(`<details><summary>查看只读摘要（${safeOutputs.length} 项）</summary>${details || `<div class="dim small">没有可显示的命令输出</div>`}</details>`);
+  if (commands.dmesg) lines.push(`<details><summary>内核日志（已截断）</summary><pre class="seriallog">${esc(String(commands.dmesg).slice(0, 12000))}</pre></details>`);
+  box.innerHTML = lines.join("");
+}
+
+async function hwSerialProbe() {
+  const btn = $("#btnHwSerialProbe");
+  const box = $("#hwSerialResult");
+  const portEl = $("#hwSerialPort");
+  const baudEl = $("#hwSerialBaud");
+  const userEl = $("#hwSerialUser");
+  const passEl = $("#hwSerialPass");
+  const dmesgEl = $("#hwSerialDmesg");
+  if (!btn || !box || !portEl || !baudEl || !userEl || !passEl) return;
+  const port = portEl.value.trim();
+  if (!port) { toast("请输入串口名称", "error"); portEl.focus(); return; }
+  const seq = ++S.hw.serialSeq;
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "采集中…";
+  box.textContent = "正在连接串口，仅执行固定只读命令…";
+  const password = passEl.value;
+  try {
+    const result = await api("/api/hw/serial-probe", {
+      method: "POST",
+      body: {
+        port,
+        baud: Number(baudEl.value) || 115200,
+        username: userEl.value.trim(),
+        password,
+        include_dmesg: !!dmesgEl?.checked,
+        confirm_read_only: true,
+      },
+    });
+    if (seq !== S.hw.serialSeq) return;
+    hwSerialRender(result, seq);
+    toast("串口只读采集完成", "ok", 2400);
+  } catch (e) {
+    if (seq !== S.hw.serialSeq) return;
+    box.innerHTML = `<span class="err">${esc(e.message || "串口探测失败")}</span>`;
+    toast(e.message || "串口探测失败", "error", 5000);
+  } finally {
+    // Never retain a board password in the DOM after the request completes.
+    if (seq === S.hw.serialSeq) {
+      passEl.value = "";
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  }
+}
+
 const HW_SEV_LABEL = { high: "高危", medium: "中危", low: "低危", info: "提示" };
 const HW_CONF_LABEL = { high: "高", medium: "中", low: "低" };
 
@@ -4618,6 +4693,13 @@ async function hwClose() {
   $("#hwNets").innerHTML = "";
   $("#hwDebug").innerHTML = "";
   $("#hwDebugSummary").textContent = "";
+  S.hw.serialSeq++;
+  const serialResult = $("#hwSerialResult");
+  if (serialResult) serialResult.textContent = "";
+  const serialPass = $("#hwSerialPass");
+  if (serialPass) serialPass.value = "";
+  const serialBtn = $("#btnHwSerialProbe");
+  if (serialBtn) { serialBtn.disabled = false; serialBtn.textContent = "只读采集"; }
   $("#hwAudit").innerHTML = "";
   $("#hwAuditSummary").textContent = "";
   $("#hwCross").innerHTML = "";
@@ -4667,6 +4749,8 @@ function wireHardware() {
     const row = e.target.closest("[data-hw-comp]");
     if (row && row.dataset.hwComp) hwSelectComp(row.dataset.hwComp);
   });
+  const serialBtn = $("#btnHwSerialProbe");
+  if (serialBtn) serialBtn.addEventListener("click", hwSerialProbe);
   const pipeFillBtn = $("#btnHwPipeFill");
   if (pipeFillBtn) pipeFillBtn.addEventListener("click", () => { hwCrossPrefill(true); toast("已填入当前已打开的各层资产路径", "ok", 1800); });
   const pipeSarifBtn = $("#btnHwPipeSarif");

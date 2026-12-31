@@ -43,6 +43,7 @@ from . import emu_install
 from .projects import ProjectStore
 from .fwhealth import analyze_rootfs
 from . import lifecycle, probe, chipdb
+from . import serial_probe
 from . import modelfmt
 from . import pipeline
 from . import session_auth
@@ -3477,6 +3478,15 @@ class HwCrossReq(BaseModel):
     rootfs: str = ""
 
 
+class HwSerialProbeReq(BaseModel):
+    port: str = Field(..., min_length=2, max_length=110)
+    baud: int = Field(115200, ge=serial_probe.MIN_BAUD, le=serial_probe.MAX_BAUD)
+    username: str = Field("", max_length=64)
+    password: str = Field("", max_length=128)
+    include_dmesg: bool = False
+    confirm_read_only: bool = False
+
+
 class HwViewReq(BaseModel):
     view: str
 
@@ -3542,6 +3552,32 @@ def hw_close():
 @app.get("/api/hw/debug")
 def hw_debug():
     return _guard(hw.debug)
+
+
+@app.post("/api/hw/serial-probe")
+def hw_serial_probe(req: HwSerialProbeReq):
+    """Collect fixed, read-only serial evidence and join it to the board map."""
+    if not req.confirm_read_only:
+        raise HTTPException(status_code=400, detail="请确认这是固定命令集的只读串口探测")
+    try:
+        result = serial_probe.probe(
+            req.port, req.baud, username=req.username, password=req.password,
+            include_dmesg=bool(req.include_dmesg),
+        )
+    except serial_probe.SerialProbeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with _hwmap_lock:
+        hdata = _hwmap_state.get("data")
+    if hdata and hw.model:
+        try:
+            result["board_correlation"] = svd_dtb.correlate_with_board(hdata, hw.model, hw.debug())
+        except Exception:
+            result["board_correlation"] = {"available": False, "items": [], "summary": {}}
+    else:
+        result["board_correlation"] = {"available": False, "items": [], "summary": {},
+                                        "note": "请先打开原理图并加载设备树，再执行串口探测以生成软硬关联"}
+    result["credentials_persisted"] = False
+    return result
 
 
 @app.get("/api/hw/audit")
