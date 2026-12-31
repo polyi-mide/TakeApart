@@ -6,8 +6,8 @@ const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
 const source = fs.readFileSync(path.join(root, "web", "js", "features.js"), "utf8");
-assert.match(source, /POPUP_MODE === "agent"[\s\S]*\/api\/agent\/stop[\s\S]*keepalive:\s*true/,
-  "closing an agent popup must best-effort stop its backend task");
+assert.match(source, /if \(POPUP_MODE === "agent"\)[\s\S]*\/api\/agent\/stop[\s\S]*keepalive:\s*true/,
+  "closing an agent popup must always best-effort stop its backend task");
 assert.match(source, /POPUP_MODE === "model"[\s\S]*\/api\/model\/close[\s\S]*keepalive:\s*true/,
   "closing a model popup must best-effort clear the backend model context");
 const start = source.indexOf("  const browserPopups =");

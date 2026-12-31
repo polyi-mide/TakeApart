@@ -1100,7 +1100,7 @@
       // close button.  Use a keepalive request so a running assistant or
       // model runner is stopped before its window is gone.  The backend
       // model-close route also performs its own ownership-checked stop.
-      if (POPUP_MODE === "agent" && S.agent && S.agent.running) {
+      if (POPUP_MODE === "agent") {
         try {
           fetch("/api/agent/stop", {
             method: "POST", keepalive: true,
