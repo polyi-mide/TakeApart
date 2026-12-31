@@ -287,7 +287,7 @@ async function mdlLoadHex(offset, requestSeq = MDL.requestSeq) {
   offset = Math.max(0, Number(offset) || 0);
   const len = Math.min(65536, Math.max(16, parseInt($("#mdlHexLen").value, 10) || 512));
   try {
-    const r = await api(`/api/model/hex?path=${encodeURIComponent(MDL.path)}&offset=${offset}&size=${len}`);
+    const r = await api(`/api/model/hex?path=${encodeURIComponent(path)}&offset=${offset}&size=${len}`);
     if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     $("#mdlHex").innerHTML = (r.lines || []).map((l) => {
       const hex = l.hex.split(" ").map((b) => b.padEnd(2, " ")).join(" ").padEnd(47, " ");
@@ -312,7 +312,7 @@ async function mdlLoadStrings() {
   btn.disabled = true;
   $("#mdlStringsInfo").textContent = "扫描中…";
   try {
-    const r = await api(`/api/model/strings?path=${encodeURIComponent(MDL.path)}&max_bytes=${8 * 1024 * 1024}&limit=3000`);
+    const r = await api(`/api/model/strings?path=${encodeURIComponent(path)}&max_bytes=${8 * 1024 * 1024}&limit=3000`);
     if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     const rows = r.strings || [];
     MDL.stringsLoaded = true;

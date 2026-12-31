@@ -16,8 +16,12 @@ assertMatch(/slow open\/hex\/strings response must not resurrect[\s\S]*MDL\.requ
   "model close must invalidate in-flight requests");
 assertMatch(/async function mdlLoadHex\(offset, requestSeq = MDL\.requestSeq\)[\s\S]*MDL\.path !== path/,
   "model hex requests must be bound to the target path");
+assertMatch(/async function mdlLoadHex\(offset, requestSeq = MDL\.requestSeq\)[\s\S]*encodeURIComponent\(path\)/,
+  "model hex fetch must use its captured target path");
 assertMatch(/async function mdlLoadStrings\(\)[\s\S]*const requestSeq = MDL\.requestSeq[\s\S]*MDL\.path !== path/,
   "model string requests must ignore stale responses");
+assertMatch(/async function mdlLoadStrings\(\)[\s\S]*encodeURIComponent\(path\)/,
+  "model string fetch must use its captured target path");
 assertMatch(/async function mdlSelfTest\(\)[\s\S]*const requestSeq = MDL\.requestSeq[\s\S]*MDL\.path !== path/,
   "model self-test must ignore stale responses");
 assertMatch(/async function mdlRun\(\)[\s\S]*const requestSeq = MDL\.requestSeq[\s\S]*MDL\.path !== path/,
