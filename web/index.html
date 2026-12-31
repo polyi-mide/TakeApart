@@ -575,7 +575,7 @@
                 <option value="3000000">3000000</option>
               </select>
               <input id="hwSerialUser" class="filter" spellcheck="false" autocomplete="username" placeholder="用户名（可空）" title="只在板端出现登录提示时使用">
-              <input id="hwSerialPass" class="filter" type="password" autocomplete="new-password" placeholder="密码仅本次使用" title="请求结束后立即清空，不写入日志或存储">
+              <input id="hwSerialPass" class="filter" type="password" autocomplete="off" placeholder="密码仅本次使用" title="请求结束后立即清空，不写入日志或存储">
               <label class="dim small"><input id="hwSerialDmesg" type="checkbox"> 采集内核日志</label>
               <button id="btnHwSerialProbe" class="ghost small" title="只执行固定的只读诊断命令，结果会与当前硬件/设备树关联">只读采集</button>
             </div>
