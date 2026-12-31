@@ -15,6 +15,12 @@ TakeApart 假设操作系统、当前用户、安装目录和选用的调试工�
 
 响应使用 `no-store`，页面通过内容安全策略限制脚本来源。这些防护无法阻止已有当前用户权限的程序读取本机文件或进程。测试模式 `TAKEAPART_TEST=1` 会写入应用数据目录的 `session.token`，日常使用请关闭该模式。
 
+## 串口只读探测
+
+硬件页的串口采集器只接受 `COMn` 或 `/dev/tty*` 设备名和受限波特率。它只发送固定的系统识别、设备树兼容串、CPU、挂载、磁盘、串口设备和可选 `dmesg` 命令，不提供任意 shell 输入。用户名和密码只在本次请求中使用，页面完成或关闭硬件时立即清空，服务端不保存也不回显凭据。串口会在成功、超时和异常路径统一关闭，单条输出、总输出和总耗时均有上限，返回内容会脱敏常见密码、令牌、密钥和 URL 凭据。
+
+只读命令不会写入固件或主动重启设备，但串口本身仍连接到真实硬件。连接前确认端口、波特率、供电和板卡身份，不要把串口探测当成对恶意板端 shell 的完整隔离。原理图与设备树关联结果只保留在当前会话中。
+
 ## 助手审批与外发
 
 [分析助手](../takeapart/agent.py)默认对以下操作请求确认。查看审批卡中的原因和原始参数，无法判断影响时拒绝。
@@ -71,6 +77,12 @@ REA and other MCP providers are external processes. They are disabled by default
 The [desktop app](../takeapart/desktop.py) starts a [loopback service](../takeapart/server.py) that accepts only `127.0.0.1` and `localhost` as hosts. Requests to `/api/*` require the current [session token](../takeapart/session_auth.py) in the `X-TakeApart-Token` header. Missing or invalid tokens return 403. Only the landing page accepts `?token=` and removes it after loading. Keep launch URLs private and avoid forwarding the port.
 
 Responses use `no-store` and a content security policy restricts script sources. Processes running as your user may still access local files or processes. Test mode (`TAKEAPART_TEST=1`) writes the session token in the application-data directory. Leave it off for normal use.
+
+### Read-only serial probe
+
+The hardware page accepts only a `COMn` or `/dev/tty*` device name and a bounded baud rate. The probe sends a fixed set of system-identification, device-tree, CPU, mount, disk, serial-device and optional `dmesg` commands. It does not expose arbitrary shell input. Usernames and passwords exist only for the current request, are cleared when the request or hardware view ends, and are neither persisted nor echoed by the server. The port closes on success, timeout and failure. Per-command output, total output and total time are bounded, and common passwords, tokens, keys and URL credentials are redacted before returning results.
+
+The fixed commands do not write flash or intentionally reboot the target, but the serial connection still reaches real hardware. Check the port, baud rate, power and board identity before connecting. A serial probe is not a complete sandbox for a hostile shell on the target. Schematic and device-tree correlation remains in the current session only.
 
 ### Approvals and data sharing
 
