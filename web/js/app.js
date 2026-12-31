@@ -209,6 +209,7 @@ async function api(path, opts = {}) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(opts.body);
   }
+  if (opts.signal) init.signal = opts.signal;
   const r = await fetch(path, init);
   let data = null;
   try { data = await r.json(); } catch (e) { data = null; }
@@ -4699,7 +4700,12 @@ async function hwClose() {
   S.hw.evidenceFilter = { query: "", layer: "", provenance: "", minConfidence: "", expanded: false };
   S.hw.evidenceZoom = 1;
   $("#hwPath").value = "";
-  try { await api("/api/hw/close", { method: "POST" }); } catch (e) { /* ignore */ }
+  const closeAbort = typeof AbortController === "function" ? new AbortController() : null;
+  const closeTimer = closeAbort ? setTimeout(() => closeAbort.abort(), 8_000) : 0;
+  try {
+    await api("/api/hw/close", { method: "POST", signal: closeAbort?.signal });
+  } catch (e) { /* ignore */ }
+  finally { if (closeTimer) clearTimeout(closeTimer); }
   S.hw.state = null;
   S.hw.debug = null;
   S.hw.audit = null;
@@ -4775,6 +4781,12 @@ function wireHardware() {
   });
   const serialBtn = $("#btnHwSerialProbe");
   if (serialBtn) serialBtn.addEventListener("click", hwSerialProbe);
+  ["#hwSerialPort", "#hwSerialUser", "#hwSerialPass"].forEach((sel) => {
+    const el = $(sel);
+    if (el) el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !serialBtn?.disabled) hwSerialProbe();
+    });
+  });
   const pipeFillBtn = $("#btnHwPipeFill");
   if (pipeFillBtn) pipeFillBtn.addEventListener("click", () => { hwCrossPrefill(true); toast("已填入当前已打开的各层资产路径", "ok", 1800); });
   const pipeSarifBtn = $("#btnHwPipeSarif");
