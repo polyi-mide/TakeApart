@@ -131,9 +131,79 @@ def scan_raw_mmio(data: bytes, family_or_proc: str = "", base: int | None = None
         if inferred_base:
             base = inferred_base
             base_source = "vector_inferred"
-        prof = profile_for("RP2040" if inferred_base == 0x10000000 else "STM32F1", "", base)
+            # Only claim a concrete family when the vector window supports it.
+            # A reset vector in the generic 0x00000000 alias window is common
+            # on vendor Cortex-M parts and must remain an unknown candidate,
+            # rather than being mislabeled STM32F1.
+            prof = profile_for("RP2040" if inferred_base == 0x10000000 else "STM32F1", "", base)
+        elif base_source == "unspecified":
+            base_source = "vector_alias"
     if prof is None:
-        return None
+        # Keep a raw Cortex-M image useful even when the chip family is absent
+        # from ChipKB.  Previously this branch returned ``None`` after the
+        # vector table had already proved that the input was a plausible
+        # firmware image.  The caller consequently lost both the vector-table
+        # evidence and every literal MMIO candidate.  Candidates are deliberately
+        # unnamed and low-confidence.  They are evidence for follow-up, never a
+        # fabricated SVD match.
+        if not cortex_vec:
+            return None
+        limit = min(len(data) - 3, 2 * 1024 * 1024)
+        generic_hits = []
+        seen_values = set()
+        periph_counts = {}
+        for off in range(0, limit, 2):
+            val = struct.unpack_from("<I", data, off)[0]
+            in_mmio_window = (
+                0x40000000 <= val < 0x60000000
+                or 0xE0000000 <= val < 0xE0100000
+                or 0x10000000 <= val < 0x20000000
+            )
+            if not in_mmio_window or (val & 0x3):
+                continue
+            block = val & 0xFFFFFC00
+            if val in seen_values:
+                continue
+            seen_values.add(val)
+            pname = f"MMIO_0x{block:08x}"
+            if periph_counts.get(pname, 0) >= 4:
+                continue
+            periph_counts[pname] = periph_counts.get(pname, 0) + 1
+            generic_hits.append({
+                "offset": off,
+                "ea": int(base or 0) + off,
+                "mmio": val,
+                "register": f"{pname}+0x{val - block:x}",
+                "peripheral": pname,
+                "category": "unknown_mmio",
+                "desc": "未匹配 ChipKB/SVD 的裸机 MMIO 候选，需芯片资料或运行时确认",
+                "read_sensitive": False,
+                "read_action": "",
+                "read_side_effect": "",
+                "svd_defined": False,
+                "provenance": "inferred",
+                "confidence": 0.32,
+            })
+            if len(generic_hits) >= 64:
+                break
+        vec_info = {
+            "initial_sp": "0x%08x" % sp,
+            "reset_handler": "0x%08x" % (reset & ~1),
+            "inferred_base": "0x%08x" % ((reset & 0xFF000000) if (reset & 0xFF000000) else 0),
+            "base": "0x%08x" % int(base or 0),
+            "base_source": base_source,
+        }
+        return {
+            "family": "unknown-cortex-m",
+            "kb_pack": "",
+            "profile_defined": False,
+            "base": "0x%08x" % int(base or 0),
+            "base_source": base_source,
+            "vector_table": vec_info,
+            "iwdg_magic": False,
+            "hits": generic_hits,
+            "inference_note": "仅根据向量表和地址窗口提取 MMIO 候选，未声称具体芯片或寄存器语义",
+        }
 
     # 建立按 1KB 外设块对齐的快速查找表 + 精确寄存器表（附带 read_sensitive 元数据）
     exact = {}
@@ -214,6 +284,7 @@ def scan_raw_mmio(data: bytes, family_or_proc: str = "", base: int | None = None
     return {
         "family": prof["family"],
         "kb_pack": f"{prof.get('pack_id', '')}@{prof.get('pack_version', '')}" if prof.get("pack_id") else "",
+        "profile_defined": True,
         "base": "0x%08x" % int(base or 0),
         "base_source": base_source,
         "vector_table": vec_info,

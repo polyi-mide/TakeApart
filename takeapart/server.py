@@ -59,6 +59,7 @@ from . import cfg_core
 from . import reverse_skills
 from . import native_core
 from . import version_diff
+from . import debug_guards
 from .session_manifest import SessionManifestStore
 from .runtime_paths import app_data_dir
 from .extensions import ExtensionError, ExtensionSpec, ReadonlyExtensionRegistry
@@ -1063,11 +1064,13 @@ class MemReadReq(BaseModel):
 class MemWriteReq(BaseModel):
     addr: str
     data: str
+    confirm_side_effect: bool = False
 
 
 class RegWriteReq(BaseModel):
     name: str
     value: str
+    confirm_side_effect: bool = False
 
 
 class EvalReq(BaseModel):
@@ -3557,6 +3560,40 @@ def _check_read_sensitive_guard(addr_raw, length: int, confirm_side_effect: bool
     return hits, None
 
 
+def _check_write_side_effect_guard(addr_raw, length: int, confirm_side_effect: bool):
+    """Require explicit confirmation before a known physical side-effect write."""
+    parsed = debug_guards.parse_address(addr_raw)
+    if parsed is None or parsed < 0:
+        return [], None
+    with _hwmap_lock:
+        hdata = copy.deepcopy(_hwmap_state.get("data"))
+    family_hint = str((static.meta or {}).get("proc") or "") if static.meta else ""
+    board_pins = {}
+    try:
+        if hdata and getattr(hw, "path", ""):
+            board_pins = svd_dtb.board_pins_for_hwmap(hdata, getattr(hw, "model", None))
+    except Exception:
+        board_pins = {}
+    hits = debug_guards.find_write_side_effects(
+        hdata, parsed, length, family=family_hint, board_pins=board_pins,
+    )
+    if hits and not confirm_side_effect:
+        names = ", ".join(
+            f"{h['name']}@{h['addr_hex']}({h['reason']})" for h in hits[:4]
+        )
+        resp = JSONResponse(
+            status_code=409,
+            content={
+                "detail": f"目标地址命中可能改变硬件状态的寄存器：{names}。写入可能复位、电源切换、清除状态或触发安全器件动作；如确需写入请显式确认（confirm_side_effect=true）。",
+                "error_code": "TA_WRITE_SIDE_EFFECT",
+                "requires_confirmation": True,
+                "write_side_effects": hits,
+            },
+        )
+        return hits, resp
+    return hits, None
+
+
 @app.post("/api/auth/exchange")
 def auth_exchange(req: AuthExchangeReq):
     tok = session_auth.redeem_bootstrap_code(req.code)
@@ -3811,11 +3848,26 @@ def debug_mem_write(req: MemWriteReq):
     if hex_len // 2 > MAX_MEM_WRITE_BYTES:
         raise HTTPException(status_code=413,
                             detail=f"单次内存写入不能超过 {MAX_MEM_WRITE_BYTES // 1024} KiB")
-    return _debug_guard(gdb.mem_write, req.addr, req.data)
+    side_effects, blocked = _check_write_side_effect_guard(
+        req.addr, max(1, hex_len // 2), req.confirm_side_effect,
+    )
+    if blocked is not None:
+        return blocked
+    result = _debug_guard(gdb.mem_write, req.addr, req.data)
+    if side_effects and isinstance(result, dict):
+        result = dict(result)
+        result["side_effect_warnings"] = side_effects
+    return result
 
 
 @app.post("/api/debug/reg/write")
 def debug_reg_write(req: RegWriteReq):
+    if debug_guards.register_name_requires_confirmation(req.name) and not req.confirm_side_effect:
+        raise HTTPException(
+            status_code=409,
+            detail="写入 CPU 控制寄存器可能改变执行流或异常屏蔽，请显式确认（confirm_side_effect=true）",
+            headers={"X-TakeApart-Error-Code": "TA_WRITE_SIDE_EFFECT"},
+        )
     return _debug_guard(gdb.reg_write, req.name, req.value)
 
 

@@ -25,7 +25,7 @@ from .safe_text import safe_text, safe_int, safe_float
 
 ARTIFACT_KIND = "takeapart.evidence_graph"
 GRAPH_SCHEMA_VERSION = "1.1"
-STORE_SCHEMA_VERSION = 1
+STORE_SCHEMA_VERSION = 2
 MAX_EXPORT_JSON_BYTES = 16 * 1024 * 1024
 
 _VALID_PROVENANCE = frozenset({"observed", "provider", "inferred", "unknown"})
@@ -52,7 +52,7 @@ GRAPH_JSON_SCHEMA = {
             "required": ["version", "schema_version", "nodes", "edges", "truncated"],
             "properties": {
                 "version": {"type": "integer", "minimum": 1},
-                "schema_version": {"type": "string"},
+                "schema_version": {"const": GRAPH_SCHEMA_VERSION},
                 "provenance_schema": {"type": "array", "items": {"type": "string"}},
                 "verification_schema": {"type": "array", "items": {"type": "string"}},
                 "address_space": {"type": "object"},
@@ -128,13 +128,19 @@ def validate_graph_artifact(payload: dict) -> tuple[bool, list[str]]:
     if payload.get("artifact_kind") != ARTIFACT_KIND:
         errors.append(f"artifact_kind 必须为 {ARTIFACT_KIND!r}")
     sv = safe_text(payload.get("schema_version"), 32)
-    if sv not in {"1.1", "1.2"}:
+    # The JSON schema advertises one concrete contract.  Accepting 1.2 here
+    # while emitting 1.1 made a supposedly valid artifact depend on which
+    # validation path consumed it.
+    if sv != GRAPH_SCHEMA_VERSION:
         errors.append(f"不支持的 schema_version: {sv!r}")
     graph = payload.get("evidence_graph")
     if not isinstance(graph, dict):
         return False, errors + ["缺少 evidence_graph 对象"]
     if not isinstance(graph.get("nodes"), list) or not isinstance(graph.get("edges"), list):
         return False, errors + ["evidence_graph.nodes 和 edges 必须是数组"]
+    inner_sv = safe_text(graph.get("schema_version"), 32)
+    if inner_sv != GRAPH_SCHEMA_VERSION:
+        errors.append(f"evidence_graph.schema_version 必须为 {GRAPH_SCHEMA_VERSION!r}")
     if not isinstance(graph.get("truncated"), bool):
         errors.append("evidence_graph.truncated 必须是布尔值")
 
@@ -272,7 +278,9 @@ CREATE TABLE IF NOT EXISTS verification_audit (
     new_status TEXT NOT NULL,
     actor TEXT NOT NULL,
     note TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    prev_hash TEXT NOT NULL DEFAULT '',
+    entry_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_nodes_layer_ver ON nodes (run_id, layer, verification_status);
 CREATE INDEX IF NOT EXISTS idx_pa_periph ON peripheral_accesses (run_id, peripheral, register);
@@ -300,7 +308,14 @@ def _ensure_sqlite_schema(conn: sqlite3.Connection):
         if cur_ver > STORE_SCHEMA_VERSION:
             raise ValueError(f"SQLite 证据库版本 {cur_ver} 高于当前支持版本 {STORE_SCHEMA_VERSION}")
         if cur_ver < STORE_SCHEMA_VERSION:
-            # Future migrations run sequentially here while preserving existing audit rows.
+            # Migration 2 adds an append-only hash chain to audit rows.  Old
+            # rows receive empty hashes and remain explicitly marked as legacy
+            # by verify_audit_chain instead of being silently trusted.
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(verification_audit)")}
+            if "prev_hash" not in cols:
+                conn.execute("ALTER TABLE verification_audit ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''")
+            if "entry_hash" not in cols:
+                conn.execute("ALTER TABLE verification_audit ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('store_schema_version', ?)",
                 (str(STORE_SCHEMA_VERSION),),
@@ -459,6 +474,7 @@ def load_sqlite_graph(db_path: str | Path, *, run_id: str = "") -> dict:
     conn = sqlite3.connect(str(src), timeout=10.0)
     conn.row_factory = sqlite3.Row
     try:
+        _ensure_sqlite_schema(conn)
         if run_id:
             run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         else:
@@ -535,7 +551,7 @@ def load_sqlite_graph(db_path: str | Path, *, run_id: str = "") -> dict:
         audits = [
             dict(r)
             for r in conn.execute(
-                "SELECT evidence_id, old_status, new_status, actor, note, updated_at FROM verification_audit WHERE run_id = ? ORDER BY id ASC",
+                "SELECT evidence_id, old_status, new_status, actor, note, updated_at, prev_hash, entry_hash FROM verification_audit WHERE run_id = ? ORDER BY id ASC",
                 (rid,),
             )
         ]
@@ -571,6 +587,73 @@ def load_sqlite_graph(db_path: str | Path, *, run_id: str = "") -> dict:
         conn.close()
 
 
+def _last_audit_hash(conn: sqlite3.Connection, run_id: str) -> str:
+    row = conn.execute(
+        "SELECT entry_hash FROM verification_audit WHERE run_id = ? ORDER BY id DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    return str(row[0] or "") if row else ""
+
+
+def _audit_row_with_hash(conn: sqlite3.Connection, run_id: str, evidence_id: str,
+                         old_status: str, new_status: str, actor: str,
+                         note: str, updated_at: str) -> tuple:
+    prev_hash = _last_audit_hash(conn, run_id)
+    material = json.dumps({
+        "run_id": run_id,
+        "evidence_id": evidence_id,
+        "old_status": old_status,
+        "new_status": new_status,
+        "actor": actor,
+        "note": note,
+        "updated_at": updated_at,
+        "prev_hash": prev_hash,
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    entry_hash = hashlib.sha256((prev_hash + "|" + material).encode("utf-8")).hexdigest()
+    return (run_id, evidence_id, old_status, new_status, actor, note, updated_at, prev_hash, entry_hash)
+
+
+def verify_audit_chain(db_path: str | Path, *, run_id: str = "") -> dict:
+    """Verify the append-only verification audit hash chain."""
+    src = Path(db_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"SQLite 证据库不存在: {src}")
+    conn = sqlite3.connect(str(src), timeout=10.0)
+    try:
+        _ensure_sqlite_schema(conn)
+        if not run_id:
+            row = conn.execute("SELECT run_id FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()
+            run_id = row[0] if row else ""
+        rows = conn.execute(
+            "SELECT run_id, evidence_id, old_status, new_status, actor, note, updated_at, prev_hash, entry_hash "
+            "FROM verification_audit WHERE run_id = ? ORDER BY id ASC", (run_id,),
+        ).fetchall()
+        previous = ""
+        legacy = 0
+        for row in rows:
+            if not row[8]:
+                legacy += 1
+                previous = row[8] or previous
+                continue
+            if row[7] != previous:
+                return {"run_id": run_id, "valid": False, "entries": len(rows), "legacy_entries": legacy,
+                        "error": "审计链前置哈希不匹配"}
+            material = json.dumps({
+                "run_id": row[0], "evidence_id": row[1], "old_status": row[2],
+                "new_status": row[3], "actor": row[4], "note": row[5],
+                "updated_at": row[6], "prev_hash": row[7],
+            }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            expected = hashlib.sha256((row[7] + "|" + material).encode("utf-8")).hexdigest()
+            if expected != row[8]:
+                return {"run_id": run_id, "valid": False, "entries": len(rows), "legacy_entries": legacy,
+                        "error": "审计链条目哈希不匹配"}
+            previous = row[8]
+        return {"run_id": run_id, "valid": not legacy, "entries": len(rows),
+                "legacy_entries": legacy, "head": previous}
+    finally:
+        conn.close()
+
+
 def update_sqlite_verification(
     db_path: str | Path,
     evidence_id: str,
@@ -593,6 +676,7 @@ def update_sqlite_verification(
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     conn = sqlite3.connect(str(src), timeout=10.0)
     try:
+        _ensure_sqlite_schema(conn)
         if not run_id:
             row = conn.execute("SELECT run_id FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()
             if row is None:
@@ -613,9 +697,13 @@ def update_sqlite_verification(
             )
             conn.execute(
                 """INSERT INTO verification_audit (
-                    run_id, evidence_id, old_status, new_status, actor, note, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (run_id, eid, old_status, status, safe_text(actor, 64), safe_text(note, 240), now),
+                    run_id, evidence_id, old_status, new_status, actor, note,
+                    updated_at, prev_hash, entry_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                _audit_row_with_hash(
+                    conn, run_id, eid, old_status, status,
+                    safe_text(actor, 64), safe_text(note, 240), now,
+                ),
             )
         return {
             "run_id": run_id,
@@ -623,6 +711,7 @@ def update_sqlite_verification(
             "old_status": old_status,
             "new_status": status,
             "updated_at": now,
+            "entry_hash": _last_audit_hash(conn, run_id),
         }
     finally:
         conn.close()

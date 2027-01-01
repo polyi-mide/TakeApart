@@ -42,6 +42,11 @@ from . import secretstore, popup_tasks
 from .safe_text import (safe_text as _bounded_safe_text,
                         safe_int as _safe_int_value,
                         safe_float as _safe_float_value)
+from .agent_tool_surface import (
+    TOOL_SURFACE_ALWAYS as _TOOL_SURFACE_ALWAYS,
+    TOOL_SURFACE_GROUPS as _TOOL_SURFACE_GROUPS,
+    tool_surface_for as _tool_surface_policy,
+)
 
 AGENT_DEFAULTS = {
     "provider": "openai",
@@ -1445,51 +1450,6 @@ TOOL_SPECS = [
     },
 ]
 
-# Keep the dispatch table complete for backwards compatibility, but expose a
-# smaller, context-aware tool surface to remote models.  Sending every tool on
-# every turn increases prompt size and gives an unrelated model response more
-# opportunities to select the wrong capability.  Entry tools remain visible so
-# a fresh workspace can still be opened from a natural-language request.
-_TOOL_SURFACE_ALWAYS = frozenset({
-    "recon", "list_functions", "strings_search", "imports_info",
-    "segments_info", "read_hex", "search_bytes", "find_gadgets",
-    "native_scan", "reverse_skill_plan", "hw_open", "fw_scan", "fw_deep",
-    "fw_health", "fw_diff", "full_chain_audit",
-    "model_open", "hwmap_load", "mcp_status", "save_report",
-})
-_TOOL_SURFACE_GROUPS = {
-    "static": frozenset({
-        "recon", "list_functions", "decompile", "disasm", "pseudo", "xrefs",
-        "relations", "reverse_graph", "cfg", "native_scan", "reverse_skill_plan",
-        "strings_search", "imports_info", "segments_info", "read_hex",
-        "search_bytes", "find_gadgets",
-    }),
-    "debug": frozenset({
-        "dbg_status", "dbg_eval", "dbg_mem", "dbg_break", "dbg_run",
-        "dbg_continue", "dbg_step", "dbg_mem_write", "rename_symbol",
-        "add_comment", "patch_bytes", "mmio_xrefs",
-    }),
-    "firmware": frozenset({
-        "fw_scan", "fw_deep", "fw_health", "fw_diff", "cross_analyze",
-        "full_chain_audit",
-    }),
-    "hardware": frozenset({
-        "hw_open", "hw_info", "hw_components", "hw_nets", "hw_locate",
-        "hw_layers", "hw_query", "hw_debug", "hw_audit", "hw_threat",
-        "cross_analyze", "full_chain_audit",
-    }),
-    "model": frozenset({
-        "model_open", "model_info", "model_tensors", "model_security",
-        "model_strings", "model_hex", "full_chain_audit",
-    }),
-    "hwmap": frozenset({
-        "hwmap_load", "hwmap_info", "mmio_xrefs", "full_chain_audit",
-    }),
-    "mcp": frozenset({"mcp_status", "mcp_tools", "mcp_call"}),
-}
-_TOOL_SURFACE_NAME_MAP = {t["name"]: t for t in TOOL_SPECS}
-
-
 def _tool_surface_for(*, has_static=False, has_hardware=False, has_model=False,
                       has_firmware=False, has_hwmap=False, has_mcp=False):
     """Return a deterministic, context-aware subset of ``TOOL_SPECS``.
@@ -1498,23 +1458,11 @@ def _tool_surface_for(*, has_static=False, has_hardware=False, has_model=False,
     dispatcher still validates every call against the complete map, preserving
     compatibility with saved sessions and direct tests.
     """
-    names = set(_TOOL_SURFACE_ALWAYS)
-    if has_static:
-        names.update(_TOOL_SURFACE_GROUPS["static"])
-        names.update(_TOOL_SURFACE_GROUPS["debug"])
-    if has_hardware:
-        names.update(_TOOL_SURFACE_GROUPS["hardware"])
-    if has_model:
-        names.update(_TOOL_SURFACE_GROUPS["model"])
-    if has_firmware:
-        names.update(_TOOL_SURFACE_GROUPS["firmware"])
-    if has_hwmap:
-        names.update(_TOOL_SURFACE_GROUPS["hwmap"])
-    if has_mcp:
-        names.update(_TOOL_SURFACE_GROUPS["mcp"])
-    # Preserve the source order so request bodies and tests remain stable.
-    return [_TOOL_SURFACE_NAME_MAP[name] for name in
-            (t["name"] for t in TOOL_SPECS) if name in names]
+    return _tool_surface_policy(
+        TOOL_SPECS, has_static=has_static, has_hardware=has_hardware,
+        has_model=has_model, has_firmware=has_firmware, has_hwmap=has_hwmap,
+        has_mcp=has_mcp,
+    )
 
 
 def _schema(params=None, required=None):

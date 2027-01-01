@@ -736,6 +736,11 @@ def _collect_native_firmware_cfg(fw_p: Path | None, *, hwmap_data=None, family_h
         "base": load_base,
         "base_source": raw_scan.get("base_source") or "vector_inferred",
         "entry": reset_ea,
+        # Preserve the bounded raw scan for the evidence/index stages.  This
+        # includes low-confidence candidates when the chip is absent from
+        # ChipKB, so a no-DTS/no-SVD image is reported as an explicit degraded
+        # analysis instead of silently disappearing from the join.
+        "raw_mmio_scan": raw_scan,
     }
     if not (load_base <= reset_ea < load_base + len(raw_bin)):
         return meta, [], [], []
@@ -1776,6 +1781,34 @@ def run_full_pipeline(
                 "",
                 _safe_int_value((static_meta or {}).get("base"), 0, minimum=0) or 0,
             )
+        # Unknown raw Cortex-M images retain a bounded list of literal MMIO
+        # candidates.  Turn those rows into an explicitly inferred catalog so
+        # CFG accesses can still be indexed without inventing peripheral names
+        # or SVD semantics.  A known profile continues to take precedence.
+        raw_scan = (static_meta or {}).get("raw_mmio_scan") if isinstance(static_meta, dict) else None
+        if mmio_prof is None and isinstance(raw_scan, dict) and not raw_scan.get("profile_defined", True):
+            raw_rows = []
+            for hit in (raw_scan.get("hits") or [])[:128]:
+                if not isinstance(hit, dict) or not isinstance(hit.get("mmio"), int):
+                    continue
+                raw_rows.append({
+                    "addr": hit["mmio"],
+                    "name": hit.get("register") or f"MMIO_0x{hit['mmio']:08x}",
+                    "peripheral": hit.get("peripheral") or "MMIO",
+                    "category": hit.get("category") or "unknown_mmio",
+                    "desc": hit.get("desc") or "raw MMIO candidate",
+                    "read_sensitive": False,
+                    "read_action": "",
+                })
+            if raw_rows:
+                mmio_prof = {
+                    "family": "unknown-cortex-m",
+                    "pack_id": "",
+                    "pack_version": "",
+                    "reg_details": raw_rows,
+                    "regs": tuple(),
+                    "inferred_only": True,
+                }
         peripheral_index = mmio_index.build_mmio_index(
             hwmap=hwmap_data,
             mmio_profile=mmio_prof,
@@ -1885,6 +1918,14 @@ def run_full_pipeline(
                 "cfg_anchors": cfg_anchors,
                 "cfg_coverage": cfg_coverage,
                 "address_space": address_space,
+                "raw_mmio_scan": ({
+                    "family": _safe_text(raw_scan.get("family"), 80),
+                    "profile_defined": bool(raw_scan.get("profile_defined", True)),
+                    "base": _safe_text(raw_scan.get("base"), 32),
+                    "base_source": _safe_text(raw_scan.get("base_source"), 48),
+                    "candidate_count": len(raw_scan.get("hits") or []),
+                    "inference_note": _safe_text(raw_scan.get("inference_note"), 240),
+                } if isinstance(raw_scan, dict) else None),
                 "peripheral_index": peripheral_index,
                 "container_format": firmware_partitions.get("format") or "",
                 "partitions": [

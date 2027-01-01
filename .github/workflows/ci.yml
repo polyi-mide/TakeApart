@@ -84,6 +84,12 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/smoke_popup_tasks.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_write_side_effect_guard.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_mmio_unknown.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_evidence_audit_chain.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/smoke_error_and_session.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/smoke_golden_loop.py
