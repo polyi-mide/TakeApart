@@ -402,7 +402,13 @@ def probe(path):
 
 # ------------------------------ 通用读取 ------------------------------
 
-def read_hex(path, offset, size):
+def _check_cancel(cancel):
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("小窗任务已取消")
+
+
+def read_hex(path, offset, size, *, cancel=None):
+    _check_cancel(cancel)
     offset = int(offset)
     if not 0 <= offset <= 0x7fffffffffffffff:
         raise ValueError("偏移超出范围")
@@ -412,6 +418,7 @@ def read_hex(path, offset, size):
     with open(path, "rb") as f:
         f.seek(offset)
         data = f.read(size)
+    _check_cancel(cancel)
     lines = []
     for i in range(0, len(data), 16):
         chunk = data[i:i + 16]
@@ -427,15 +434,27 @@ _ASCII_RE = re.compile(rb"[\x20-\x7e]{4,}")
 _UTF16_RE = re.compile(rb"(?:[\x20-\x7e]\x00){4,}")
 
 
-def extract_strings(path, max_bytes=8 * 1024 * 1024, limit=3000):
+def extract_strings(path, max_bytes=8 * 1024 * 1024, limit=3000, *, cancel=None):
+    _check_cancel(cancel)
     size = os.path.getsize(path)
     max_bytes = max(65536, min(int(max_bytes), 64 * 1024 * 1024))
     limit = max(1, min(int(limit), 20000))
+    chunks = []
+    remaining = max_bytes
     with open(path, "rb") as f:
-        data = f.read(max_bytes)
+        while remaining > 0:
+            _check_cancel(cancel)
+            part = f.read(min(256 * 1024, remaining))
+            if not part:
+                break
+            chunks.append(part)
+            remaining -= len(part)
+    data = b"".join(chunks)
     rows = []
     seen = set()
-    for m in _ASCII_RE.finditer(data):
+    for idx, m in enumerate(_ASCII_RE.finditer(data)):
+        if (idx & 63) == 0:
+            _check_cancel(cancel)
         s = m.group().decode("latin-1")
         if s in seen:
             continue
@@ -444,7 +463,9 @@ def extract_strings(path, max_bytes=8 * 1024 * 1024, limit=3000):
         if len(rows) >= limit:
             break
     if len(rows) < limit:
-        for m in _UTF16_RE.finditer(data):
+        for idx, m in enumerate(_UTF16_RE.finditer(data)):
+            if (idx & 63) == 0:
+                _check_cancel(cancel)
             try:
                 s = m.group().decode("utf-16le")
             except UnicodeDecodeError:
@@ -455,6 +476,7 @@ def extract_strings(path, max_bytes=8 * 1024 * 1024, limit=3000):
             rows.append({"offset": m.start(), "text": _clip(s, 300), "enc": "utf16le"})
             if len(rows) >= limit:
                 break
+    _check_cancel(cancel)
     return {"scanned": len(data), "file_size": size, "truncated": size > len(data), "strings": rows}
 
 
@@ -2825,14 +2847,17 @@ def _meta_scalars(path, fmt):
     return out
 
 
-def selftest(path, ref_path=None):
+def selftest(path, ref_path=None, *, cancel=None):
+    _check_cancel(cancel)
     path = Path(path)
     checks = []
     stats = {"tensors": 0, "checked": 0, "matched": 0,
              "added": [], "removed": [], "changed": [], "meta_changes": [],
              "size": path.stat().st_size}
     try:
-        cur = analyze(path)
+        cur = analyze(path, cancel=cancel)
+    except InterruptedError:
+        raise
     except Exception as e:
         return {"ok": False, "checks": [{"name": "结构解析", "ok": False,
                                           "detail": f"失败：{e}"}], "stats": stats}
@@ -2850,8 +2875,9 @@ def selftest(path, ref_path=None):
     stats["tensors"] = len(cur["tensors"])
 
     if ref_path:
+        _check_cancel(cancel)
         ref = Path(ref_path)
-        base = analyze(ref)
+        base = analyze(ref, cancel=cancel)
         stats["ref_size"] = ref.stat().st_size
         same_fmt = base["format"] == cur["format"]
         checks.append({"name": "格式一致", "ok": same_fmt,
@@ -2866,6 +2892,7 @@ def selftest(path, ref_path=None):
             changed = []
             checked = matched = 0
             for n in common[:300]:
+                _check_cancel(cancel)
                 a, b = bmap[n], cmap[n]
                 if (a["dtype"], list(a["shape"]), a["bytes"]) != \
                         (b["dtype"], list(b["shape"]), b["bytes"]):
@@ -2912,7 +2939,8 @@ def selftest(path, ref_path=None):
 
 # ------------------------------ 入口 ------------------------------
 
-def analyze(path):
+def analyze(path, *, cancel=None):
+    _check_cancel(cancel)
     p = Path(path)
     if not p.is_file():
         raise ValueError(f"文件不存在: {path}")
@@ -2949,8 +2977,12 @@ def analyze(path):
     h = handlers.get(fmt)
     if h:
         try:
+            _check_cancel(cancel)
             part = h()
+            _check_cancel(cancel)
             data.update({k: v for k, v in part.items() if v is not None})
+        except InterruptedError:
+            raise
         except Exception as e:
             data["notes"] = data.get("notes") or []
             data["notes"].append(f"解析中断: {e}")

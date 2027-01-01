@@ -33,11 +33,14 @@ async function mdlOpen(path) {
   if (MDL.closePromise) await MDL.closePromise;
   if (MDL.busy) { toast("上一个文件还在分析中", "error", 2400); return; }
   const requestSeq = ++MDL.requestSeq;
+  if (typeof abortWorkspaceRequests === "function") abortWorkspaceRequests("model", "switch-file");
   MDL.busy = true;
   mdlChip("分析中…", "busy");
   $("#mdlInfo").textContent = "";
   try {
-    const d = await api("/api/model/open", { method: "POST", body: { path } });
+    const d = await launchTask("/api/model/open", {
+      method: "POST", workspace: "model", longTask: true, body: { path },
+    });
     if (requestSeq !== MDL.requestSeq) return;
     MDL.path = d.path || path;
     MDL.data = d;
@@ -89,6 +92,7 @@ async function _mdlCloseImpl() {
   MDL.path = "";
   MDL.data = null;
   MDL.stringsLoaded = false;
+  if (typeof abortWorkspaceRequests === "function") abortWorkspaceRequests("model", "close");
   if (popupKind) {
     await stopPopupTasks();
   } else {
@@ -366,7 +370,10 @@ async function mdlLoadHex(offset, requestSeq = MDL.requestSeq) {
   offset = Math.max(0, Number(offset) || 0);
   const len = Math.min(65536, Math.max(16, parseInt($("#mdlHexLen").value, 10) || 512));
   try {
-    const r = await api(`/api/model/hex?path=${encodeURIComponent(path)}&offset=${offset}&size=${len}`);
+    const r = await launchTask(
+      `/api/model/hex?path=${encodeURIComponent(path)}&offset=${offset}&size=${len}`,
+      { method: "GET", workspace: "model" },
+    );
     if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     $("#mdlHex").innerHTML = (r.lines || []).map((l) => {
       const hex = l.hex.split(" ").map((b) => b.padEnd(2, " ")).join(" ").padEnd(47, " ");
@@ -391,7 +398,10 @@ async function mdlLoadStrings() {
   btn.disabled = true;
   $("#mdlStringsInfo").textContent = "扫描中…";
   try {
-    const r = await api(`/api/model/strings?path=${encodeURIComponent(path)}&max_bytes=${8 * 1024 * 1024}&limit=3000`);
+    const r = await launchTask(
+      `/api/model/strings?path=${encodeURIComponent(path)}&max_bytes=${8 * 1024 * 1024}&limit=3000`,
+      { method: "GET", workspace: "model", longTask: true },
+    );
     if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     const rows = r.strings || [];
     MDL.stringsLoaded = true;
@@ -603,11 +613,11 @@ async function mdlSaveEdit() {
   try {
     let r;
     if (structCount) {
-      r = await api("/api/model/edit", { method: "POST", body: {
+      r = await launchTask("/api/model/edit", { method: "POST", workspace: "model", longTask: true, body: {
         path: src, out_path: out, meta, meta_delete: metaDelete,
         tensor_rename: rename, tensor_delete: delTensors } });
     } else {
-      r = await api("/api/model/patch", { method: "POST", body: { path: src, out_path: out, patches } });
+      r = await launchTask("/api/model/patch", { method: "POST", workspace: "model", longTask: true, body: { path: src, out_path: out, patches } });
     }
     if (requestSeq !== MDL.requestSeq || MDL.path !== src) return;
     closeModal("mdlEditModal");
@@ -647,7 +657,9 @@ async function mdlSelfTest() {
   const requestSeq = MDL.requestSeq;
   const path = MDL.path;
   try {
-    const r = await api("/api/model/selftest", { method: "POST", body: { path } });
+    const r = await launchTask("/api/model/selftest", {
+      method: "POST", workspace: "model", longTask: true, body: { path },
+    });
     if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
     mdlRenderSelftest(r, "结构自检");
     toast(r.ok ? "自检通过" : "自检发现问题", r.ok ? "ok" : "error");
@@ -729,7 +741,7 @@ async function mdlRun() {
     // The configuration request can be slow. Do not launch a runner for a
     // model that was closed or replaced while the settings were being saved.
     if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
-    const r = await launchTask("/api/model/run", { method: "POST", body: {
+    const r = await launchTask("/api/model/run", { method: "POST", workspace: "model", longTask: true, body: {
       path,
       prompt: $("#mdlRunPrompt").value,
       input: $("#mdlRunInput").value.trim(),

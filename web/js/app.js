@@ -1,19 +1,47 @@
 "use strict";
 
 /* 每次启动随机生成的本地会话令牌，由 desktop.py / run.py 通过 ?token= 注入窗口 URL；
-   读出后立刻从地址栏去掉，避免残留在历史记录/截图里；后续 API 只走请求头 */
-const API_TOKEN = (() => {
-  let token = "";
+   同时支持短期小窗票据 ?launch= 与兼容参数 ?path=。读出后立刻从地址栏抹掉 token/path/launch，
+   避免本机绝对路径或令牌残留在历史记录/地址栏/截图里；后续 API 只走请求头 */
+const _BOOT_URL = (() => {
+  const out = { token: "", path: "", launch: "", role: "", popup: "" };
   try {
     const params = new URLSearchParams(location.search);
-    token = params.get("token") || "";
-    if (params.has("token")) {
-      params.delete("token");
+    out.token = params.get("token") || "";
+    out.path = params.get("path") || "";
+    out.launch = params.get("launch") || "";
+    out.role = (params.get("role") || "").toLowerCase();
+    out.popup = (params.get("popup") || "").toLowerCase();
+    let dirty = false;
+    for (const key of ["token", "path", "launch"]) {
+      if (params.has(key)) {
+        params.delete(key);
+        dirty = true;
+      }
+    }
+    if (dirty) {
       const qs = params.toString();
       history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + (location.hash || ""));
     }
   } catch (e) { /* ignore */ }
-  return token;
+  return out;
+})();
+const API_TOKEN = _BOOT_URL.token;
+window.POPUP_SCRUBBED_PATH = _BOOT_URL.path;
+window.POPUP_LAUNCH_ID = _BOOT_URL.launch;
+window.POPUP_URL_ROLE = _BOOT_URL.role;
+
+const SESSION_ID = (() => {
+  try {
+    const prefix = _BOOT_URL.popup ? `popup-${_BOOT_URL.popup}` : "main";
+    if (!_BOOT_URL.popup) return "main";
+    const rnd = (typeof crypto !== "undefined" && crypto.randomUUID)
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(16).slice(2, 10);
+    return `${prefix}-${rnd}`;
+  } catch (_) {
+    return "main";
+  }
 })();
 
 /* ============================ state ============================ */
@@ -209,24 +237,63 @@ function debounce(fn, ms = 140) {
 }
 
 // Each launch has its own ID. A delayed close cannot stop a newer task.
+// Popup roles: "owner" may reserve/claim/cancel its own tasks; "observer" is
+// strictly read-only synced from the main window.
 const popupKind = (new URLSearchParams(location.search).get("popup") || "").toLowerCase();
+const popupRole = (() => {
+  if (!popupKind) return "main";
+  const urlRole = (new URLSearchParams(location.search).get("role")
+    || (typeof window !== "undefined" && window.POPUP_URL_ROLE) || "").toLowerCase();
+  return urlRole === "observer" ? "observer" : "owner";
+})();
 const popupTasks = new Map();
 let popupGeneration = 0;
 
+function isObserverPopup() {
+  return Boolean(popupKind && popupRole === "observer");
+}
+
 function forgetPopupTask(id) {
-  clearInterval(popupTasks.get(id)?.timer);
+  const entry = popupTasks.get(id);
+  clearInterval(entry?.timer);
   popupTasks.delete(id);
 }
 
-async function launchTask(path, opts) {
+function _appendQueryParam(url, key, value) {
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}${encodeURIComponent(key)}=${encodeURIComponent(value)}`;
+}
+
+async function launchTask(path, opts = {}) {
   if (!popupKind) return api(path, opts);
+  if (isObserverPopup()) {
+    throw Error("观察者小窗仅可只读查看，不能执行该任务");
+  }
   const generation = popupGeneration;
-  const { popup_task: id } = await api("/api/ui/popup-reserve", { method: "POST" });
+  const reserveRes = await api("/api/ui/popup-reserve", {
+    method: "POST",
+    body: {
+      role: popupRole,
+      owner_id: typeof SESSION_ID === "string" ? SESSION_ID : "",
+      kind: String(path || "").split("?")[0].slice(0, 48),
+    },
+  });
+  const id = reserveRes && reserveRes.popup_task;
   if (!id || generation !== popupGeneration) {
     if (id) void cancelPopupTask(id);
     throw Error("小窗任务已取消");
   }
-  const task = { chat: path === "/api/agent/chat", running: false, renewing: false };
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const basePath = String(path || "").split("?")[0];
+  const isChatLike = basePath === "/api/agent/chat" || basePath === "/api/agent/quick";
+  const task = {
+    chat: isChatLike,
+    asyncServer: basePath === "/api/agent/chat",
+    role: popupRole,
+    running: false,
+    renewing: false,
+    controller,
+  };
   popupTasks.set(id, task);
   task.timer = setInterval(async () => {
     if (task.renewing) return;
@@ -240,9 +307,23 @@ async function launchTask(path, opts) {
     finally { task.renewing = false; }
   }, 15000);
   try {
-    const result = await api(path, { ...opts, body: { ...opts.body, popup_task: id } });
-    // Chat returns on admission. Model runs return on completion.
-    if (task.chat) task.running = true;
+    const method = (opts.method || (opts.body !== undefined ? "POST" : "GET")).toUpperCase();
+    const nextHeaders = { ...(opts.headers || {}), "X-TakeApart-Popup-Task": id };
+    let reqPath = path;
+    let nextOpts;
+    if (method === "GET" && opts.body === undefined) {
+      reqPath = _appendQueryParam(path, "popup_task", id);
+      nextOpts = { ...opts, method: "GET", headers: nextHeaders };
+    } else {
+      nextOpts = { ...opts, headers: nextHeaders, body: { ...(opts.body || {}), popup_task: id } };
+    }
+    if (controller && !nextOpts.signal) {
+      nextOpts.signal = controller.signal;
+    }
+    const result = await api(reqPath, nextOpts);
+    // Chat returns on admission (background server thread). Quick overview and
+    // model operations return on completion.
+    if (task.asyncServer) task.running = true;
     return result;
   } catch (error) {
     // The server may have accepted the request before the response was lost.
@@ -256,6 +337,8 @@ async function launchTask(path, opts) {
 async function cancelPopupTask(id) {
   const headers = { "Content-Type": "application/json" };
   if (API_TOKEN) headers["X-TakeApart-Token"] = API_TOKEN;
+  if (typeof SESSION_ID === "string" && SESSION_ID) headers["X-TakeApart-Session"] = SESSION_ID;
+  headers["X-TakeApart-Popup-Role"] = popupRole;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const response = await fetch("/api/ui/popup-stop", {
@@ -276,29 +359,186 @@ async function stopPopupTasks(chatOnly = false) {
   for (const [id, task] of popupTasks) {
     if (chatOnly && !task.chat) continue;
     forgetPopupTask(id);
+    if (task.controller) {
+      try { task.controller.abort(); } catch (_) { /* ignore */ }
+    }
     requests.push(cancelPopupTask(id));
   }
   return (await Promise.all(requests)).every(Boolean);
 }
 
 function ownsPopupChat() {
-  return [...popupTasks.values()].some(task => task.chat && task.running);
+  return [...popupTasks.values()].some(task => task.chat && (task.running || !task.asyncServer));
+}
+
+const API_TIMEOUT_DEFAULT_MS = 30000;
+const API_TIMEOUT_LONG_MS = 300000;
+const LONG_API_PREFIXES = [
+  "/api/static/open", "/api/static/native-analyze", "/api/static/native-compare",
+  "/api/static/export_c", "/api/fw/scan", "/api/fw/deep", "/api/fw/extract",
+  "/api/fw/diff", "/api/fw/health", "/api/hw/open", "/api/hw/view",
+  "/api/hw/cross", "/api/hw/audit", "/api/hwmap/load", "/api/hwmap/apply",
+  "/api/model/open", "/api/model/strings", "/api/model/edit", "/api/model/patch",
+  "/api/model/selftest", "/api/model/run", "/api/pipeline/run",
+  "/api/agent/quick", "/api/agent/local/prepare", "/api/upload",
+];
+const _wsControllers = new Map();
+const _netState = { offline: false, lastMessage: "" };
+
+function _inferWorkspace(path) {
+  const p = String(path || "");
+  if (p.startsWith("/api/static/")) return "static";
+  if (p.startsWith("/api/debug/") || p.startsWith("/api/emu/")) return "debug";
+  if (p.startsWith("/api/fw/")) return "firmware";
+  if (p.startsWith("/api/hw")) return "hardware";
+  if (p.startsWith("/api/model/")) return "model";
+  if (p.startsWith("/api/agent/") || p.startsWith("/api/mcp/")) return "agent";
+  if (p.startsWith("/api/pipeline/")) return "pipeline";
+  return "";
+}
+
+function _isLongApi(path, opts) {
+  if (opts && opts.longTask) return true;
+  const clean = String(path || "").split("?")[0];
+  return LONG_API_PREFIXES.some((prefix) => clean === prefix || clean.startsWith(prefix + "/"));
+}
+
+function _trackWorkspaceController(ws, ctrl) {
+  if (!ws || !ctrl) return;
+  let bag = _wsControllers.get(ws);
+  if (!bag) {
+    bag = new Set();
+    _wsControllers.set(ws, bag);
+  }
+  bag.add(ctrl);
+}
+
+function _untrackWorkspaceController(ws, ctrl) {
+  const bag = ws && _wsControllers.get(ws);
+  if (!bag) return;
+  bag.delete(ctrl);
+  if (!bag.size) _wsControllers.delete(ws);
+}
+
+function abortWorkspaceRequests(workspace, reason = "workspace-reset") {
+  const bag = _wsControllers.get(workspace);
+  if (!bag) return 0;
+  let count = 0;
+  for (const ctrl of Array.from(bag)) {
+    bag.delete(ctrl);
+    try { ctrl.abort(reason); count++; } catch (_) { /* ignore */ }
+  }
+  _wsControllers.delete(workspace);
+  return count;
+}
+
+function abortAllRequests(reason = "teardown") {
+  let count = 0;
+  for (const ws of Array.from(_wsControllers.keys())) {
+    count += abortWorkspaceRequests(ws, reason);
+  }
+  return count;
+}
+
+function _setNetworkStatus(offline, message) {
+  _netState.offline = Boolean(offline);
+  _netState.lastMessage = message || "";
+  try {
+    const el = typeof $ === "function" ? $("#statusMsg") : null;
+    if (!el) return;
+    if (offline) {
+      el.textContent = message || "本地服务连接已断开，请检查服务后重试";
+      el.className = "err";
+      el.dataset.netState = "disconnected";
+    } else if (el.dataset.netState === "disconnected") {
+      el.textContent = "已恢复连接";
+      el.className = "";
+      delete el.dataset.netState;
+    }
+  } catch (_) { /* headless VM */ }
 }
 
 async function api(path, opts = {}) {
-  const init = { method: opts.method || "GET", headers: {} };
+  const init = { method: opts.method || "GET", headers: { ...(opts.headers || {}) } };
   if (API_TOKEN) init.headers["X-TakeApart-Token"] = API_TOKEN;
+  if (typeof SESSION_ID === "string" && SESSION_ID) init.headers["X-TakeApart-Session"] = SESSION_ID;
+  init.headers["X-TakeApart-Popup-Role"] = popupRole;
   if (opts.body !== undefined) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(opts.body);
   }
-  if (opts.signal) init.signal = opts.signal;
-  const r = await fetch(path, init);
+  const ws = opts.workspace !== undefined ? opts.workspace : _inferWorkspace(path);
+  const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0
+    ? Number(opts.timeoutMs)
+    : (_isLongApi(path, opts) ? API_TIMEOUT_LONG_MS : API_TIMEOUT_DEFAULT_MS);
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  let timedOut = false;
+  let timer = 0;
+  let onExternalAbort = null;
+  if (ctrl) {
+    init.signal = ctrl.signal;
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        ctrl.abort(opts.signal.reason || "aborted");
+      } else {
+        onExternalAbort = () => ctrl.abort(opts.signal.reason || "aborted");
+        opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+    if (ws && !opts.noWorkspaceAbort) _trackWorkspaceController(ws, ctrl);
+    timer = setTimeout(() => {
+      timedOut = true;
+      try { ctrl.abort("timeout"); } catch (_) { /* ignore */ }
+    }, timeoutMs);
+  } else if (opts.signal) {
+    init.signal = opts.signal;
+  }
+  let r;
+  try {
+    r = await fetch(path, init);
+  } catch (err) {
+    if (timedOut) {
+      const msg = `请求超时（>${Math.round(timeoutMs / 1000)}s），可重试`;
+      _setNetworkStatus(true, msg);
+      const e = new Error(msg);
+      e.code = "TIMEOUT";
+      e.retryable = true;
+      throw e;
+    }
+    if (err && err.name === "AbortError") {
+      const e = new Error("请求已取消");
+      e.code = "ABORTED";
+      throw e;
+    }
+    const msg = "与本地服务断开连接，请确认服务运行后重试";
+    _setNetworkStatus(true, msg);
+    const e = new Error(msg);
+    e.code = "NETWORK";
+    e.retryable = true;
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (ctrl && ws) _untrackWorkspaceController(ws, ctrl);
+    if (onExternalAbort && opts.signal) {
+      try { opts.signal.removeEventListener("abort", onExternalAbort); } catch (_) { /* ignore */ }
+    }
+  }
+  if (_netState.offline) _setNetworkStatus(false, "");
   let data = null;
   try { data = await r.json(); } catch (e) { data = null; }
   if (!r.ok) {
-    const detail = data && (data.detail || data.error) ? (data.detail || data.error) : `HTTP ${r.status}`;
-    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    const rawDetail = data && (data.detail || data.error) ? (data.detail || data.error) : `HTTP ${r.status}`;
+    const detailText = typeof rawDetail === "string" ? rawDetail : JSON.stringify(rawDetail);
+    const cid = (data && data.correlation_id)
+      || (r.headers && typeof r.headers.get === "function" ? r.headers.get("X-TakeApart-Correlation-Id") : "")
+      || "";
+    const msg = r.status >= 500 && cid ? `${detailText}（追踪号: ${cid}）` : detailText;
+    const err = new Error(msg);
+    err.status = r.status;
+    err.errorCode = (data && data.error_code) || "";
+    err.correlationId = cid;
+    err.retryable = r.status >= 500 || r.status === 408 || r.status === 429;
+    throw err;
   }
   return data;
 }
@@ -479,6 +719,7 @@ async function openFile(path) {
   const requestSeq = ++openRequestSeq;
   stringsRequestSeq += 1;
   invalidateStaticPaneRequests();
+  abortWorkspaceRequests("static", "switch-file");
   if (S.meta && S.meta.path !== path) {
     // 切换静态目标：先关闭旧目标并结束 Ghidra worker，避免 JVM 原生内存累积
     await staticClose(true, false);
@@ -4949,6 +5190,7 @@ async function hwClose() {
   // slow close cannot let an in-flight probe repopulate the panel.
   S.hw.serialSeq = (S.hw.serialSeq || 0) + 1;
   S.hw.debugSeq = (S.hw.debugSeq || 0) + 1;
+  abortWorkspaceRequests("hardware", "close");
   const serialResult = $("#hwSerialResult");
   if (serialResult) serialResult.textContent = "";
   const serialPass = $("#hwSerialPass");
@@ -6185,8 +6427,11 @@ async function agQuickOverview() {
   btn.disabled = true;
   btn.textContent = "剖析中…";
   try {
-    const r = await api("/api/agent/quick", {
-      method: "POST", body: {
+    const r = await launchTask("/api/agent/quick", {
+      method: "POST",
+      workspace: "agent",
+      longTask: true,
+      body: {
         scope: $("#agScope")?.value || "current_target",
         fw_path: S.fwPath || "",
         fw_dir: S.fwLastDir || "",

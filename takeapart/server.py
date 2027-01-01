@@ -15,15 +15,16 @@ import subprocess
 import tempfile
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from functools import wraps
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .static_engine import StaticEngine, StaticBusy, NoStaticProgram
@@ -46,7 +47,7 @@ from . import lifecycle, probe, chipdb
 from . import serial_probe
 from . import modelfmt
 from . import pipeline
-from . import session_auth, popup_tasks
+from . import session_auth, popup_tasks, errors, session_state
 from . import svd_dtb
 from . import reverse_core
 from . import cfg_core
@@ -62,6 +63,7 @@ WEB = BASE / "web"
 LEGACY_DATA = BASE / "data"
 DATA = app_data_dir(BASE)
 DATA.mkdir(parents=True, exist_ok=True)
+errors.configure_log_dir(DATA)
 
 
 def _seed_runtime_templates():
@@ -176,14 +178,48 @@ def _heavy_gate(gate, detail):
 
 def _model_runner_begin(popup_task=None):
     """Reserve a cancellation slot before model-run validation or spawn."""
+    if session_state.current_popup_role() == "observer":
+        raise HTTPException(status_code=403, detail="观察者小窗仅可只读查看，不能启动模型试跑")
     cancel = threading.Event()
     done = threading.Event()
     token = object()
     with _MODEL_RUN_STATE_LOCK:
-        if not popup_tasks.claim(popup_task):
+        if not popup_tasks.claim(popup_task, kind="model_run"):
             raise HTTPException(status_code=409, detail="小窗任务已取消、过期或重复启动")
         _MODEL_RUN_STATE.update(popup_task=popup_task, token=token, cancel=cancel, proc=None, done=done)
     return token, cancel, done
+
+
+@contextmanager
+def _popup_scoped_task(popup_task, kind, *, workspace="model", target_path="", require_owner=True):
+    """Bind a synchronous long task to a popup lease and session task record."""
+    role = session_state.current_popup_role()
+    if require_owner and role == "observer":
+        raise HTTPException(status_code=403, detail="观察者小窗仅可只读查看，不能执行该任务")
+    pt = popup_task if isinstance(popup_task, str) and popup_task.strip() else None
+    if pt is not None and not popup_tasks.claim(pt, kind=kind):
+        raise HTTPException(status_code=409, detail="小窗任务已取消、过期或重复启动")
+    cancel = popup_tasks.cancel_event(pt) if pt is not None else None
+    task_id = session_state.registry.begin_task(
+        workspace, kind, popup_task=pt, target_path=target_path,
+    )
+    try:
+        yield cancel
+    except InterruptedError as exc:
+        session_state.registry.finish_task(task_id, "cancelled", error_code="TA_ERR_TASK_CANCELLED")
+        raise HTTPException(status_code=409, detail=str(exc) or "小窗任务已取消") from exc
+    except HTTPException as exc:
+        session_state.registry.finish_task(
+            task_id, "failed", error_code=errors.error_code_for(exc.status_code, exc.detail),
+        )
+        raise
+    except Exception:
+        session_state.registry.finish_task(task_id, "failed", error_code="TA_ERR_INTERNAL")
+        raise
+    else:
+        session_state.registry.finish_task(task_id, "succeeded")
+    finally:
+        popup_tasks.release(pt)
 
 
 def _model_runner_set_process(token, proc):
@@ -305,7 +341,14 @@ def _hwmap_snapshot(inject_res=None) -> dict:
         cur_static_path = str((static.meta or {}).get("path") or "")
         applied = bool(cur_static_path and _hwmap_state["applied_static_path"] == cur_static_path)
         last_apply = inject_res or (_hwmap_state["last_apply"] if applied else None)
-        cache_key = (id(data), id(hw.model) if hw.model else 0, str(getattr(hw, "path", "") or ""), str(getattr(hw, "active_view", "") or ""))
+        cache_key = (
+            session_state.current_session_id(),
+            id(data),
+            session_state.file_fingerprint(data.get("path")),
+            id(hw.model) if hw.model else 0,
+            session_state.file_fingerprint(getattr(hw, "path", "")),
+            str(getattr(hw, "active_view", "") or ""),
+        )
         cached = _hwmap_state["corr_cache"]
     if cached and cached[0] == cache_key:
         corr, bpins = cached[1], cached[2]
@@ -483,8 +526,10 @@ def shutdown_all(deadline=9.0):
         # Every cleanup phase shares one wall-clock budget.  A hung process
         # must not make the supposedly bounded shutdown wait once per tracked
         # worker before the actual components get a chance to close.
-        remaining = max(0.0, started + budget - time.monotonic())
-        lifecycle.kill_tracked(max_seconds=remaining)
+        # Reserve part of the wall-clock budget for component shutdown threads
+        # so an initial kill_tracked sweep cannot starve gdb/static cleanup.
+        first_sweep = min(max(0.0, started + budget - time.monotonic()), max(1.0, budget * 0.5))
+        lifecycle.kill_tracked(max_seconds=first_sweep)
         steps = [
             ("agent", agent.stop),
             ("emulator", emu.stop),
@@ -505,10 +550,10 @@ def shutdown_all(deadline=9.0):
             t.start()
             threads.append(t)
         for t in threads:
-            t.join(timeout=max(0.0, started + budget - time.monotonic()))
+            t.join(timeout=max(0.5, started + budget - time.monotonic()))
         remaining = max(0.0, started + budget - time.monotonic())
         lifecycle.kill_tracked(max_seconds=remaining)
-        lifecycle.cleanup_stale_temp()
+        lifecycle.cleanup_stale_temp(include_self=True)
         release_memory_all()
         # Extracted firmware may contain decrypted plaintext.  Remove the
         # application-owned artifacts on normal shutdown unless the operator
@@ -837,11 +882,31 @@ class FwDiffReq(BaseModel):
     max_items: int = 400
 
 
-class ModelOpenReq(BaseModel):
+class PopupTaskRequest(BaseModel):
+    popup_task: Optional[str] = Field(None, min_length=36, max_length=36)
+
+
+class PopupReserveReq(BaseModel):
+    role: str = "owner"
+    owner_id: str = ""
+    kind: str = ""
+
+
+class PopupLaunchReq(BaseModel):
+    kind: str
+    path: str = ""
+    role: str = "owner"
+
+
+class PopupStopReq(BaseModel):
+    popup_task: str = Field(..., min_length=36, max_length=36)
+
+
+class ModelOpenReq(PopupTaskRequest):
     path: str
 
 
-class ModelEditReq(BaseModel):
+class ModelEditReq(PopupTaskRequest):
     path: str
     out_path: str
     meta: list = []
@@ -850,13 +915,13 @@ class ModelEditReq(BaseModel):
     tensor_delete: list = []
 
 
-class ModelPatchReq(BaseModel):
+class ModelPatchReq(PopupTaskRequest):
     path: str
     out_path: str
     patches: list = []
 
 
-class ModelSelfTestReq(BaseModel):
+class ModelSelfTestReq(PopupTaskRequest):
     path: str
     ref: str = ""
 
@@ -868,14 +933,6 @@ class ModelTestCfgReq(BaseModel):
     ctx: int = 512
     max_tokens: int = 64
     timeout: int = 120
-
-
-class PopupTaskRequest(BaseModel):
-    popup_task: Optional[str] = Field(None, min_length=36, max_length=36)
-
-
-class PopupStopReq(BaseModel):
-    popup_task: str = Field(..., min_length=36, max_length=36)
 
 
 class ModelRunReq(PopupTaskRequest):
@@ -1164,8 +1221,14 @@ def _guard(fn, *args, **kwargs):
         raise HTTPException(404, str(e)) from e
     except StaticBusy as e:
         raise HTTPException(409, str(e)) from e
+    except InterruptedError as e:
+        raise HTTPException(409, str(e) or "任务已取消") from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        payload, _cid = errors.build_error_payload(
+            500, str(e), path=getattr(fn, "__name__", "internal"),
+            settings=_load_settings(), exc=e,
+        )
+        raise HTTPException(status_code=500, detail=payload["detail"]) from e
 
 
 def _file_request(fn, value, *args):
@@ -1298,10 +1361,37 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost
 app.mount("/static", StaticFiles(directory=str(WEB)), name="static")
 
 
+@app.exception_handler(StarletteHTTPException)
+async def _http_exception_handler(request: Request, exc: StarletteHTTPException):
+    payload, cid = errors.build_error_payload(
+        exc.status_code, exc.detail, path=request.url.path, settings=_load_settings(),
+    )
+    headers = dict(exc.headers or {})
+    headers["X-TakeApart-Correlation-Id"] = cid
+    headers["Cache-Control"] = "no-store"
+    return JSONResponse(status_code=exc.status_code, content=payload, headers=headers)
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception):
+    payload, cid = errors.build_error_payload(
+        500, str(exc), path=request.url.path, settings=_load_settings(), exc=exc,
+    )
+    return JSONResponse(
+        status_code=500,
+        content=payload,
+        headers={"X-TakeApart-Correlation-Id": cid, "Cache-Control": "no-store"},
+    )
+
+
 @app.middleware("http")
 async def _no_store(request: Request, call_next):
     global _BODY_BUDGET_USED
     path = request.url.path
+    ctx_tokens = session_state.bind_request_context(
+        request.headers.get("x-takeapart-session"),
+        request.headers.get("x-takeapart-popup-role"),
+    )
     # FastAPI normally parses a JSON body before the route handler runs.  A
     # Content-Length check alone is bypassed by chunked requests and therefore
     # lets an unbounded body reach Pydantic.  The upload endpoint is excluded
@@ -1392,6 +1482,7 @@ async def _no_store(request: Request, call_next):
           resp.headers["Referrer-Policy"] = "no-referrer"
       return resp
     finally:
+      session_state.reset_request_context(ctx_tokens)
       if body_reserved:
           async with _BODY_BUDGET_LOCK:
               _BODY_BUDGET_USED = max(0, _BODY_BUDGET_USED - body_reserved)
@@ -1502,7 +1593,12 @@ def _unified_task_snapshot():
                                          label="MCP " + name[:96], error=item.get("error", ""))
     except Exception:
         lifecycle.sync_external_task("mcp:status", "mcp", "failed", label="MCP", error="状态不可用")
-    return lifecycle.task_snapshot()
+    snap = lifecycle.task_snapshot()
+    ss = session_state.registry.snapshot()
+    snap["sessions"] = ss["sessions"]
+    snap["recent_tasks"] = ss["recent_tasks"]
+    snap["popup_leases"] = popup_tasks.active_leases()
+    return snap
 
 
 @app.get("/api/tasks")
@@ -2008,6 +2104,14 @@ def _require_file(path):
     return p
 
 
+def _model_cache_put(sid, path, key, data):
+    slot = (sid, path)
+    _model_cache.pop(slot, None)
+    while len(_model_cache) >= 4:
+        _model_cache.pop(next(iter(_model_cache)), None)
+    _model_cache[slot] = (key, data)
+
+
 @app.post("/api/model/open")
 @_heavy_gate(_MODEL_HEAVY_GATE, "已有模型分析任务正在运行，请稍候")
 def model_open(req: ModelOpenReq):
@@ -2015,25 +2119,35 @@ def model_open(req: ModelOpenReq):
     st = os.stat(p)
     if st.st_size > MAX_MODEL_OPEN_BYTES:
         raise HTTPException(status_code=413, detail="模型文件超过 2 GiB 分析上限")
-    key = (os.path.abspath(p), st.st_mtime_ns, st.st_size)
-    hit = _model_cache.get(p)
-    if hit and hit[0] == key:
-        data = hit[1]
-    else:
-        try:
-            data = modelfmt.analyze(p)
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"模型解析失败: {e}")
-        _model_cache.clear()
-        _model_cache[p] = (key, data)
-    # 同步给分析助手，保证界面打开的模型在对话里也能直接追问
-    agent._model_data = data
-    return data
+    sid = session_state.current_session_id()
+    key = session_state.scoped_cache_key(p, session_id=sid)
+    with _popup_scoped_task(req.popup_task, "model_open", workspace="model", target_path=p) as cancel:
+        hit = _model_cache.get((sid, p))
+        if hit and hit[0] == key:
+            data = hit[1]
+        else:
+            try:
+                data = modelfmt.analyze(p, cancel=cancel)
+            except InterruptedError:
+                raise
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"模型解析失败: {e}")
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("小窗任务已取消")
+            _model_cache_put(sid, p, key, data)
+        # 仅主窗口或尚无主窗口模型时同步给分析助手，避免独立模型小窗覆盖主窗口上下文
+        if not req.popup_task or getattr(agent, "_model_data", None) is None:
+            agent._model_data = data
+        return data
 
 
 def _current_model_path() -> str:
+    sid = session_state.current_session_id()
     try:
-        for p in _model_cache:
+        for (slot_sid, p) in reversed(list(_model_cache.keys())):
+            if slot_sid == sid:
+                return str(p)
+        for (_slot_sid, p) in reversed(list(_model_cache.keys())):
             return str(p)
     except Exception:
         pass
@@ -2087,29 +2201,49 @@ def model_probe(path: str = ""):
         raise HTTPException(400, str(exc)) from exc
 
 
+def _resolve_popup_task_param(popup_task, header_task):
+    if isinstance(popup_task, str) and popup_task.strip():
+        return popup_task.strip()
+    if isinstance(header_task, str) and header_task.strip():
+        return header_task.strip()
+    return None
+
+
 @app.get("/api/model/hex")
-def model_hex(path: str = "", offset: int = 0, size: int = 512):
+def model_hex(path: str = "", offset: int = 0, size: int = 512,
+              popup_task: Optional[str] = None,
+              x_takeapart_popup_task: Optional[str] = Header(None)):
     p = _require_file(path)
     if not 0 <= offset <= 0x7fffffffffffffff:
         raise HTTPException(400, "偏移超出范围")
-    try:
-        return modelfmt.read_hex(p, offset, size)
-    except FileNotFoundError as exc:
-        raise HTTPException(404, "文件不存在") from exc
-    except (OSError, ValueError) as exc:
-        raise HTTPException(400, str(exc)) from exc
+    pt = _resolve_popup_task_param(popup_task, x_takeapart_popup_task)
+    with _popup_scoped_task(pt, "model_hex", workspace="model", target_path=p, require_owner=False) as cancel:
+        try:
+            return modelfmt.read_hex(p, offset, size, cancel=cancel)
+        except InterruptedError:
+            raise
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "文件不存在") from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 @app.get("/api/model/strings")
 @_heavy_gate(_MODEL_HEAVY_GATE, "已有模型分析任务正在运行，请稍候")
-def model_strings(path: str = "", max_bytes: int = 8 * 1024 * 1024, limit: int = 3000):
+def model_strings(path: str = "", max_bytes: int = 8 * 1024 * 1024, limit: int = 3000,
+                  popup_task: Optional[str] = None,
+                  x_takeapart_popup_task: Optional[str] = Header(None)):
     p = _require_file(path)
-    try:
-        return modelfmt.extract_strings(p, max_bytes, limit)
-    except FileNotFoundError as exc:
-        raise HTTPException(404, "文件不存在") from exc
-    except (OSError, ValueError) as exc:
-        raise HTTPException(400, str(exc)) from exc
+    pt = _resolve_popup_task_param(popup_task, x_takeapart_popup_task)
+    with _popup_scoped_task(pt, "model_strings", workspace="model", target_path=p, require_owner=False) as cancel:
+        try:
+            return modelfmt.extract_strings(p, max_bytes, limit, cancel=cancel)
+        except InterruptedError:
+            raise
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "文件不存在") from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 def _model_out_path(src, out_path):
@@ -2203,27 +2337,39 @@ def model_edit(req: ModelEditReq):
         raise HTTPException(status_code=413, detail="模型文件超过 2 GiB 编辑上限")
     out = _model_out_path(src, req.out_path)
     meta, meta_delete, rename, tensor_delete = _model_edit_maps(req)
-    fmt = modelfmt.probe(src).get("format", "")
-    try:
-        if fmt == "gguf":
-            stats = modelfmt.rewrite_gguf(src, out, meta, meta_delete, rename, tensor_delete)
-        elif fmt == "safetensors":
-            stats = modelfmt.rewrite_safetensors(src, out, meta, meta_delete, rename, tensor_delete)
-        else:
-            raise HTTPException(status_code=400,
-                                detail="该格式暂不支持结构化编辑（可用字节补丁另存）")
-    except HTTPException:
-        raise
-    except Exception as e:
+    with _popup_scoped_task(req.popup_task, "model_edit", workspace="model", target_path=src) as cancel:
+        fmt = modelfmt.probe(src).get("format", "")
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError("小窗任务已取消")
         try:
-            os.remove(out)
-        except OSError:
-            pass
-        raise HTTPException(status_code=400, detail=f"编辑失败: {e}")
-    _model_cache.clear()
-    agent.forget_model()
-    report = modelfmt.selftest(out, src)
-    return {"ok": True, "out_path": out, "stats": stats, "selftest": report}
+            if fmt == "gguf":
+                stats = modelfmt.rewrite_gguf(src, out, meta, meta_delete, rename, tensor_delete)
+            elif fmt == "safetensors":
+                stats = modelfmt.rewrite_safetensors(src, out, meta, meta_delete, rename, tensor_delete)
+            else:
+                raise HTTPException(status_code=400,
+                                    detail="该格式暂不支持结构化编辑（可用字节补丁另存）")
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("小窗任务已取消")
+        except HTTPException:
+            raise
+        except InterruptedError:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+            raise
+        except Exception as e:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+            raise HTTPException(status_code=400, detail=f"编辑失败: {e}")
+        _model_cache.clear()
+        if not req.popup_task:
+            agent.forget_model()
+        report = modelfmt.selftest(out, src, cancel=cancel)
+        return {"ok": True, "out_path": out, "stats": stats, "selftest": report}
 
 
 @app.post("/api/model/patch")
@@ -2245,18 +2391,30 @@ def model_patch(req: ModelPatchReq):
     if os.path.getsize(src) > MAX_MODEL_OPEN_BYTES:
         raise HTTPException(status_code=413, detail="模型文件超过 2 GiB 编辑上限")
     out = _model_out_path(src, req.out_path)
-    try:
-        stats = modelfmt.byte_patch(src, out, req.patches)
-    except Exception as e:
+    with _popup_scoped_task(req.popup_task, "model_patch", workspace="model", target_path=src) as cancel:
+        if cancel is not None and cancel.is_set():
+            raise InterruptedError("小窗任务已取消")
         try:
-            os.remove(out)
-        except OSError:
-            pass
-        raise HTTPException(status_code=400, detail=f"补丁失败: {e}")
-    _model_cache.clear()
-    agent.forget_model()
-    report = modelfmt.selftest(out, src)
-    return {"ok": True, "out_path": out, "stats": stats, "selftest": report}
+            stats = modelfmt.byte_patch(src, out, req.patches)
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("小窗任务已取消")
+        except InterruptedError:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+            raise
+        except Exception as e:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+            raise HTTPException(status_code=400, detail=f"补丁失败: {e}")
+        _model_cache.clear()
+        if not req.popup_task:
+            agent.forget_model()
+        report = modelfmt.selftest(out, src, cancel=cancel)
+        return {"ok": True, "out_path": out, "stats": stats, "selftest": report}
 
 
 @app.post("/api/model/selftest")
@@ -2269,10 +2427,13 @@ def model_selftest(req: ModelSelfTestReq):
     # ``os.path.isfile`` check made quoted/``~`` paths fail inconsistently.
     if ref:
         ref = _require_file(ref)
-    try:
-        return modelfmt.selftest(src, ref or None)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"自检失败: {e}")
+    with _popup_scoped_task(req.popup_task, "model_selftest", workspace="model", target_path=src, require_owner=False) as cancel:
+        try:
+            return modelfmt.selftest(src, ref or None, cancel=cancel)
+        except InterruptedError:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"自检失败: {e}")
 
 
 # ---------------- 试跑（默认关闭；需本机运行器） ----------------
@@ -4256,7 +4417,7 @@ class AgentApproveReq(BaseModel):
     approve: bool = False
 
 
-class AgentQuickReq(BaseModel):
+class AgentQuickReq(PopupTaskRequest):
     scope: str = "current_target"
     fw_path: str = ""
     fw_dir: str = ""
@@ -4386,29 +4547,52 @@ def agent_test(req: AgentTestReq):
 
 @app.post("/api/agent/chat")
 def agent_chat(req: AgentChatReq):
+    if session_state.current_popup_role() == "observer":
+        raise HTTPException(status_code=403, detail="观察者小窗仅可只读查看，不能发起对话任务")
     try:
         if len(req.text or "") > MAX_AGENT_TEXT:
             raise HTTPException(status_code=413, detail=f"助手消息不能超过 {MAX_AGENT_TEXT} 个字符")
+        session_state.registry.touch_workspace("agent")
         return agent.chat(req.text, {
             "addr": req.addr, "func": req.func, "view": req.view,
             "ws": req.ws, "hw_comp": req.hw_comp, "hw_net": req.hw_net,
             "hw_view": req.hw_view, "fw_path": req.fw_path, "fw_dir": req.fw_dir,
             "scope": req.scope,
         }, popup_task=req.popup_task)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/agent/quick")
 def agent_quick(req: Optional[AgentQuickReq] = None):
+    if session_state.current_popup_role() == "observer":
+        raise HTTPException(status_code=403, detail="观察者小窗仅可只读查看，不能执行快速剖析")
+    provided = req is not None
+    req = req or AgentQuickReq()
+    task_id = session_state.registry.begin_task(
+        "agent", "agent_quick", popup_task=req.popup_task, target_path=req.fw_path or "",
+    )
     try:
-        provided = req is not None
-        req = req or AgentQuickReq()
         if provided:
             agent.set_firmware_context(req.fw_path, req.fw_dir)
-        return agent.quick_overview(req.scope)
+        res = agent.quick_overview(req.scope, popup_task=req.popup_task)
+        session_state.registry.finish_task(task_id, "succeeded")
+        return res
+    except InterruptedError as e:
+        session_state.registry.finish_task(task_id, "cancelled", error_code="TA_ERR_TASK_CANCELLED")
+        raise HTTPException(status_code=409, detail=str(e) or "快速剖析已取消") from e
+    except HTTPException as e:
+        session_state.registry.finish_task(
+            task_id, "failed", error_code=errors.error_code_for(e.status_code, e.detail),
+        )
+        raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        msg = str(e)
+        code = 409 if "小窗" in msg else 400
+        session_state.registry.finish_task(task_id, "failed", error_code=errors.error_code_for(code, msg))
+        raise HTTPException(status_code=code, detail=msg)
 
 
 @app.post("/api/agent/approve")
@@ -4420,11 +4604,39 @@ def agent_approve(req: AgentApproveReq):
 
 
 @app.post("/api/ui/popup-reserve")
-def popup_reserve():
+def popup_reserve(req: Optional[PopupReserveReq] = None):
+    req = req or PopupReserveReq()
+    eff_role = session_state.current_popup_role()
+    role = "observer" if eff_role == "observer" else (req.role or "owner")
     try:
-        return {"popup_task": popup_tasks.reserve()}
+        task = popup_tasks.reserve(
+            role=role,
+            owner_id=req.owner_id or session_state.current_session_id(),
+            kind=req.kind,
+        )
+        return {"popup_task": task, "role": role}
     except RuntimeError as exc:
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
+        status = 403 if "观察者" in str(exc) else 429
+        raise HTTPException(status_code=status, detail=str(exc)) from exc
+
+
+@app.post("/api/ui/popup-launch")
+def popup_launch_create(req: PopupLaunchReq):
+    try:
+        ticket = popup_tasks.create_launch_ticket(
+            req.kind, req.path, role=req.role, session_id=session_state.current_session_id(),
+        )
+        return {"launch_id": ticket, "expires_in": popup_tasks.LAUNCH_TICKET_TTL}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/ui/popup-launch/{launch_id}")
+def popup_launch_consume(launch_id: str):
+    data = popup_tasks.consume_launch_ticket(launch_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="小窗启动票据无效或已过期")
+    return data
 
 
 @app.post("/api/ui/popup-heartbeat")
@@ -4442,8 +4654,14 @@ def _expire_popup_tasks():
 def popup_stop(req: PopupStopReq):
     # Never fall back to a global stop or evict shared analysis caches.
     task = req.popup_task
-    popup_tasks.release(task)
-    return {**agent.stop(popup_task=task), **_model_runner_stop(popup_task=task)}
+    agent_res = agent.stop(popup_task=task)
+    model_res = _model_runner_stop(popup_task=task)
+    cancelled_lease = popup_tasks.cancel(task)
+    return {
+        **agent_res,
+        **model_res,
+        "cancelled": bool(cancelled_lease or agent_res.get("stopping") or model_res.get("stopped")),
+    }
 
 
 @app.post("/api/agent/stop")
@@ -4553,6 +4771,8 @@ def ui_sync_get(since_cmd: int = 0):
     with _ui_bus_lock:
         cmds = [c for c in _UI_BUS["commands"] if c["seq"] > int(since_cmd)]
         return {
+            "session_id": session_state.current_session_id(),
+            "popup_role": session_state.current_popup_role(),
             "ctx_seq": _UI_BUS["ctx_seq"],
             "context": dict(_UI_BUS["context"]),
             "cmd_seq": _UI_BUS["cmd_seq"],
@@ -4562,10 +4782,14 @@ def ui_sync_get(since_cmd: int = 0):
 
 @app.post("/api/ui/context")
 def ui_context_set(req: UiContextReq):
+    if session_state.current_popup_role() == "observer":
+        raise HTTPException(status_code=403, detail="观察者小窗不能修改主窗口上下文")
     with _ui_bus_lock:
         _UI_BUS["ctx_seq"] += 1
-        _UI_BUS["context"] = req.model_dump()
-        return {"ctx_seq": _UI_BUS["ctx_seq"]}
+        ctx = req.model_dump()
+        ctx["source_session"] = session_state.current_session_id()
+        _UI_BUS["context"] = ctx
+        return {"ctx_seq": _UI_BUS["ctx_seq"], "session_id": ctx["source_session"]}
 
 
 @app.post("/api/ui/command")

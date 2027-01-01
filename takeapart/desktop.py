@@ -517,10 +517,12 @@ class DesktopApi:
                 if closed and self._children.get(kind) is existing:
                     self._children.pop(kind, None)
                     existing = None
+        from . import popup_tasks
         if existing is not None:
             try:
                 if kind == "model" and target_path:
-                    qs = urllib.parse.urlencode({"popup": "model", "token": self._token, "path": target_path})
+                    ticket = popup_tasks.create_launch_ticket("model", str(target_path), role="owner")
+                    qs = urllib.parse.urlencode({"popup": "model", "token": self._token, "launch": ticket})
                     existing.load_url(f"{self._base}/?{qs}")
                 existing.restore()
                 existing.show()
@@ -532,7 +534,7 @@ class DesktopApi:
                         self._children.pop(kind, None)
         params = {"popup": kind, "token": self._token}
         if target_path:
-            params["path"] = str(target_path)
+            params["launch"] = popup_tasks.create_launch_ticket(kind, str(target_path), role="owner")
         url = f"{self._base}/?{urllib.parse.urlencode(params)}"
         if kind == "agent":
             title, w, h, min_sz = "TakeApart · 分析助手小窗", 540, 820, (400, 520)
