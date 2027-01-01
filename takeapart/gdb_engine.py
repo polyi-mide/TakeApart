@@ -451,6 +451,7 @@ class GdbSession:
         self._mi_buffer = []
         self._attach = None
         self._attach_skip_loader = False
+        self._pending_out_files = set()
         self.entry_stopped = False
         self.thread_id = ""
         self.frame_level = 0
@@ -935,11 +936,21 @@ class GdbSession:
             except OSError:
                 pass
             raise RuntimeError(f"启动目标失败: {e}")
+        # Child process has inherited its own handles; close parent handles now
+        # so the parent never holds an open lock on stdin_file or out_path.
+        try:
+            f_in.close()
+        except OSError:
+            pass
+        try:
+            f_out.close()
+        except OSError:
+            pass
         # The redirected inferior is owned by this session, but it is still a
         # real child process.  Register it independently so a server shutdown
         # can recover it even if the GDB session is already wedged.
         lifecycle.track(popen)
-        self._attach = {"popen": popen, "f_in": f_in, "f_out": f_out,
+        self._attach = {"popen": popen, "f_in": None, "f_out": None,
                         "out": out_path, "tail_stop": False, "pos": 0, "buf": b""}
         self._owns_inferior = True
         self._log(f"[takeapart] stdin 重定向启动 pid={popen.pid}: {self.file_path} < {stdin_file}")
@@ -970,8 +981,10 @@ class GdbSession:
             self.send("-exec-continue", timeout=15)
             self.running = True
             self.stopped = False
-            threading.Thread(target=self._tail_output, args=(self._attach,),
-                             name="attach-out", daemon=True).start()
+            tail = threading.Thread(target=self._tail_output, args=(self._attach,),
+                                    name="attach-out", daemon=True)
+            self._attach["tail_thread"] = tail
+            tail.start()
             return {"mode": "attach-stdin", "pid": popen.pid, "stdout": out_path}
         except Exception:
             self._cleanup_attach()
@@ -1133,12 +1146,18 @@ class GdbSession:
                 lifecycle.untrack(at["popen"])
                 break
 
-    def _cleanup_attach(self):
+    def _cleanup_attach(self, *, defer_remove=False):
         at = self._attach
         if not at:
             return
         self._attach = None
         at["tail_stop"] = True
+        tail = at.get("tail_thread")
+        if tail is not None and tail is not threading.current_thread():
+            try:
+                tail.join(timeout=0.35)
+            except Exception:
+                pass
         try:
             lifecycle.kill_tree(at.get("popen"), timeout=3.0, wait=1.0)
         except Exception:
@@ -1158,15 +1177,12 @@ class GdbSession:
                 pass
         out = at.get("out")
         if out:
-            # 输出转发用的临时文件随会话一起清掉（tail 线程可能还开着，短暂重试）
-            for _ in range(6):
-                try:
-                    os.remove(out)
-                    break
-                except FileNotFoundError:
-                    break
-                except OSError:
-                    time.sleep(0.08)
+            self._pending_out_files.add(out)
+            if not defer_remove:
+                # 输出转发用的临时文件随会话一起清掉；若 Windows 上 GDB 尚未退出仍锁住调试对象句柄，
+                # 保留在 _pending_out_files 中，待 _shutdown_locked / force_shutdown 结束 GDB 后再次清理。
+                if self._remove_temp(out, retries=6, delay=0.05):
+                    self._pending_out_files.discard(out)
 
     def interrupt(self):
         with self._lock:
@@ -1262,17 +1278,24 @@ class GdbSession:
             self.force_shutdown()
 
     @staticmethod
-    def _remove_temp(path):
+    def _remove_temp(path, retries=10, delay=0.05):
         if not path:
-            return
-        for _ in range(4):
+            return True
+        for attempt in range(max(1, int(retries))):
             try:
                 os.remove(path)
-                return
+                return True
             except FileNotFoundError:
-                return
+                return True
             except OSError:
-                time.sleep(0.05)
+                if attempt + 1 < retries:
+                    time.sleep(delay)
+        return not os.path.exists(path)
+
+    def _drain_pending_out_files(self, retries=20, delay=0.05):
+        for out in list(self._pending_out_files):
+            if self._remove_temp(out, retries=retries, delay=delay):
+                self._pending_out_files.discard(out)
 
     @staticmethod
     def _close_proc_pipes(proc):
@@ -1286,7 +1309,9 @@ class GdbSession:
                     pass
 
     def _shutdown_locked(self):
-        self._cleanup_attach()
+        # 在 Windows 上若先删 out 文件而 GDB 仍附加在被调试进程上，OS 会因调试对象尚未释放而报 WinError 32。
+        # 因此先延迟删除，待 GDB 与被调试进程全部退出后再统一清理所有 pending temp 文件。
+        self._cleanup_attach(defer_remove=True)
         proc = self.proc
         inferior = None
         if proc and proc.poll() is None and not self.remote and not self.exited and self._owns_inferior:
@@ -1317,6 +1342,7 @@ class GdbSession:
         # gdb 退出时 attach 上的目标会被 detach 继续存活，补一刀确保不残留
         if inferior and lifecycle.is_pid_alive(inferior):
             lifecycle.kill_pid_tree(inferior, timeout=2.0)
+        self._drain_pending_out_files(retries=20, delay=0.05)
         tmp = getattr(self, "_ascii_temp", "")
         self._ascii_temp = ""
         self._remove_temp(tmp)
@@ -1356,6 +1382,12 @@ class GdbSession:
         self._attach = None
         if at:
             at["tail_stop"] = True
+            tail = at.get("tail_thread")
+            if tail is not None and tail is not threading.current_thread():
+                try:
+                    tail.join(timeout=0.35)
+                except Exception:
+                    pass
             try:
                 lifecycle.kill_tree(at.get("popen"), timeout=2.0, wait=0.5)
             except Exception:
@@ -1375,10 +1407,7 @@ class GdbSession:
                     pass
             out = at.get("out")
             if out:
-                try:
-                    os.remove(out)
-                except OSError:
-                    pass
+                self._pending_out_files.add(out)
         proc = self.proc
         pid = self.pid if proc and proc.poll() is None and not self.remote else None
         if proc is not None:
@@ -1391,6 +1420,7 @@ class GdbSession:
                 lifecycle.kill_pid_tree(pid, timeout=2.0)
             else:
                 self._log("[takeapart] 强杀路径无法确认目标 PID 身份，跳过终止")
+        self._drain_pending_out_files(retries=20, delay=0.05)
         tmp = getattr(self, "_ascii_temp", "")
         self._ascii_temp = ""
         self._remove_temp(tmp)

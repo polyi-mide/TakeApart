@@ -754,15 +754,21 @@ def kill_children(parent_pid=None, names=None, timeout=2.5):
     return killed
 
 
-def cleanup_stale_temp():
-    """删除已退出进程遗留的 stdin 重定向输出文件（按 pid 判断是否仍存活）。"""
+def cleanup_stale_temp(*, include_self=False):
+    """删除已退出进程遗留的 stdin 重定向输出文件（按 pid 判断是否仍存活）。
+
+    正常关机收尾时传 ``include_self=True``，在全部子进程已结束后一并清理
+    当前进程自己创建的 ``takeapart_out_<pid>_*``，避免关机预算耗尽时漏删。
+    """
     from .runtime_paths import cleanup_dead_aliases
     removed = cleanup_dead_aliases()
     # A force-killed Windows process can release its file handles a few
     # milliseconds after the process wait completes.  Retry only failed
     # removals, with a small fixed budget, so startup never turns into an
     # unbounded directory scan or sleep.
-    for attempt in range(3):
+    attempts = 10 if include_self else 3
+    retry_delay = 0.05 if include_self else 0.02
+    for attempt in range(attempts):
         failed = []
         try:
             tmp = tempfile.gettempdir()
@@ -782,11 +788,13 @@ def cleanup_stale_temp():
                     # live.  New files can be removed safely after PID reuse
                     # because the marker differs from the current marker.
                     marker = m.group(2) if m.group(3) else ""
-                    if pid == os.getpid() and (not marker or marker == _PROCESS_MARKER):
+                    is_own = pid == os.getpid() and (not marker or marker == _PROCESS_MARKER)
+                    if is_own and not include_self:
                         continue
-                    alive = is_pid_alive(pid)
-                    if alive and (not marker or marker == _PROCESS_MARKER):
-                        continue
+                    if not is_own:
+                        alive = is_pid_alive(pid)
+                        if alive and (not marker or marker == _PROCESS_MARKER):
+                            continue
                     try:
                         os.remove(entry.path)
                         removed += 1
@@ -796,8 +804,8 @@ def cleanup_stale_temp():
             break
         if not failed:
             break
-        if attempt < 2:
-            time.sleep(0.02)
+        if attempt + 1 < attempts:
+            time.sleep(retry_delay)
     return removed
 
 
