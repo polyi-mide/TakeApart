@@ -40,6 +40,7 @@ const S = {
   stringsLoaded: false,
   importsLoaded: false,
   segmentsLoaded: false,
+  entriesLoaded: false,
   namesLoaded: false,
   names: [],
   bookmarks: [],
@@ -441,6 +442,7 @@ let pseudoRequestSeq = 0;
 let hexRequestSeq = 0;
 let xrefRequestSeq = 0;
 let segmentsRequestSeq = 0;
+let entriesRequestSeq = 0;
 let disasmRequestSeq = 0;
 
 function invalidateStaticPaneRequests() {
@@ -450,6 +452,7 @@ function invalidateStaticPaneRequests() {
   hexRequestSeq += 1;
   xrefRequestSeq += 1;
   segmentsRequestSeq += 1;
+  entriesRequestSeq += 1;
   disasmRequestSeq += 1;
 }
 
@@ -482,7 +485,7 @@ async function openFile(path) {
   }
   if (requestSeq !== openRequestSeq) return;
   setOpenBusy(true);
-  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
+  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = S.entriesLoaded = false;
   S.strings = [];
   S.searchResults = [];
   try {
@@ -677,7 +680,7 @@ async function staticClose(silent = false, invalidate = true) {
   S.lastDisasmLines = [];
   S.funcs = []; S.imports = []; S.names = []; S.strings = []; S.searchResults = [];
   S.funcMap = new Map(); S.symMap = new Map();
-  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
+  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = S.entriesLoaded = false;
   S.namesLoaded = false;
   if (window.taNavClear) window.taNavClear();
   if (window.taOnStaticClosed) window.taOnStaticClosed();
@@ -693,6 +696,8 @@ async function staticClose(silent = false, invalidate = true) {
   $("#strList").innerHTML = ""; $("#strCount").textContent = "";
   $("#searchList").innerHTML = ""; $("#searchCount").textContent = "";
   $("#impList").innerHTML = ""; $("#segList").innerHTML = "";
+  const entryList = $("#entryList"); if (entryList) entryList.innerHTML = "";
+  const entryCount = $("#entryCount"); if (entryCount) entryCount.textContent = "";
   $("#disasm").innerHTML = ""; $("#disasm").classList.add("hidden");
   const cfgBox = $("#cfgGraph");
   if (cfgBox) cfgBox.innerHTML = "";
@@ -729,7 +734,7 @@ async function onOpened(meta, requestSeq = openRequestSeq) {
   S.stringsTruncated = false;
   S.funcMap = new Map();
   S.symMap = new Map();
-  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
+  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = S.entriesLoaded = false;
   S.namesLoaded = false;
   S.dbgCur = 0;
   $("#nameList").innerHTML = "";
@@ -1187,8 +1192,10 @@ function wireTabs() {
     const b = e.target.closest("button"); if (!b) return;
     $$("#leftTabs button").forEach((x) => x.classList.toggle("active", x === b));
     const id = b.dataset.tab;
-    $$(".tabbody .pane").forEach((p) => p.classList.remove("active"));
-    $("#pane" + id[0].toUpperCase() + id.slice(1)).classList.add("active");
+    $$("#left .tabbody .pane").forEach((p) => p.classList.remove("active"));
+    const targetPane = $("#pane" + id[0].toUpperCase() + id.slice(1));
+    if (targetPane) targetPane.classList.add("active");
+    if (id === "entries") loadEntries();
     if (id === "names") loadNames();
     if (id === "strings") loadStrings();
     if (id === "search") setTimeout(() => { const el = $("#searchPattern"); if (el) el.focus(); }, 20);
@@ -1367,6 +1374,34 @@ async function loadImports(requestSeq = openRequestSeq) {
     $("#impList").innerHTML = parts.join("") || `<div class="panehint">没有导入表</div>`;
   } catch (e) {
     S.importsLoaded = false;
+    toast(e.message, "error");
+  }
+}
+
+async function loadEntries() {
+  if (S.entriesLoaded || !S.meta) return;
+  S.entriesLoaded = true;
+  const epoch = staticViewEpoch;
+  const requestSeq = ++entriesRequestSeq;
+  const path = S.meta.path;
+  const box = $("#entryList");
+  const foot = $("#entryCount");
+  if (box) box.innerHTML = `<div class="panehint">读取入口与导出…</div>`;
+  try {
+    const data = await api("/api/static/entries");
+    if (epoch !== staticViewEpoch || requestSeq !== entriesRequestSeq || !S.meta || S.meta.path !== path) return;
+    const rows = data.entries || [];
+    if (box) {
+      box.innerHTML = rows.map((en) =>
+        `<div class="sitem" data-ea="${en.ea}" title="${esc(en.name || hx(en.ea))}">
+          <span class="sa">${hx(en.ea)}</span>${esc(en.name || "(entry)")}
+        </div>`).join("") || `<div class="panehint">没有入口点或导出表</div>`;
+    }
+    if (foot) foot.textContent = rows.length ? `共 ${rows.length} 项${data.truncated ? "（已截断）" : ""}` : "";
+  } catch (e) {
+    if (epoch !== staticViewEpoch || requestSeq !== entriesRequestSeq || !S.meta || S.meta.path !== path) return;
+    S.entriesLoaded = false;
+    if (box) box.innerHTML = `<div class="panehint">读取入口失败：${esc(e.message)}</div>`;
     toast(e.message, "error");
   }
 }
@@ -1637,6 +1672,10 @@ function renderDebug(st, force) {
   $("#btnDbgPause").disabled = !st.running;
   $("#btnDbgStepIn").disabled = !st.stopped || st.exited;
   $("#btnDbgStepOver").disabled = !st.stopped || st.exited;
+  const btnStepInI = $("#btnDbgStepInI");
+  if (btnStepInI) btnStepInI.disabled = !st.stopped || st.exited;
+  const btnStepOverI = $("#btnDbgStepOverI");
+  if (btnStepOverI) btnStepOverI.disabled = !st.stopped || st.exited;
   $("#btnDbgStepOut").disabled = !st.stopped || st.exited;
   $("#btnDbgStop").disabled = !st.active;
   $("#btnAttach").disabled = !st.active;
@@ -2063,6 +2102,54 @@ async function emuInstallGdb() {
   await emuRefresh();
 }
 
+let emuInspectSeq = 0;
+
+async function emuInspectElf(explicitPath) {
+  const inp = $("#emuElf");
+  const infoBox = $("#emuElfInfo") || $("#emuHint");
+  const path = String(explicitPath != null ? explicitPath : (inp ? inp.value : "")).trim().replace(/^"|"$/g, "");
+  if (!path) {
+    emuInspectSeq += 1;
+    if (infoBox && infoBox.id === "emuElfInfo") { infoBox.textContent = ""; infoBox.classList.add("hidden"); }
+    toast("请先选择或输入 ELF 路径", "error");
+    return null;
+  }
+  const seq = ++emuInspectSeq;
+  if (infoBox) { infoBox.classList.remove("hidden", "err"); infoBox.textContent = "正在读取 ELF 头…"; }
+  try {
+    const info = await api(`/api/emu/elf?path=${encodeURIComponent(path)}`);
+    const cur = (inp ? inp.value : "").trim().replace(/^"|"$/g, "");
+    if (seq !== emuInspectSeq || (cur && cur !== path)) return null;
+    const rec = (info.qemu || []).join(" / ") || "无默认 qemu-user";
+    const sel = $("#emuQemu");
+    if (sel && info.qemu && info.qemu.length) {
+      const want = info.qemu.map((n) => n.toLowerCase());
+      for (const opt of Array.from(sel.options || [])) {
+        const val = String(opt.value || opt.textContent || "").toLowerCase();
+        if (want.some((w) => val === w || val.endsWith("/" + w) || val.endsWith("\\" + w) || val.endsWith(w + ".exe"))) {
+          sel.value = opt.value;
+          break;
+        }
+      }
+    }
+    if (infoBox) {
+      infoBox.classList.remove("hidden", "err");
+      const msg = `ELF${info.bits} ${info.endian} · ${info.arch} (machine ${info.machine}) · 推荐 ${rec}` + (info.note ? ` · ${info.note}` : "");
+      infoBox.textContent = msg;
+    }
+    return info;
+  } catch (e) {
+    if (seq !== emuInspectSeq) return null;
+    if (infoBox) {
+      infoBox.classList.remove("hidden");
+      infoBox.classList.add("err");
+      infoBox.textContent = "ELF 识别失败：" + e.message;
+    }
+    toast(e.message, "error", 4000);
+    return null;
+  }
+}
+
 async function emuStart() {
   const elf = ($("#emuElf").value || "").trim().replace(/^"|"$/g, "");
   if (!elf) { toast("请填写或选择固件里的 ELF", "error"); return null; }
@@ -2190,6 +2277,13 @@ function wireEvents() {
     const it = e.target.closest(".sitem"); if (!it) return;
     gotoEA(Number(it.dataset.ea));
   });
+  const entryListEl = $("#entryList");
+  if (entryListEl) {
+    entryListEl.addEventListener("click", (e) => {
+      const it = e.target.closest(".sitem"); if (!it) return;
+      gotoEA(Number(it.dataset.ea));
+    });
+  }
   $("#segList").addEventListener("click", (e) => {
     const it = e.target.closest(".sitem"); if (!it) return;
     S.curEA = Number(it.dataset.ea);
@@ -2225,6 +2319,10 @@ function wireEvents() {
   $("#btnDbgRun").addEventListener("click", () => dbgAction(() => api("/api/debug/run", { method: "POST", body: { args: $("#dbgArgs").value, stdin: ($("#dbgStdin").value || "").trim() } }), "已运行"));
   $("#btnDbgStdin").addEventListener("click", () => openBrowse("stdin"));
   $("#btnEmuBrowse").addEventListener("click", () => openBrowse("emu"));
+  const btnEmuInspect = $("#btnEmuInspect");
+  if (btnEmuInspect) btnEmuInspect.addEventListener("click", () => emuInspectElf());
+  const emuElfInput = $("#emuElf");
+  if (emuElfInput) emuElfInput.addEventListener("keydown", (e) => { if (e.key === "Enter") emuInspectElf(); });
   $("#btnEmuStart").addEventListener("click", emuStart);
   $("#btnEmuConnect").addEventListener("click", emuConnect);
   $("#btnEmuStop").addEventListener("click", emuStop);
@@ -2240,6 +2338,10 @@ function wireEvents() {
   $("#btnFwStrings").addEventListener("click", fwShowStrings);
   $("#btnFwHealth").addEventListener("click", () => fwRunHealth());
   $("#btnFwDiff").addEventListener("click", fwToggleDiff);
+  const btnFwDiffBrowseA = $("#btnFwDiffBrowseA");
+  if (btnFwDiffBrowseA) btnFwDiffBrowseA.addEventListener("click", () => openBrowse("dir", "#fwDiffA"));
+  const btnFwDiffBrowseB = $("#btnFwDiffBrowseB");
+  if (btnFwDiffBrowseB) btnFwDiffBrowseB.addEventListener("click", () => openBrowse("dir", "#fwDiffB"));
   $("#btnFwDiffRun").addEventListener("click", fwRunDiff);
   $("#btnFwDiffClose").addEventListener("click", () => $("#fwDiffBar").classList.add("hidden"));
   $("#btnFwReveal").addEventListener("click", fwRevealCreds);
@@ -2268,6 +2370,10 @@ function wireEvents() {
   $("#btnDbgPause").addEventListener("click", () => dbgAction(() => api("/api/debug/interrupt", { method: "POST" }), "已暂停"));
   $("#btnDbgStepIn").addEventListener("click", () => dbgAction(() => api("/api/debug/step/in", { method: "POST" })));
   $("#btnDbgStepOver").addEventListener("click", () => dbgAction(() => api("/api/debug/step/over", { method: "POST" })));
+  const btnDbgStepInI = $("#btnDbgStepInI");
+  if (btnDbgStepInI) btnDbgStepInI.addEventListener("click", () => dbgAction(() => api("/api/debug/step/stepi", { method: "POST" })));
+  const btnDbgStepOverI = $("#btnDbgStepOverI");
+  if (btnDbgStepOverI) btnDbgStepOverI.addEventListener("click", () => dbgAction(() => api("/api/debug/step/nexti", { method: "POST" })));
   $("#btnDbgStepOut").addEventListener("click", () => dbgAction(() => api("/api/debug/step/out", { method: "POST" })));
   $("#btnDbgStop").addEventListener("click", () => dbgAction(() => api("/api/debug/stop", { method: "POST" }), "调试会话已结束"));
   $("#btnRefreshDbg").addEventListener("click", () => refreshDebug(true));
@@ -2634,6 +2740,13 @@ async function openBrowse(mode = "open", targetSelector = "") {
   const requestSeq = ++browseRequestSeq;
   browseMode = mode;
   browseInputSelector = targetSelector || "";
+  const selInput = $("#browseSelected");
+  const openBtn = $("#btnBrowseOpen");
+  if (selInput) {
+    selInput.value = "";
+    selInput.placeholder = mode === "dir" ? "留空则使用当前浏览目录" : "选中的文件";
+  }
+  if (openBtn) openBtn.textContent = mode === "dir" ? "选择此目录" : "打开";
   openModal("browseModal");
   let start = S.settings.last_path || "";
   if (start) start = start.replace(/[\\/][^\\/]*$/, "") || start;
@@ -2689,6 +2802,7 @@ function wireBrowse() {
       }
       if (browseMode === "emu") {
         $("#emuElf").value = file.dataset.file;
+        emuInspectElf(file.dataset.file);
         return;
       }
       if (browseMode === "fw") {
@@ -2728,15 +2842,22 @@ function wireBrowse() {
     }
   });
   $("#btnBrowseOpen").addEventListener("click", () => {
-    const p = $("#browseSelected").value.trim();
-    if (!p) { toast("先选中文件", "error"); return; }
+    const raw = $("#browseSelected").value.trim();
+    const p = browseMode === "dir" ? (raw || browseCurrent) : raw;
+    if (!p) { toast(browseMode === "dir" ? "先进入或输入目录" : "先选中文件", "error"); return; }
     closeModal("browseModal");
+    if (browseMode === "dir" && browseInputSelector) {
+      const inp = $(browseInputSelector);
+      if (inp) inp.value = p;
+      return;
+    }
     if (browseMode === "stdin") {
       $("#dbgStdin").value = p;
       return;
     }
     if (browseMode === "emu") {
       $("#emuElf").value = p;
+      emuInspectElf(p);
       return;
     }
     if (browseMode === "fw") {
@@ -4932,6 +5053,16 @@ function wireHardware() {
   });
   const pipeFillBtn = $("#btnHwPipeFill");
   if (pipeFillBtn) pipeFillBtn.addEventListener("click", () => { hwCrossPrefill(true); toast("已填入当前已打开的各层资产路径", "ok", 1800); });
+  const hwCrossBrowsers = [
+    ["#btnHwCrossBrowseHwmap", "input", "#hwCrossHwmap"],
+    ["#btnHwCrossBrowseFw", "input", "#hwCrossFw"],
+    ["#btnHwCrossBrowseRoot", "dir", "#hwCrossRoot"],
+    ["#btnHwCrossBrowseModel", "input", "#hwCrossModel"],
+  ];
+  for (const [btnSel, mode, inpSel] of hwCrossBrowsers) {
+    const btn = $(btnSel);
+    if (btn) btn.addEventListener("click", () => openBrowse(mode, inpSel));
+  }
   const pipeSarifBtn = $("#btnHwPipeSarif");
   if (pipeSarifBtn) pipeSarifBtn.addEventListener("click", hwDownloadSarif);
   const sessionsBtn = $("#btnHwSessions");

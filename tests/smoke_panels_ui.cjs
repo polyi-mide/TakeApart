@@ -170,7 +170,31 @@ for (const needle of [
   assert.ok(features.includes(needle), `features.js missing SVD/DTB contract ${needle}`);
 }
 
-// 4. CSP safety: no inline event handlers in new HTML.
+// 4. Newly surfaced backend capabilities (entries, stepi/nexti, emu/elf, model layers, MCP call, dir browse).
+for (const id of [
+  "paneEntries", "entryList", "entryCount",
+  "btnDbgStepInI", "btnDbgStepOverI", "btnEmuInspect", "emuElfInfo",
+  "btnFwDiffBrowseA", "btnFwDiffBrowseB",
+  "btnHwCrossBrowseHwmap", "btnHwCrossBrowseFw", "btnHwCrossBrowseRoot", "btnHwCrossBrowseModel",
+  "mdlPaneLayers", "mdlLayerFilter", "mdlLayerList", "mdlLayerCount",
+  "btnMcpCallOpen", "mcpCallModal", "mcpCallServer", "mcpCallTool", "mcpCallArgs", "btnMcpCallRun", "mcpCallOut",
+]) {
+  assert.ok(html.includes(`id="${id}"`), `web/index.html missing id="${id}"`);
+}
+assert.match(app, /let entriesRequestSeq = 0[\s\S]*async function loadEntries\(\)[\s\S]*\/api\/static\/entries[\s\S]*requestSeq !== entriesRequestSeq/,
+  "static entries view must discard stale responses on close or target switch");
+assert.match(app, /\/api\/debug\/step\/stepi[\s\S]*\/api\/debug\/step\/nexti/,
+  "debug transport must expose instruction-level stepi and nexti");
+assert.match(app, /let emuInspectSeq = 0[\s\S]*async function emuInspectElf[\s\S]*\/api\/emu\/elf\?path=/,
+  "emulator panel must inspect ELF headers via /api/emu/elf with stale-response protection");
+assert.match(app, /browseMode === "dir"[\s\S]*browseCurrent/,
+  "file browser must support selecting unpacked directories");
+assert.match(panels, /let mcpCallSeq = 0[\s\S]*\/api\/mcp\/call[\s\S]*reqSeq !== mcpCallSeq/,
+  "MCP tool modal must guard /api/mcp/call with request sequence invalidation");
+assert.match(panels, /tool\.trusted_read_only[\s\S]*runBtn\.disabled = !ro/,
+  "MCP tool modal must disable direct execution for non-read-only tools");
+
+// 5. CSP safety: no inline event handlers in new HTML.
 assert.ok(!/\son(click|change|input|keydown|submit)=/i.test(html),
   "HTML must remain CSP-clean with no inline event handlers");
 

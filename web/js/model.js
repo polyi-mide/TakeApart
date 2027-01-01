@@ -46,11 +46,15 @@ async function mdlOpen(path) {
     if (stringsBtn) stringsBtn.disabled = false;
     $("#mdlPath").value = MDL.path;
     $("#mdlTensorFilter").value = "";
+    const layerFilter = $("#mdlLayerFilter");
+    if (layerFilter) layerFilter.value = "";
     $("#mdlMetaFilter").value = "";
     mdlChip(d.format_name || d.format || "未知", "ok");
     const counts = d.counts || {};
     const bits = [fmtSize(d.size || 0)];
     if (counts.tensors != null) bits.push(`${counts.tensors} 张量`);
+    const layerCount = counts.layers != null ? counts.layers : (d.layers || []).length;
+    if (layerCount > 0) bits.push(`${layerCount} 层`);
     if (counts.members != null) bits.push(`${counts.members} 成员`);
     $("#mdlInfo").textContent = bits.join(" · ");
     if (!document.body.classList.contains("model-floating") && !document.body.dataset.popup) {
@@ -77,7 +81,7 @@ async function mdlOpen(path) {
 async function _mdlCloseImpl() {
   // Invalidate queued requestAnimationFrame batches before clearing panes.
   // Otherwise a closed model can have rows appended back into the UI.
-  for (const id of ["#mdlTensorList", "#mdlMetaList"]) {
+  for (const id of ["#mdlTensorList", "#mdlLayerList", "#mdlMetaList"]) {
     const box = $(id);
     if (box) box._mdlRenderToken = (box._mdlRenderToken || 0) + 1;
   }
@@ -102,6 +106,12 @@ function mdlResetView() {
   $("#mdlTypes").innerHTML = "";
   $("#mdlTensorList").innerHTML = "";
   $("#mdlTensorCount").textContent = "";
+  const layerList = $("#mdlLayerList");
+  if (layerList) layerList.innerHTML = "";
+  const layerCount = $("#mdlLayerCount");
+  if (layerCount) layerCount.textContent = "";
+  const layerFilter = $("#mdlLayerFilter");
+  if (layerFilter) layerFilter.value = "";
   $("#mdlMetaList").innerHTML = "";
   $("#mdlSecurityList").innerHTML = `<div class="panehint">打开模型文件后显示安全审计结果</div>`;
   $("#mdlGlobals").innerHTML = "";
@@ -155,6 +165,7 @@ function mdlRenderAll(d) {
     : `<div class="panehint">无张量类型信息</div>`;
 
   mdlRenderTensors();
+  mdlRenderLayers();
   mdlRenderMeta();
   mdlRenderSecurity(d);
 }
@@ -202,6 +213,70 @@ function mdlRenderTensors() {
     `<div class="panehint">${list.length ? "没有匹配的张量" : "该格式没有解析出张量列表"}</div>`);
   $("#mdlTensorCount").textContent =
     `共 ${list.length} · 匹配 ${match.length}` + (match.length > shown.length ? ` · 仅显示前 ${shown.length}` : "");
+}
+
+function mdlLayerLabel(layer, idx) {
+  const name = layer.name || `layer_${idx + 1}`;
+  const op = layer.op_type || layer.type || layer.op || layer.dtype || "";
+  const ins = layer.inputs || layer.bottoms || layer.bottom || [];
+  const outs = layer.outputs || layer.tops || layer.top || [];
+  const io = (ins.length || outs.length) ? `${ins.length}→${outs.length}` : (layer.blobs != null ? `${layer.blobs} blob` : "");
+  return { name: String(name), op: String(op), io, ins, outs };
+}
+
+function mdlRenderLayers() {
+  const box = $("#mdlLayerList");
+  if (!box) return;
+  const list = (MDL.data && MDL.data.layers) || [];
+  const q = (($("#mdlLayerFilter") && $("#mdlLayerFilter").value) || "").trim().toLowerCase();
+  const indexed = list.map((item, idx) => ({ item, idx }));
+  const match = q ? indexed.filter(({ item, idx }) => {
+    const info = mdlLayerLabel(item, idx);
+    const hay = `${info.name} ${info.op} ${info.ins.join(" ")} ${info.outs.join(" ")}`.toLowerCase();
+    return hay.includes(q);
+  }) : indexed;
+  const shown = match.slice(0, 3000);
+  mdlRenderRows("#mdlLayerList", shown,
+    ({ item, idx }) => {
+      const info = mdlLayerLabel(item, idx);
+      return `<div class="mdlrow" data-layer-idx="${idx}" title="${esc(info.name)} · ${esc(info.op)}">
+        <span class="mn">#${idx + 1} ${esc(info.name)}</span>
+        <span class="mt">${esc(info.op)}</span>
+        <span class="mo">${esc(info.io)}</span>
+      </div>`;
+    },
+    `<div class="panehint">${list.length ? "没有匹配的算子层" : "该格式没有解析出算子/网络层级（常见于 Paddle / Caffe / TFLite / ncnn / ONNX）"}</div>`);
+  const cnt = $("#mdlLayerCount");
+  if (cnt) {
+    const total = (MDL.data && MDL.data.counts && MDL.data.counts.layers) || list.length;
+    const truncNote = total > list.length ? `（总计 ${total}，仅返回前 ${list.length}）` : "";
+    cnt.textContent = `已解析 ${list.length} · 匹配 ${match.length}${truncNote}`
+      + (match.length > shown.length ? ` · 仅显示前 ${shown.length}` : "");
+  }
+}
+
+function mdlSelectLayer(idx) {
+  const list = (MDL.data && MDL.data.layers) || [];
+  const layer = list[idx];
+  if (!layer) return;
+  $$("#mdlLayerList .mdlrow").forEach((r) => r.classList.toggle("active", Number(r.dataset.layerIdx) === idx));
+  const info = mdlLayerLabel(layer, idx);
+  const rows = [
+    ["序号", `#${idx + 1}`],
+    ["名称", info.name],
+    ["算子 / 类型", info.op || "-"],
+  ];
+  if (layer.subgraph != null) rows.push(["子图", String(layer.subgraph)]);
+  if (info.ins.length) rows.push(["输入 / Bottom", info.ins.join(", ")]);
+  if (info.outs.length) rows.push(["输出 / Top", info.outs.join(", ")]);
+  if (layer.blobs != null) rows.push(["权重 Blob 数", String(layer.blobs)]);
+  if (layer.blob_bytes != null) rows.push(["Blob 体积", fmtSize(layer.blob_bytes)]);
+  if (layer.shape != null) rows.push(["形状", Array.isArray(layer.shape) ? `[${layer.shape.join(" × ")}]` : String(layer.shape)]);
+  if (layer.params_text) rows.push(["参数", String(layer.params_text)]);
+  if (layer.attrs && typeof layer.attrs === "object" && Object.keys(layer.attrs).length) {
+    rows.push(["属性", JSON.stringify(layer.attrs).slice(0, 600)]);
+  }
+  mdlShowDetail(`层级：${info.name}`, rows, layer.offset > 0 ? layer.offset : null);
 }
 
 function mdlRenderMeta() {
@@ -359,6 +434,15 @@ function mdlReportText(d) {
       lines.push(`${t.name}\t${t.dtype}\t[${(t.shape || []).join(",")}]\toffset=${hx(t.offset)}\tbytes=${t.bytes}`);
     }
     if (ts.length > 5000) lines.push(`… 其余 ${ts.length - 5000} 个省略`);
+  }
+  const ls = d.layers || [];
+  if (ls.length) {
+    lines.push("", `[算子 / 网络层级] (${ls.length})`);
+    for (let i = 0; i < Math.min(ls.length, 3000); i++) {
+      const info = mdlLayerLabel(ls[i], i);
+      lines.push(`#${i + 1}\t${info.name}\t${info.op}\tin=[${info.ins.join(",")}]\tout=[${info.outs.join(",")}]`);
+    }
+    if (ls.length > 3000) lines.push(`… 其余 ${ls.length - 3000} 层省略`);
   }
   const fs = d.findings || [];
   if (fs.length) {
@@ -709,12 +793,21 @@ function wireModel() {
   });
 
   $("#mdlTensorFilter").addEventListener("input", debounce(mdlRenderTensors));
+  const layerFilterEl = $("#mdlLayerFilter");
+  if (layerFilterEl) layerFilterEl.addEventListener("input", debounce(mdlRenderLayers));
   $("#mdlMetaFilter").addEventListener("input", debounce(mdlRenderMeta));
 
   $("#mdlTensorList").addEventListener("click", (e) => {
     const row = e.target.closest("[data-tensor]"); if (!row) return;
     mdlSelectTensor(row.dataset.tensor);
   });
+  const layerListEl = $("#mdlLayerList");
+  if (layerListEl) {
+    layerListEl.addEventListener("click", (e) => {
+      const row = e.target.closest("[data-layer-idx]"); if (!row) return;
+      mdlSelectLayer(Number(row.dataset.layerIdx));
+    });
+  }
   $("#mdlGlobals").addEventListener("click", (e) => {
     const row = e.target.closest("[data-global]"); if (!row) return;
     mdlSelectGlobal(row.dataset.global, Number(row.dataset.pos) || 0);
