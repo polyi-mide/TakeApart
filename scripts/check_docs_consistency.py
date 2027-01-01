@@ -7,8 +7,8 @@ import unicodedata
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKS = {
-    "README.md": ("docs/security.md", "docs/troubleshooting.md", "RKFW", "UBIFS", "CMSIS-SVD", "Commons Clause"),
-    "README.en.md": ("docs/security.md", "docs/troubleshooting.md", "RKFW", "UBIFS", "CMSIS-SVD", "Commons Clause"),
+    "README.md": ("docs/security.md", "docs/troubleshooting.md", "RKFW", "UBIFS", "CMSIS-SVD", "MIT"),
+    "README.en.md": ("docs/security.md", "docs/troubleshooting.md", "RKFW", "UBIFS", "CMSIS-SVD", "MIT"),
 }
 
 _LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)")
