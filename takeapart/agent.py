@@ -38,7 +38,7 @@ from . import reverse_core
 from . import cfg_core
 from . import reverse_skills
 from . import native_core
-from . import secretstore
+from . import secretstore, popup_tasks
 from .safe_text import (safe_text as _bounded_safe_text,
                         safe_int as _safe_int_value,
                         safe_float as _safe_float_value)
@@ -1668,6 +1668,7 @@ class AgentManager:
         self.msgs = []
         self.seq = 0
         self.running = False
+        self._popup_task = None
         self.steps = 0
         self.abort = threading.Event()
         self.pending = None
@@ -1915,17 +1916,29 @@ class AgentManager:
             }
 
     # ---------------- session control ----------------
-    def chat(self, text, selection=None):
+    def chat(self, text, selection=None, *, popup_task=None):
         text = (text or "").strip()
         if not text:
             raise RuntimeError("消息为空")
         with self.lock:
             if self.running:
                 raise RuntimeError("助手正在执行，请先停止或等待完成")
+            if not popup_tasks.claim(popup_task):
+                raise RuntimeError("小窗任务已取消、过期或重复启动")
             self.running = True
+            self._popup_task = popup_task
             self.steps = 0
             self.abort.clear()
-        selection = selection or {}
+        try:
+            return self._start_chat(text, selection or {})
+        except Exception:
+            with self.lock:
+                self.running = False
+                popup_tasks.release(self._popup_task)
+                self._popup_task = None
+            raise
+
+    def _start_chat(self, text, selection):
         self.set_firmware_context(selection.get("fw_path", ""), selection.get("fw_dir", ""))
         ctx = self._context_text(selection)
         visible = text
@@ -1944,9 +1957,11 @@ class AgentManager:
         t.start()
         return {"started": True}
 
-    def stop(self):
-        self.abort.set()
+    def stop(self, *, popup_task=None):
         with self.lock:
+            if popup_task is not None and (not self.running or popup_task != self._popup_task):
+                return {"stopping": False}
+            self.abort.set()
             item = self.pending
         if item:
             item["approved"] = False
@@ -2108,8 +2123,8 @@ class AgentManager:
 
     # ---------------- agent loop ----------------
     def _run(self):
-        cfg = self.load_config()
         try:
+            cfg = self.load_config()
             max_steps = _config_int(cfg.get("max_steps"), 16, 1, 40)
             for step in range(max_steps):
                 if self.abort.is_set():
@@ -2144,6 +2159,8 @@ class AgentManager:
         finally:
             with self.lock:
                 self.running = False
+                popup_tasks.release(self._popup_task)
+                self._popup_task = None
                 self.steps = 0
                 self.pending = None
 

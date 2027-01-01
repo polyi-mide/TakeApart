@@ -46,7 +46,7 @@ from . import lifecycle, probe, chipdb
 from . import serial_probe
 from . import modelfmt
 from . import pipeline
-from . import session_auth
+from . import session_auth, popup_tasks
 from . import svd_dtb
 from . import reverse_core
 from . import cfg_core
@@ -174,13 +174,15 @@ def _heavy_gate(gate, detail):
     return decorate
 
 
-def _model_runner_begin():
+def _model_runner_begin(popup_task=None):
     """Reserve a cancellation slot before model-run validation or spawn."""
     cancel = threading.Event()
     done = threading.Event()
     token = object()
     with _MODEL_RUN_STATE_LOCK:
-        _MODEL_RUN_STATE.update(token=token, cancel=cancel, proc=None, done=done)
+        if not popup_tasks.claim(popup_task):
+            raise HTTPException(status_code=409, detail="小窗任务已取消、过期或重复启动")
+        _MODEL_RUN_STATE.update(popup_task=popup_task, token=token, cancel=cancel, proc=None, done=done)
     return token, cancel, done
 
 
@@ -205,14 +207,17 @@ def _model_runner_finish(token):
         if _MODEL_RUN_STATE.get("token") is not token:
             return
         done = _MODEL_RUN_STATE.get("done")
-        _MODEL_RUN_STATE.update(token=None, cancel=None, proc=None, done=None)
+        popup_tasks.release(_MODEL_RUN_STATE.get("popup_task"))
+        _MODEL_RUN_STATE.update(popup_task=None, token=None, cancel=None, proc=None, done=None)
     if done is not None:
         done.set()
 
 
-def _model_runner_stop(wait=_MODEL_RUN_STOP_WAIT):
+def _model_runner_stop(wait=_MODEL_RUN_STOP_WAIT, *, popup_task=None):
     """Cancel only the currently registered TakeApart model runner."""
     with _MODEL_RUN_STATE_LOCK:
+        if popup_task is not None and popup_task != _MODEL_RUN_STATE.get("popup_task"):
+            return {"stopped": False, "active": False, "alive": False}
         cancel = _MODEL_RUN_STATE.get("cancel")
         proc = _MODEL_RUN_STATE.get("proc")
         done = _MODEL_RUN_STATE.get("done")
@@ -865,7 +870,15 @@ class ModelTestCfgReq(BaseModel):
     timeout: int = 120
 
 
-class ModelRunReq(BaseModel):
+class PopupTaskRequest(BaseModel):
+    popup_task: Optional[str] = Field(None, min_length=36, max_length=36)
+
+
+class PopupStopReq(BaseModel):
+    popup_task: str = Field(..., min_length=36, max_length=36)
+
+
+class ModelRunReq(PopupTaskRequest):
     path: str
     prompt: str = ""
     input: str = ""
@@ -1264,7 +1277,17 @@ async def lifespan(app):
                 pass
 
     threading.Thread(target=_autostart_mcp, name="mcp-autostart", daemon=True).start()
-    yield
+    async def reap_popups():
+        while True:
+            await asyncio.sleep(5)
+            await asyncio.to_thread(_expire_popup_tasks)
+
+    reaper = asyncio.create_task(reap_popups())
+    try:
+        yield
+    finally:
+        reaper.cancel()
+        await asyncio.gather(reaper, return_exceptions=True)
     # 不阻塞事件循环，且整体有 9 秒上限；即使这里没跑完，退出时 Job Object 也会兜底
     await asyncio.to_thread(shutdown_all)
 
@@ -2491,11 +2514,13 @@ def model_testcfg(req: ModelTestCfgReq):
 def model_run(req: ModelRunReq):
     if not _MODEL_RUN_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="已有模型试跑任务正在运行，请稍候")
-    token, cancel, _ = _model_runner_begin()
     try:
-        return _model_run_impl(req, token=token, cancel=cancel)
+        token, cancel, _ = _model_runner_begin(req.popup_task)
+        try:
+            return _model_run_impl(req, token=token, cancel=cancel)
+        finally:
+            _model_runner_finish(token)
     finally:
-        _model_runner_finish(token)
         _MODEL_RUN_LOCK.release()
 
 
@@ -4185,7 +4210,7 @@ def mcp_call(req: McpCallReq):
 
 # ----------------------------- agent -----------------------------
 
-class AgentChatReq(BaseModel):
+class AgentChatReq(PopupTaskRequest):
     text: str
     addr: str = ""
     func: str = ""
@@ -4365,7 +4390,7 @@ def agent_chat(req: AgentChatReq):
             "ws": req.ws, "hw_comp": req.hw_comp, "hw_net": req.hw_net,
             "hw_view": req.hw_view, "fw_path": req.fw_path, "fw_dir": req.fw_dir,
             "scope": req.scope,
-        })
+        }, popup_task=req.popup_task)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -4388,6 +4413,33 @@ def agent_approve(req: AgentApproveReq):
         return agent.approve(req.id, req.approve)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/ui/popup-reserve")
+def popup_reserve():
+    try:
+        return {"popup_task": popup_tasks.reserve()}
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+
+@app.post("/api/ui/popup-heartbeat")
+def popup_heartbeat(req: PopupStopReq):
+    return {"active": popup_tasks.renew(req.popup_task)}
+
+
+def _expire_popup_tasks():
+    for task in popup_tasks.expire():
+        agent.stop(popup_task=task)
+        _model_runner_stop(wait=0, popup_task=task)
+
+
+@app.post("/api/ui/popup-stop")
+def popup_stop(req: PopupStopReq):
+    # Never fall back to a global stop or evict shared analysis caches.
+    task = req.popup_task
+    popup_tasks.release(task)
+    return {**agent.stop(popup_task=task), **_model_runner_stop(popup_task=task)}
 
 
 @app.post("/api/agent/stop")

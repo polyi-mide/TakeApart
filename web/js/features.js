@@ -1035,7 +1035,7 @@
     if (POPUP_MODE === "agent" || POPUP_MODE === "model") {
       document.body.dataset.popup = POPUP_MODE;
       document.title = POPUP_MODE === "agent" ? "TakeApart · 分析助手小窗" : "TakeApart · 模型分析小窗";
-      if (POPUP_MODE === "agent" && window.__taPopupAgentOwnsTask) {
+      if (POPUP_MODE === "agent") {
         const head = $("#wsAgent .aghead");
         if (head) {
           const bar = document.createElement("div");
@@ -1096,24 +1096,10 @@
         clearInterval(browserPopupWatch);
         browserPopupWatch = 0;
       }
-      // A browser popup can disappear without going through the in-page
-      // close button.  Use a keepalive request so a running assistant or
-      // model runner is stopped before its window is gone.  The backend
-      // model-close route also performs its own ownership-checked stop.
-      if (POPUP_MODE === "agent") {
-        try {
-          fetch("/api/agent/stop", {
-            method: "POST", keepalive: true,
-            headers: API_TOKEN ? { "X-TakeApart-Token": API_TOKEN } : {},
-          }).catch(() => {});
-        } catch (_) { /* pagehide cleanup is best effort */ }
-      } else if (POPUP_MODE === "model") {
-        try {
-          fetch("/api/model/close", {
-            method: "POST", keepalive: true,
-            headers: API_TOKEN ? { "X-TakeApart-Token": API_TOKEN } : {},
-          }).catch(() => {});
-        } catch (_) { /* pagehide cleanup is best effort */ }
+      if (POPUP_MODE) {
+        // Invalidate a queued runner still waiting for its settings to save.
+        if (typeof MDL !== "undefined") MDL.requestSeq++;
+        void stopPopupTasks();
       }
     });
 

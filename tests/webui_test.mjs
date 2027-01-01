@@ -87,6 +87,8 @@ const edge = spawn(EDGE, [
 ], { stdio: "ignore" });
 
 let ws, msgId = 0;
+let observingPopups = false;
+const unexpectedStops = [];
 const pending = new Map();
 const errors = [];
 
@@ -150,6 +152,11 @@ async function main() {
       const { resolve, reject } = pending.get(msg.id);
       pending.delete(msg.id);
       msg.error ? reject(new Error(msg.error.message)) : resolve(msg.result);
+    } else if (observingPopups && msg.method === "Network.requestWillBeSent") {
+      const route = new globalThis.URL(msg.params.request.url).pathname;
+      if (["/api/agent/stop", "/api/model/stop", "/api/model/close", "/api/ui/popup-stop"].includes(route)) {
+        unexpectedStops.push(route);
+      }
     } else if (msg.method === "Runtime.exceptionThrown") {
       errors.push("exception: " + (msg.params?.exceptionDetails?.text || "?"));
     } else if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
@@ -176,6 +183,17 @@ async function main() {
   const cleanHeaders = { "X-TakeApart-Token": TOKEN };
   await fetch(`http://127.0.0.1:${PORT_SRV}/api/static/close`, { method: "POST", headers: cleanHeaders }).catch(() => {});
   await fetch(`http://127.0.0.1:${PORT_SRV}/api/debug/stop`, { method: "POST", headers: cleanHeaders }).catch(() => {});
+  observingPopups = true;
+  for (const mode of ["agent", "model"]) {
+    await send("Page.navigate", { url: URL + "&popup=" + mode });
+    await waitFor(`document.body?.dataset.popup === "${mode}" && document.readyState === "complete"`, 15000, mode + " popup boot");
+    if (mode === "agent") await waitFor("!!document.querySelector('#popupSyncBar')", 5000, "agent sync bar");
+    await send("Page.navigate", { url: "about:blank" });
+    await waitFor('location.href === "about:blank"', 5000, "popup unloaded");
+  }
+  observingPopups = false;
+  if (unexpectedStops.length) throw Error("Observer stopped shared tasks: " + unexpectedStops.join(", "));
+  console.log("[1a] agent and model observer windows closed without shared cleanup");
   await send("Page.navigate", { url: URL });
   await sleep(1500);
   await waitFor(`document.querySelector('#filePath') !== null`, 20000, "index loaded");

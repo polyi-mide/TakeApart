@@ -207,6 +207,83 @@ function debounce(fn, ms = 140) {
   };
 }
 
+// Each launch has its own ID. A delayed close cannot stop a newer task.
+const popupKind = (new URLSearchParams(location.search).get("popup") || "").toLowerCase();
+const popupTasks = new Map();
+let popupGeneration = 0;
+
+function forgetPopupTask(id) {
+  clearInterval(popupTasks.get(id)?.timer);
+  popupTasks.delete(id);
+}
+
+async function launchTask(path, opts) {
+  if (!popupKind) return api(path, opts);
+  const generation = popupGeneration;
+  const { popup_task: id } = await api("/api/ui/popup-reserve", { method: "POST" });
+  if (!id || generation !== popupGeneration) {
+    if (id) void cancelPopupTask(id);
+    throw Error("小窗任务已取消");
+  }
+  const task = { chat: path === "/api/agent/chat", running: false, renewing: false };
+  popupTasks.set(id, task);
+  task.timer = setInterval(async () => {
+    if (task.renewing) return;
+    task.renewing = true;
+    try {
+      const r = await api("/api/ui/popup-heartbeat", {
+        method: "POST", body: { popup_task: id }, signal: AbortSignal.timeout(10000),
+      });
+      if (!r.active) forgetPopupTask(id);
+    } catch (_) { /* a transient failure can recover on the next tick */ }
+    finally { task.renewing = false; }
+  }, 15000);
+  try {
+    const result = await api(path, { ...opts, body: { ...opts.body, popup_task: id } });
+    // Chat returns on admission. Model runs return on completion.
+    if (task.chat) task.running = true;
+    return result;
+  } catch (error) {
+    // The server may have accepted the request before the response was lost.
+    if (popupTasks.has(id)) void cancelPopupTask(id);
+    throw error;
+  } finally {
+    if (!task.running) forgetPopupTask(id);
+  }
+}
+
+async function cancelPopupTask(id) {
+  const headers = { "Content-Type": "application/json" };
+  if (API_TOKEN) headers["X-TakeApart-Token"] = API_TOKEN;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await fetch("/api/ui/popup-stop", {
+        method: "POST", headers, keepalive: true, body: JSON.stringify({ popup_task: id }),
+        signal: AbortSignal.timeout(3000),
+      });
+      if (response.ok) return true;
+    } catch (_) { /* closing a page can interrupt the response */ }
+    if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 200 * (attempt + 1)));
+  }
+  // No further heartbeats. The server will expire this task even after a crash.
+  return false;
+}
+
+async function stopPopupTasks(chatOnly = false) {
+  if (!chatOnly) popupGeneration++;
+  const requests = [];
+  for (const [id, task] of popupTasks) {
+    if (chatOnly && !task.chat) continue;
+    forgetPopupTask(id);
+    requests.push(cancelPopupTask(id));
+  }
+  return (await Promise.all(requests)).every(Boolean);
+}
+
+function ownsPopupChat() {
+  return [...popupTasks.values()].some(task => task.chat && task.running);
+}
+
 async function api(path, opts = {}) {
   const init = { method: opts.method || "GET", headers: {} };
   if (API_TOKEN) init.headers["X-TakeApart-Token"] = API_TOKEN;
@@ -5844,7 +5921,7 @@ function applyAgentState(st) {
   renderAgentTools(st.tools);
   renderAgentThinking(st);
   $("#btnAgSend").disabled = S.agent.running;
-  $("#btnAgStop").classList.toggle("hidden", !S.agent.running);
+  $("#btnAgStop").classList.toggle("hidden", !S.agent.running || (popupKind && !ownsPopupChat()));
   const quickBtn = $("#btnAgQuick");
   const hasAgentTarget = !!(st.has_static || st.has_hardware || st.has_model || st.has_firmware);
   quickBtn.disabled = !hasAgentTarget || S.agent.running || S.agent.quickBusy;
@@ -5862,7 +5939,10 @@ async function agentPoll() {
   if (S.agent.polling) return;
   S.agent.polling = true;
   try {
+    // An older idle response cannot release a chat admitted during this poll.
+    const running = [...popupTasks].filter(([, task]) => task.running);
     const st = await api(`/api/agent/state?since=${S.agent.since || 0}`);
+    if (!st.running) for (const [id] of running) forgetPopupTask(id);
     applyAgentState(st);
   } catch (e) {
     /* polling must stay silent */
@@ -5892,7 +5972,6 @@ async function agSendText(text) {
     agentOpenSettings();
     return;
   }
-  if (document.body?.dataset?.popup === "agent") window.__taPopupAgentOwnsTask = true;
   try {
     const ctxPayload = window.taBuildChatContext ? window.taBuildChatContext() : {
       addr: S.curEA ? hx(S.curEA) : "",
@@ -5906,7 +5985,7 @@ async function agSendText(text) {
       fw_dir: S.fwLastDir || "",
       scope: $("#agScope")?.value || "current_target",
     };
-    await api("/api/agent/chat", {
+    await launchTask("/api/agent/chat", {
       method: "POST",
       body: Object.assign({ text }, ctxPayload),
     });
@@ -5931,7 +6010,12 @@ function agSend() {
 
 async function agStop() {
   try {
-    await api("/api/agent/stop", { method: "POST" });
+    if (popupKind) {
+      if (!ownsPopupChat()) return;
+      if (!await stopPopupTasks(true)) throw Error("停止请求未确认，已停止续期，后台将自动取消任务");
+    } else {
+      await api("/api/agent/stop", { method: "POST" });
+    }
     toast("已请求停止", "", 2200);
     await agentPoll();
   } catch (e) { toast(e.message, "error"); }
@@ -5969,7 +6053,6 @@ async function agQuickOverview() {
   S.agent.quickBusy = true;
   btn.disabled = true;
   btn.textContent = "剖析中…";
-  if (document.body?.dataset?.popup === "agent") window.__taPopupAgentOwnsTask = true;
   try {
     const r = await api("/api/agent/quick", {
       method: "POST", body: {

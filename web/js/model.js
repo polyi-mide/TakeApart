@@ -29,10 +29,7 @@ function mdlParseOff(s) {
 async function mdlOpen(path) {
   path = String(path || "").trim().replace(/^"|"$/g, "");
   if (!path) { toast("请输入模型文件路径", "error"); return; }
-  // The page boot sequence calls mdlClose() to release any server-side model
-  // left by a previous session.  A user can click Open before that request
-  // finishes, so serialize the first open behind the cleanup instead of
-  // allowing the late close response to clear the newly loaded model.
+  // Serialize opens behind any in-flight close.
   if (MDL.closePromise) await MDL.closePromise;
   if (MDL.busy) { toast("上一个文件还在分析中", "error", 2400); return; }
   const requestSeq = ++MDL.requestSeq;
@@ -88,14 +85,16 @@ async function _mdlCloseImpl() {
   MDL.path = "";
   MDL.data = null;
   MDL.stringsLoaded = false;
-  // Stop a local one-shot runner before clearing the backend. The runner route
-  // holds the model heavy gate for its whole lifetime, so calling close first
-  // would return 429 and leave a long-running process alive after the window
-  // disappeared.
-  try { await api("/api/model/stop", { method: "POST" }); } catch (e) { /* best effort */ }
-  // Always clear the backend too. A page refresh can leave a model context in
-  // the server while the new page has no local MDL.path to report.
-  try { await api("/api/model/close", { method: "POST" }); } catch (e) { /* best effort */ }
+  if (popupKind) {
+    await stopPopupTasks();
+  } else {
+    try { await api("/api/model/stop", { method: "POST" }); } catch (e) { /* best effort */ }
+    try { await api("/api/model/close", { method: "POST" }); } catch (e) { /* best effort */ }
+  }
+  mdlResetView();
+}
+
+function mdlResetView() {
   $("#mdlPath").value = "";
   mdlChip("未打开", "gray");
   $("#mdlInfo").textContent = "";
@@ -646,7 +645,7 @@ async function mdlRun() {
     // The configuration request can be slow. Do not launch a runner for a
     // model that was closed or replaced while the settings were being saved.
     if (requestSeq !== MDL.requestSeq || MDL.path !== path) return;
-    const r = await api("/api/model/run", { method: "POST", body: {
+    const r = await launchTask("/api/model/run", { method: "POST", body: {
       path,
       prompt: $("#mdlRunPrompt").value,
       input: $("#mdlRunInput").value.trim(),
@@ -735,7 +734,8 @@ function wireModel() {
     mdlShowDetail("字符串", [["偏移", hx(off)], ["编码", row.dataset.enc], ["内容", text]], off);
   });
 
-  mdlClose();
+  // Initializing a document must never close another window’s model.
+  mdlResetView();
 }
 
 window.mdlOpen = mdlOpen;

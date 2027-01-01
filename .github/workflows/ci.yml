@@ -81,6 +81,9 @@ jobs:
           python tests/smoke_serial_probe.py
           node tests/smoke_ide_shortcuts.cjs
           node tests/smoke_popup_ui.cjs
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_popup_tasks.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node tests/smoke_panels_ui.cjs
           node tests/smoke_model_ui.cjs
           node tests/smoke_static_open_ui.cjs
@@ -219,7 +222,7 @@ jobs:
           python tests/smoke_runtime_fixes.py
           python tests/smoke_debug.py
 
-      - name: API and assistant end-to-end smoke
+      - name: API, assistant and full WebUI integration (GDB and model)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -248,6 +251,10 @@ jobs:
             & "$PWD\vendor\python\python.exe" tests/smoke_agent.py
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $env:TAKEAPART_PORT = "8721"
+            foreach ($suite in @("webui_test.mjs", "webui_model_test.mjs")) {
+              node "tests/$suite"
+              if ($LASTEXITCODE) { throw "$suite failed with exit code $LASTEXITCODE" }
+            }
             $env:TAKEAPART_PRESSURE_ROUNDS = "3"
             $env:TAKEAPART_PRESSURE_WORKERS = "3"
             $env:TAKEAPART_PRESSURE_REQUESTS = "10"

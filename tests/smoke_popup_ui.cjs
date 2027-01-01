@@ -7,14 +7,119 @@ const vm = require("node:vm");
 const root = path.resolve(__dirname, "..");
 const source = fs.readFileSync(path.join(root, "web", "js", "features.js"), "utf8");
 const appSource = fs.readFileSync(path.join(root, "web", "js", "app.js"), "utf8");
-assert.match(source, /POPUP_MODE === "agent" && window\.__taPopupAgentOwnsTask[\s\S]*\/api\/agent\/stop[\s\S]*keepalive:\s*true/,
-  "closing an agent popup must stop only a task owned by that popup");
-assert.match(appSource, /async function agSendText[\s\S]*__taPopupAgentOwnsTask = true/,
-  "agent popup chat must register task ownership before sending");
-assert.match(appSource, /async function agQuickOverview[\s\S]*__taPopupAgentOwnsTask = true/,
-  "agent popup quick analysis must register task ownership before sending");
-assert.match(source, /POPUP_MODE === "model"[\s\S]*\/api\/model\/close[\s\S]*keepalive:\s*true/,
-  "closing a model popup must best-effort clear the backend model context");
+// Execute the real initialization and pagehide handlers, including the branch
+// conditions. Matching text across two unrelated handlers masked a regression.
+async function exercisePopup(mode) {
+  const calls = [], events = {}, init = [];
+  let resolveRun;
+  const ctx = {
+    AbortSignal, setTimeout: fn => fn(),
+    location: { search: "?popup=" + mode }, URLSearchParams,
+    crypto: require("node:crypto"), POPUP_MODE: mode, POPUP_INIT_PATH: "",
+    API_TOKEN: "test", browserPopupWatch: 0,
+    document: { body: { dataset: {} }, createElement: () => ({}) },
+    window: { addEventListener: (event, handler) => { events[event] = handler; } },
+    $: id => id === "#wsAgent .aghead" ? { after: bar => init.push(bar.id) } : null,
+    agentPoll: () => init.push("poll"), agMcpRefresh: () => init.push("mcp"),
+    setInterval: (fn, ms) => { if (ms === 15000) ctx.heartbeat = fn; return 1; }, clearInterval() {},
+    fetch: async (path, opts) => { calls.push([path, JSON.parse(opts.body).popup_task, opts.keepalive]); return { ok: true }; },
+    api: async (path, opts) => {
+      if (path.startsWith("/api/ui/sync")) return;
+      if (path === "/api/ui/popup-reserve") return { popup_task: ctx.crypto.randomUUID() };
+      calls.push([path, opts.body.popup_task]);
+      if (opts.body.reject) throw Error("busy");
+      if (path === "/api/model/run") return new Promise(resolve => { resolveRun = resolve; });
+      return { started: true };
+    },
+  };
+  const helpers = appSource.slice(appSource.indexOf("const popupKind ="), appSource.indexOf("async function api("));
+  const setup = source.slice(source.indexOf("  function initFeatures()"), source.indexOf("    const btnAgentDock"));
+  vm.runInNewContext(helpers + setup + "} initFeatures();", ctx);
+  if (mode === "agent") assert.deepEqual(init, ["popupSyncBar", "poll", "mcp"]);
+  events.pagehide();
+  assert.deepEqual(calls, [], "observer must not stop anything");
+  const route = mode === "agent" ? "/api/agent/chat" : "/api/model/run";
+  await assert.rejects(ctx.launchTask(route, { body: { reject: true } }), /busy/);
+  events.pagehide();
+  assert.deepEqual(calls.splice(1), [["/api/ui/popup-stop", calls[0][1], true]]);
+  vm.runInNewContext(appSource.slice(appSource.indexOf("async function agStop()"), appSource.indexOf("async function agReset()")), ctx);
+  await ctx.agStop();
+  assert.equal(calls.length, 1, "observer or rejected task stopped another task");
+  // Exercise actual send/run entry points. Bypassing launchTask must fail here.
+  const model = fs.readFileSync(path.join(root, "web", "js", "model.js"), "utf8");
+  const node = { value: "", dataset: {}, focus() {}, setAttribute() {}, removeAttribute() {} };
+  Object.assign(ctx, {
+    S: { agent: {}, hw: {} }, MDL: { path: "sample.gguf", requestSeq: 1 }, MDL_RUN: {},
+    mdlSaveRunCfg: async () => {}, mdlRunHintRefresh() {}, $: () => node,
+    toast(message, level) { if (level === "error") throw Error(message); },
+  });
+  vm.runInNewContext(appSource.slice(appSource.indexOf("async function agSendText("), appSource.indexOf("function agSend()")) +
+    model.slice(model.indexOf("async function mdlRun()"), model.indexOf("function mdlShowTab(")), ctx);
+  const running = mode === "agent" ? ctx.agSendText("hello") : ctx.mdlRun();
+  if (mode === "agent") await running;
+  else await new Promise(setImmediate);
+  assert.equal(calls[1][0], route);
+  assert.ok(calls[1][1] && calls[0][1] !== calls[1][1]);
+  events.pagehide();
+  events.pagehide();
+  assert.deepEqual(calls.slice(2), [["/api/ui/popup-stop", calls[1][1], true]]);
+  if (resolveRun) resolveRun({ code: 0 });
+  await running;
+  const next = mode === "agent" ? ctx.agSendText("again") : ctx.mdlRun();
+  if (mode === "agent") {
+    await next;
+    ctx.api = async () => ({ running: false });
+    ctx.applyAgentState = () => {};
+    vm.runInNewContext(appSource.slice(appSource.indexOf("async function agentPoll()"), appSource.indexOf("async function agentLoadConfig()")), ctx);
+    await ctx.agentPoll();
+  } else {
+    await new Promise(setImmediate);
+    resolveRun({ code: 0 });
+    await next;
+  }
+  events.pagehide();
+  assert.equal(calls.length, 4, "finished task retained ownership");
+
+  let deliver;
+  ctx.api = () => new Promise(resolve => { deliver = resolve; });
+  const delayed = ctx.launchTask(route, { body: {} });
+  events.pagehide();
+  deliver({ popup_task: "late" });
+  await assert.rejects(delayed, /取消/);
+  assert.deepEqual(calls.at(-1), ["/api/ui/popup-stop", "late", true]);
+
+  let attempts = 0, renewals = 0;
+  ctx.fetch = async (url, opts) => {
+    assert.equal(url, "/api/ui/popup-stop");
+    assert.equal(JSON.parse(opts.body).popup_task, "owned");
+    if (++attempts === 1) throw Error("disconnected");
+    return { ok: attempts === 3 };
+  };
+  ctx.api = async (url, opts) => {
+    if (url === "/api/ui/popup-heartbeat") {
+      assert.equal(opts.body.popup_task, "owned");
+      renewals++;
+      return { active: true };
+    }
+    if (url === "/api/ui/popup-reserve") return { popup_task: "owned" };
+    if (url === "/api/agent/chat") return { started: true };
+    throw Error("unexpected global call: " + url);
+  };
+  ctx.agentPoll = () => {};
+  await ctx.launchTask("/api/agent/chat", { body: {} });
+  await ctx.heartbeat();
+  assert.equal(renewals, 1);
+  await ctx.agStop();
+  assert.equal(attempts, 3);
+  await ctx.agStop();
+  assert.equal(attempts, 3, "manual stop repeated after release");
+  ctx.fetch = async () => { attempts++; throw Error("offline"); };
+  await ctx.launchTask("/api/agent/chat", { body: {} });
+  assert.equal(await ctx.stopPopupTasks(), false);
+  assert.equal(attempts, 6, "offline retries must be bounded");
+  assert.equal(ctx.ownsPopupChat(), false);
+}
+
 const start = source.indexOf("  const browserPopups =");
 const end = source.indexOf("  async function sendMainCommand", start);
 assert.ok(start >= 0 && end > start, "popup lifecycle section missing");
@@ -53,7 +158,10 @@ vm.runInContext(
   context,
 );
 
+const deadline = setTimeout(() => { throw Error("popup test stalled"); }, 10000);
 (async () => {
+  await exercisePopup("agent");
+  await exercisePopup("model");
   await context.__popup.openPopupWindow("agent");
   assert.equal(opened.length, 1);
   await context.__popup.openPopupWindow("agent");
@@ -65,4 +173,4 @@ vm.runInContext(
   await context.__popup.openPopupWindow("agent");
   assert.equal(opened.length, 2, "a closed popup must be recreated");
   console.log("POPUP UI SMOKE: PASS");
-})().catch((error) => { console.error(error); process.exitCode = 1; });
+})().catch((error) => { console.error(error); process.exitCode = 1; }).finally(() => clearTimeout(deadline));
