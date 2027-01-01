@@ -16,6 +16,7 @@ BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
 
 from takeapart import hwaudit
+from takeapart import cross as cross_engine
 from takeapart.hardware import HardwareEngine, analyze_debug, build_sch_netlist
 
 HW = HardwareEngine(str(BASE / "data"))
@@ -528,6 +529,12 @@ with tempfile.TemporaryDirectory() as td:
     assert m0["offset"] == payload.index(b"STM32F103C8T6") and m0["offset_hex"].startswith("0x"), m0
     assert m0["strength"] == "exact" and "STM32F103C8T6" in m0["context"], m0
     assert res["fit"]["fits"] is True and res["fit"]["capacity_bytes"] == 8 * 1024 * 1024, res["fit"]
+    multi_fit = cross_engine._fit(3 * 1024 * 1024, [
+        {"designator": "U1", "comment": "NOR-2M", "capacity_bytes": 2 * 1024 * 1024},
+        {"designator": "U2", "comment": "NOR-8M", "capacity_bytes": 8 * 1024 * 1024},
+    ])
+    assert multi_fit and multi_fit["ambiguous"] and multi_fit["candidate_count"] == 2, multi_fit
+    assert multi_fit["designator"] == "U2" and len(multi_fit["candidates"]) == 2, multi_fit
     assert "U-Boot" in res["firmware"]["markers"], res["firmware"]["markers"]
     assert res["rootfs"]["summary"]["high"] >= 1 and res["rootfs"]["findings"], res["rootfs"]["summary"]
     assert res["rootfs"]["credentials"] >= 1 and res["rootfs"]["credentials_masked"] is True
@@ -893,6 +900,19 @@ struct.pack_into("<II", _fake_fw, 0, 0x20020000, 0x08000041)
 struct.pack_into("<II", _fake_fw, 0x80, 0x40020014, 0x40011004)
 _mm = mmio_db.scan_raw_mmio(bytes(_fake_fw), "STM32F407VGT6", base=0x08000000)
 assert _mm["vector_table"] and _mm["vector_table"]["reset_handler"] == "0x08000040", _mm
+assert _mm["base_source"] == "caller", _mm
+
+# An unhinted RP2040 image must use the vector-table base rather than the old
+# unconditional STM32 flash default.  This guards the reported EA as well as
+# the explicit source of the address assumption.
+_rp = bytearray(0x24)
+struct.pack_into("<II", _rp, 0, 0x20001000, 0x10000101)
+struct.pack_into("<I", _rp, 0x20, 0xD0000010)
+_rp_mm = mmio_db.scan_raw_mmio(bytes(_rp))
+assert _rp_mm and _rp_mm["family"] == "RP2040", _rp_mm
+assert _rp_mm["base"] == "0x10000000" and _rp_mm["base_source"] == "vector_inferred", _rp_mm
+assert _rp_mm["hits"] and _rp_mm["hits"][0]["ea"] == 0x10000020, _rp_mm
+assert _rp_mm["vector_table"]["base_source"] == "vector_inferred", _rp_mm
 _pnames = {h["peripheral"] for h in _mm["hits"]}
 assert {"GPIOA", "USART1"} <= _pnames, _mm
 print("    Signal Harness + 1-hop reachability -> J9 exposed; raw MMIO ->", sorted(_pnames))

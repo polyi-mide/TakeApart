@@ -1,6 +1,6 @@
 # TakeApart · 嵌入式逆向工作台
 
-[![CI](https://img.shields.io/github/actions/workflow/status/polyi-mide/TakeApart/ci.yml?branch=main&label=CI)](https://github.com/polyi-mide/TakeApart/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/polyi-mide/TakeApart)](https://github.com/polyi-mide/TakeApart/releases) [![License: MIT + Commons Clause 1.0](https://img.shields.io/badge/license-MIT%20%2B%20Commons%20Clause%201.0-blue)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/polyi-mide/TakeApart/ci.yml?branch=main&label=CI)](https://github.com/polyi-mide/TakeApart/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/polyi-mide/TakeApart)](https://github.com/polyi-mide/TakeApart/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 **中文** · [English](README.en.md) · [下载 / Releases](https://github.com/polyi-mide/TakeApart/releases) · [快速开始](#快速开始)
 
@@ -109,6 +109,6 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Zip -BundleGhidra
 
 ## 许可与致谢
 
-TakeApart 采用 [MIT + Commons Clause 1.0](LICENSE)，包含销售限制。分发前请查阅[第三方组件声明](THIRD-PARTY-NOTICES.md)和[许可证全文](LICENSES/)。
+TakeApart 采用 [MIT](LICENSE)。分发前请查阅[第三方组件声明](THIRD-PARTY-NOTICES.md)和[许可证全文](LICENSES/)。
 
 截图由无头浏览器测试自动生成，涵盖[主界面](tests/webui_test.mjs)、[硬件分析](tests/webui_hw_test.mjs)和[模型分析](tests/webui_model_test.mjs)。硬件截图使用 [altium2kicad](https://github.com/thesourcerer8/altium2kicad) 的测试工程（GPL-2.0），该工程不随包分发。

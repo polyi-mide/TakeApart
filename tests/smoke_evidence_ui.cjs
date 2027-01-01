@@ -53,6 +53,13 @@ for (const needle of [
   "data-extension-run",
   "async function refreshTasks",
   "api(\"/api/tasks\")",
+  "data-address-space-bar",
+  "data-mmio-index-panel",
+  "data-evidence-verify",
+  "data-evidence-export",
+  "data-as-verify",
+  "confirm_side_effect",
+  "async function _ensureBootToken",
 ]) assert.ok(app.includes(needle), `missing evidence UI contract: ${needle}`);
 assert.ok(html.includes('id="taskChip"'), "unified task status chip missing");
 assert.ok(app.includes("const uniqueNodes = new Map()"),
@@ -62,7 +69,7 @@ assert.ok(css.includes(".evidence-edge-hit"), "evidence edge hit target styles m
 assert.ok(css.includes(".fw-parent-source"), "firmware parent source styles missing");
 assert.ok((app.match(/maxPerLayer = filter\.expanded \? 64 : 16/g) || []).length === 1,
   "expanded evidence graph cap must remain bounded");
-assert.ok((app.match(/S\.hw\.evidenceFilter = \{ query: "", layer: "", provenance: "", minConfidence: "", expanded: false \};/g) || []).length >= 3,
+assert.ok((app.match(/S\.hw\.evidenceFilter = \{ query: "", layer: "", provenance: "", verification: "", minConfidence: "", expanded: false \};/g) || []).length >= 3,
   "evidence filter state must reset on open, sync, and close");
 
 // Execute the isolated firmware-tree helpers with small browser stubs. This

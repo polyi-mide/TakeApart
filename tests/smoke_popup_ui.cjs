@@ -32,7 +32,7 @@ async function exercisePopup(mode) {
       return { started: true };
     },
   };
-  const helpers = appSource.slice(appSource.indexOf("const popupKind ="), appSource.indexOf("async function api("));
+  const helpers = appSource.slice(appSource.indexOf("const popupKind ="), appSource.indexOf("const API_TIMEOUT_DEFAULT_MS ="));
   const setup = source.slice(source.indexOf("  function initFeatures()"), source.indexOf("    const btnAgentDock"));
   vm.runInNewContext(helpers + setup + "} initFeatures();", ctx);
   if (mode === "agent") assert.deepEqual(init, ["popupSyncBar", "poll", "mcp"]);
@@ -172,5 +172,133 @@ const deadline = setTimeout(() => { throw Error("popup test stalled"); }, 10000)
   assert.equal(context.__popup.browserPopups.agent, null, "closed popup handle was not cleared");
   await context.__popup.openPopupWindow("agent");
   assert.equal(opened.length, 2, "a closed popup must be recreated");
+
+  // --- P0: agent popup closing during agQuickOverview() ---
+  {
+    const calls = [];
+    let resolveQuick;
+    const quickCtx = {
+      AbortController, AbortSignal, URLSearchParams, setTimeout: fn => fn(),
+      setInterval: () => 1, clearInterval() {},
+      location: { search: "?popup=agent" },
+      window: {}, API_TOKEN: "tok", SESSION_ID: "popup-agent-1",
+      S: { agent: { running: false, quickBusy: false }, fwPath: "", fwLastDir: "" },
+      $: () => ({ value: "current_target", disabled: false, textContent: "" }),
+      toast() {}, agentPoll: async () => {},
+      fetch: async (url, opts) => { calls.push([url, JSON.parse(opts.body).popup_task]); return { ok: true }; },
+      api: async (url, opts) => {
+        if (url === "/api/ui/popup-reserve") return { popup_task: "quick-lease-1" };
+        calls.push([url, opts.body.popup_task, Boolean(opts.signal)]);
+        return new Promise((resolve, reject) => {
+          resolveQuick = resolve;
+          if (opts.signal) opts.signal.addEventListener("abort", () => reject(Object.assign(Error("aborted"), { name: "AbortError" })));
+        });
+      },
+    };
+    const h = appSource.slice(appSource.indexOf("const popupKind ="), appSource.indexOf("const API_TIMEOUT_DEFAULT_MS ="));
+    const q = appSource.slice(appSource.indexOf("async function agQuickOverview()"), appSource.indexOf("async function agRefreshContext()"));
+    vm.runInNewContext(h + q, quickCtx);
+    const p = quickCtx.agQuickOverview();
+    await new Promise(setImmediate);
+    assert.deepEqual(calls[0], ["/api/agent/quick", "quick-lease-1", true]);
+    await quickCtx.stopPopupTasks();
+    await p;
+    assert.ok(calls.some(c => c[0] === "/api/ui/popup-stop" && c[1] === "quick-lease-1"), calls);
+  }
+
+  // --- P0: model popup closing during mdlLoadStrings() ---
+  {
+    const calls = [];
+    const modelSource = fs.readFileSync(path.join(root, "web", "js", "model.js"), "utf8");
+    const node = { disabled: false, textContent: "", innerHTML: "" };
+    const mdlCtx = {
+      AbortController, AbortSignal, URLSearchParams, setTimeout: fn => fn(),
+      setInterval: () => 1, clearInterval() {},
+      location: { search: "?popup=model" },
+      window: {}, API_TOKEN: "tok", SESSION_ID: "popup-model-1",
+      MDL: { path: "sample.gguf", busy: false, stringsLoaded: false, requestSeq: 1 },
+      $: () => node, esc: s => String(s), hx: n => "0x" + n.toString(16), fmtSize: n => String(n),
+      toast() {},
+      fetch: async (url, opts) => { calls.push([url, JSON.parse(opts.body).popup_task]); return { ok: true }; },
+      api: async (url, opts) => {
+        if (url === "/api/ui/popup-reserve") return { popup_task: "scan-lease-1" };
+        calls.push([url, opts.headers && opts.headers["X-TakeApart-Popup-Task"], Boolean(opts.signal)]);
+        return new Promise((_resolve, reject) => {
+          if (opts.signal) opts.signal.addEventListener("abort", () => reject(Object.assign(Error("aborted"), { name: "AbortError" })));
+        });
+      },
+    };
+    const h = appSource.slice(appSource.indexOf("const popupKind ="), appSource.indexOf("const API_TIMEOUT_DEFAULT_MS ="));
+    const s = modelSource.slice(modelSource.indexOf("async function mdlLoadStrings()"), modelSource.indexOf("function mdlReportText("));
+    vm.runInNewContext(h + s, mdlCtx);
+    const p = mdlCtx.mdlLoadStrings();
+    await new Promise(setImmediate);
+    assert.ok(calls[0][0].includes("popup_task=scan-lease-1"), calls[0]);
+    assert.equal(calls[0][1], "scan-lease-1");
+    assert.equal(calls[0][2], true);
+    await mdlCtx.stopPopupTasks();
+    await p;
+    assert.ok(calls.some(c => c[0] === "/api/ui/popup-stop" && c[1] === "scan-lease-1"), calls);
+  }
+
+  // --- P0: observer popup role cannot claim owner tasks ---
+  {
+    const obsCtx = {
+      AbortController, AbortSignal, URLSearchParams,
+      location: { search: "?popup=agent&role=observer" },
+      window: {}, API_TOKEN: "tok",
+      api: async () => { throw Error("should not call reserve"); },
+    };
+    const h = appSource.slice(appSource.indexOf("const popupKind ="), appSource.indexOf("const API_TIMEOUT_DEFAULT_MS ="));
+    vm.runInNewContext(h, obsCtx);
+    assert.equal(obsCtx.isObserverPopup(), true);
+    await assert.rejects(obsCtx.launchTask("/api/agent/quick", { method: "POST", body: {} }), /观察者/);
+  }
+
+  // --- P1: startup URL scrubbing removes token, path, and launch ---
+  {
+    const replaced = [];
+    const bootCtx = {
+      URLSearchParams, crypto: require("node:crypto"),
+      window: {},
+      location: { pathname: "/", search: "?popup=model&token=secret123&path=C%3A%5Csecret%5Cm.gguf&launch=abc999", hash: "" },
+      history: { replaceState: (_s, _t, url) => replaced.push(url) },
+    };
+    const bootCode = appSource.slice(0, appSource.indexOf("/* ============================ state"));
+    vm.runInNewContext(bootCode + "\nthis.__boot = { API_TOKEN, SESSION_ID };", bootCtx);
+    assert.equal(bootCtx.__boot.API_TOKEN, "secret123");
+    assert.ok(bootCtx.__boot.SESSION_ID.startsWith("popup-model-"), bootCtx.__boot.SESSION_ID);
+    assert.equal(bootCtx.window.POPUP_SCRUBBED_PATH, "C:\\secret\\m.gguf");
+    assert.equal(bootCtx.window.POPUP_LAUNCH_ID, "abc999");
+    assert.deepEqual(replaced, ["/?popup=model"]);
+  }
+
+  // --- P1: api() workspace cancellation, timeout, and network disconnect state ---
+  {
+    const statusEl = { textContent: "", className: "", dataset: {} };
+    const apiCtx = {
+      AbortController, AbortSignal, URLSearchParams, setTimeout, clearTimeout,
+      location: { search: "" }, window: {}, API_TOKEN: "tok", SESSION_ID: "main",
+      $: id => id === "#statusMsg" ? statusEl : null,
+      fetch: (_url, init) => new Promise((_resolve, reject) => {
+        if (init.signal) {
+          init.signal.addEventListener("abort", () => reject(Object.assign(Error("aborted"), { name: "AbortError" })));
+        }
+      }),
+    };
+    const block = appSource.slice(appSource.indexOf("const popupKind ="), appSource.indexOf("/* ============================ syntax coloring"));
+    vm.runInNewContext(block, apiCtx);
+    const req1 = apiCtx.api("/api/static/functions", { timeoutMs: 5000 });
+    assert.equal(apiCtx.abortWorkspaceRequests("static"), 1);
+    await assert.rejects(req1, /取消/);
+    await assert.rejects(apiCtx.api("/api/static/functions", { timeoutMs: 25 }), /超时/);
+    assert.equal(statusEl.dataset.netState, "disconnected");
+    apiCtx.fetch = async () => { throw new TypeError("Failed to fetch"); };
+    await assert.rejects(apiCtx.api("/api/health"), /断开连接/);
+    apiCtx.fetch = async () => ({ ok: true, json: async () => ({ ok: true }), headers: { get: () => "" } });
+    assert.deepEqual(await apiCtx.api("/api/health"), { ok: true });
+    assert.equal(statusEl.dataset.netState, undefined);
+  }
+
   console.log("POPUP UI SMOKE: PASS");
 })().catch((error) => { console.error(error); process.exitCode = 1; }).finally(() => clearTimeout(deadline));

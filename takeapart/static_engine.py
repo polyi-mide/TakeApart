@@ -305,7 +305,8 @@ class StaticEngine:
             rc = proc.poll()
             if self._proc is proc:
                 self._proc = None
-            lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
+            if proc.poll() is None:
+                lifecycle.kill_tree(proc, timeout=3.0, wait=1.0)
             self._sync_proc_tracking(proc)
             if self._shutting_down or self._abort_open:
                 raise RuntimeError("静态分析已取消")
@@ -604,6 +605,9 @@ class StaticEngine:
         if not self._transition.acquire(False):
             raise StaticBusy("静态引擎正在切换目标")
         try:
+            jt = self._job_thread
+            if jt is not None and jt.is_alive() and self._abort_open:
+                jt.join(timeout=3.0)
             if not self._lock.acquire(False):
                 raise StaticBusy("静态分析正在进行，请稍候")
             try:
@@ -760,18 +764,22 @@ class StaticEngine:
     def _cancel_and_close(self, timeout):
         self._abort_open = True
         wait = max(0.2, float(timeout))
+        join_wait = max(wait, 4.5)
         if self.busy():
             self.force_kill()
             jt = self._job_thread
             if jt is not None and jt.is_alive():
-                jt.join(timeout=wait)
+                jt.join(timeout=join_wait)
             # Wait briefly for an interrupted RPC thread (e.g. export_c) to unwind
             # and clear _exporting/_lock so an immediate reopen does not race with 409.
-            if self._lock.acquire(timeout=wait):
+            if self._lock.acquire(timeout=join_wait):
                 self._lock.release()
         else:
             self.shutdown(timeout=timeout, permanent=False)
-            if self._lock.acquire(timeout=wait):
+            jt = self._job_thread
+            if jt is not None and jt.is_alive():
+                jt.join(timeout=join_wait)
+            if self._lock.acquire(timeout=join_wait):
                 self._lock.release()
         self.meta = None
         self.file_path = None

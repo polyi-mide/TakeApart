@@ -1,6 +1,6 @@
 # TakeApart · Embedded Reverse Engineering Workbench
 
-[![CI](https://img.shields.io/github/actions/workflow/status/polyi-mide/TakeApart/ci.yml?branch=main&label=CI)](https://github.com/polyi-mide/TakeApart/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/polyi-mide/TakeApart)](https://github.com/polyi-mide/TakeApart/releases) [![License: MIT + Commons Clause 1.0](https://img.shields.io/badge/license-MIT%20%2B%20Commons%20Clause%201.0-blue)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/polyi-mide/TakeApart/ci.yml?branch=main&label=CI)](https://github.com/polyi-mide/TakeApart/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/polyi-mide/TakeApart)](https://github.com/polyi-mide/TakeApart/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 [中文](README.md) · **English** · [Downloads / Releases](https://github.com/polyi-mide/TakeApart/releases) · [Quick start](#quick-start)
 
@@ -109,6 +109,6 @@ The command above creates `dist\TakeApart-portable-<version>.zip`. Omit `-Bundle
 
 ## License and credits
 
-TakeApart uses [MIT with Commons Clause 1.0](LICENSE), which restricts sale. Review the [third-party notices](THIRD-PARTY-NOTICES.md) and [license texts](LICENSES/) before redistribution.
+TakeApart uses the [MIT License](LICENSE). Review the [third-party notices](THIRD-PARTY-NOTICES.md) and [license texts](LICENSES/) before redistribution.
 
 Headless browser tests capture the screenshots for the [main interface](tests/webui_test.mjs), [hardware](tests/webui_hw_test.mjs) and [models](tests/webui_model_test.mjs). Hardware screenshots use a test project from [altium2kicad](https://github.com/thesourcerer8/altium2kicad) (GPL-2.0). The project is excluded from the package.

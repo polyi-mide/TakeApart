@@ -1,0 +1,67 @@
+{
+  "schema_version": "1.0",
+  "pack_id": "cortex-m-common",
+  "pack_version": "1.0.0",
+  "vendor": "ARM",
+  "description": "Common ARM Cortex-M SCS registers and cross-family read-sensitive peripheral register heuristics",
+  "scs_registers": [
+    {"addr": "0xE000E010", "name": "SYST_CSR", "peripheral": "SysTick", "category": "timer", "desc": "SysTick 控制与状态", "read_sensitive": true, "read_action": "clear", "read_side_effect": "读取 SYST_CSR 会自动清除 COUNTFLAG (bit16)"},
+    {"addr": "0xE000E014", "name": "SYST_RVR", "peripheral": "SysTick", "category": "timer", "desc": "SysTick 重装载值"},
+    {"addr": "0xE000ED00", "name": "SCB_CPUID", "peripheral": "SCB", "category": "system", "desc": "CPU ID 基址寄存器"},
+    {"addr": "0xE000ED04", "name": "SCB_ICSR", "peripheral": "SCB", "category": "system", "desc": "中断控制及状态"},
+    {"addr": "0xE000ED08", "name": "SCB_VTOR", "peripheral": "SCB", "category": "boot", "desc": "向量表偏移（Bootloader 跳转标志）"},
+    {"addr": "0xE000ED0C", "name": "SCB_AIRCR", "peripheral": "SCB", "category": "reset", "desc": "应用中断及软复位控制"},
+    {"addr": "0xE000EDF0", "name": "DCB_DHCSR", "peripheral": "CoreDebug", "category": "protection", "desc": "调试停机控制（常用于固件反调试检测 C_DEBUGEN）", "read_sensitive": true, "read_action": "clear", "read_side_effect": "读取 DHCSR 会清除 S_RESET_ST / S_RETIRE_ST 粘滞位"}
+  ],
+  "read_sensitive_rules": [
+    {
+      "id": "uart-rx-fifo",
+      "categories": ["uart"],
+      "reg_suffixes": ["DR", "RDR", "RBR", "RBR_THR_DLL", "RXD", "RXDATA", "RXDATA0", "RXDR", "RXFIFO", "DATA"],
+      "read_action": "fifo_pop",
+      "read_side_effect": "读取串口数据寄存器会弹出 RX FIFO 并可能清除接收就绪/错误标志"
+    },
+    {
+      "id": "uart-status-clear",
+      "categories": ["uart"],
+      "reg_suffixes": ["LSR", "MSR", "IIR", "IIR_FCR", "SR"],
+      "read_action": "clear",
+      "read_side_effect": "读取串口状态/中断标识寄存器可能清除粘滞线路错误、Modem 状态或中断挂起位"
+    },
+    {
+      "id": "spi-rx-fifo",
+      "categories": ["spi", "flash_ctrl"],
+      "reg_suffixes": ["DR", "RXDR", "DATA", "RXFIFO"],
+      "read_action": "fifo_pop",
+      "read_side_effect": "读取 SPI/Flash 数据窗口会消费接收 FIFO"
+    },
+    {
+      "id": "i2c-data-status",
+      "categories": ["i2c"],
+      "reg_suffixes": ["DR", "RXDR", "RXDATA", "RXDATA0", "IC_DATA_CMD", "IC_CLR_INTR", "SR1", "SR2"],
+      "read_action": "clear",
+      "read_side_effect": "读取 I2C 数据或状态/清中断寄存器会推进总线状态机或消费 RX 字节"
+    },
+    {
+      "id": "adc-data",
+      "categories": ["adc"],
+      "reg_suffixes": ["DR", "DATA", "DATA0", "DATA1", "DATA2", "DATA3", "FIFO"],
+      "read_action": "clear",
+      "read_side_effect": "读取 ADC 数据寄存器通常会清除 EOC 转换完成标志或弹出采样 FIFO"
+    },
+    {
+      "id": "wdt-eoi",
+      "categories": ["watchdog"],
+      "reg_suffixes": ["EOI", "CLEAR", "INTCLR", "ICR"],
+      "read_action": "clear",
+      "read_side_effect": "读取看门狗中断清除寄存器会清除中断并可能影响超时复位状态"
+    },
+    {
+      "id": "generic-rtc-clear",
+      "categories": ["any"],
+      "reg_suffixes": ["EOI", "IC_CLR_INTR", "RBR", "RDR", "RXFIFO"],
+      "read_action": "clear",
+      "read_side_effect": "读取该寄存器可能存在清标志或弹出 FIFO 的硬件副作用"
+    }
+  ]
+}

@@ -442,6 +442,53 @@ class DebuggerTests(unittest.TestCase):
             finally:
                 server.hwmap_close()
 
+    def test_gdb_shutdown_removes_attach_temp_after_gdb_exits(self):
+        """Regression: Windows holds debuggee stdout handle until GDB exits."""
+        with tempfile.TemporaryDirectory(prefix="ta_gdb_out_") as td:
+            out_file = Path(td) / "takeapart_out_12345_test.txt"
+            out_file.write_text("hello", encoding="utf-8")
+            holder = {"fh": open(out_file, "rb")}
+            released = {"done": False}
+
+            class _FakeStdin:
+                def write(self, _s): pass
+                def flush(self): pass
+                def close(self): pass
+
+            class _FakeGdbProc:
+                stdin = _FakeStdin()
+                stdout = None
+                stderr = None
+                pid = 999999
+
+                def poll(self):
+                    return 0 if released["done"] else None
+
+                def wait(self, timeout=None):
+                    # Simulate Windows releasing the debuggee file handle only when GDB exits.
+                    fh = holder.pop("fh", None)
+                    if fh is not None:
+                        fh.close()
+                    released["done"] = True
+                    return 0
+
+            session = gdb_engine.GdbSession()
+            session.proc = _FakeGdbProc()
+            session.active = True
+            session._attach = {
+                "popen": None, "f_in": _FakeStdin(), "f_out": _FakeStdin(),
+                "out": str(out_file), "tail_stop": False, "pos": 0, "buf": b"",
+            }
+            try:
+                session._shutdown_locked()
+            finally:
+                fh = holder.pop("fh", None)
+                if fh is not None:
+                    fh.close()
+            self.assertTrue(released["done"])
+            self.assertFalse(out_file.exists(), "attach temp output file survived shutdown")
+            self.assertEqual(session._pending_out_files, set())
+
 
 if __name__ == "__main__":
     unittest.main()

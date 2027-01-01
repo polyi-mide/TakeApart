@@ -197,6 +197,9 @@ class Worker:
         self.project_dir = None
         self.open_path = None
         self.source_path = None
+        self.slice_offset = 0
+        self.slice_size = 0
+        self.universal_slice = None
         self.lang_id = ""
         self.requested_proc = ""
         self.format = ""
@@ -377,8 +380,21 @@ class Worker:
             return False
         if head[:2] == b"MZ":
             return False
-        if head[:4] == b"\xcf\xfa\xed\xfe" or head[:4] == b"\xce\xfa\xed\xfe":
+        if head[:4] in (
+            b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe",
+            b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce",
+        ):
             return False
+        if head[:4] in (
+            b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+            b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
+        ):
+            from takeapart.native_core import select_macho_fat_slice
+            try:
+                if select_macho_fat_slice(path) is not None:
+                    return False
+            except RuntimeError:
+                return False
         return True
 
     def _pick_language(self, proc, raw):
@@ -437,6 +453,9 @@ class Worker:
         self.project = None
         self.program = None
         self.program_name = ""
+        self.slice_offset = 0
+        self.slice_size = 0
+        self.universal_slice = None
         self._applied_hwmap = None
         self._read_buf = None
         if self.project_dir is not None:
@@ -471,11 +490,13 @@ class Worker:
         self.seq += 1
         src = os.path.abspath(path)
         from takeapart.cfg_core import is_arm64_image
+        from takeapart.native_core import select_macho_fat_slice
         with open(src, "rb") as stream:
             header = stream.read(128)
         kernel = is_arm64_image(header)
-        raw = self._is_raw(src)
         proc = str(args.get("proc") or "").strip()
+        fat_slice = select_macho_fat_slice(src, proc=proc)
+        raw = False if fat_slice is not None else self._is_raw(src)
         try:
             want_base = int(args.get("base") or 0)
         except (TypeError, ValueError):
@@ -487,7 +508,10 @@ class Worker:
 
         if kernel and raw and not proc:
             proc = "arm64"
-        lang_id = self._pick_language(proc, raw)
+        # For Universal/Fat Mach-O, let Ghidra's Mach-O loader auto-detect the
+        # extracted thin slice unless the caller explicitly forced a custom
+        # Ghidra LanguageID that wasn't just selecting a slice architecture.
+        lang_id = "" if (fat_slice is not None and (not proc or fat_slice.get("matched_proc"))) else self._pick_language(proc, raw)
         self.requested_proc = proc
         self.lang_id = lang_id
 
@@ -497,15 +521,34 @@ class Worker:
         self.project_dir = proj_dir
         self.project = GhidraProject.createProject(str(proj_dir), "takeapart", False)
 
+        import_src = src
+        if fat_slice is not None:
+            safe_arch = re.sub(r"[^A-Za-z0-9_.-]", "_", str(fat_slice.get("arch") or "slice"))
+            slice_path = proj_dir / f"slice_{safe_arch}.macho"
+            try:
+                left = int(fat_slice["size"])
+                with open(src, "rb") as fi, open(slice_path, "wb") as fo:
+                    fi.seek(int(fat_slice["offset"]))
+                    while left > 0:
+                        chunk = fi.read(min(1 << 20, left))
+                        if not chunk:
+                            raise RuntimeError("Mach-O universal 切片数据提前结束")
+                        fo.write(chunk)
+                        left -= len(chunk)
+            except Exception as e:
+                self._close_program()
+                raise RuntimeError(f"提取 Mach-O universal 切片失败: {e}")
+            import_src = str(slice_path)
+
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(src).name) or "program"
         if not name or name.startswith("."):
             name = "program.bin"
         try:
             if lang_id:
                 lang = self._language(lang_id)
-                program = self.project.importProgram(File(src), lang, lang.getDefaultCompilerSpec())
+                program = self.project.importProgram(File(import_src), lang, lang.getDefaultCompilerSpec())
             else:
-                program = self.project.importProgram(File(src))
+                program = self.project.importProgram(File(import_src))
         except Exception as e:
             self._close_program()
             raise RuntimeError(f"Ghidra 载入失败: {e}")
@@ -589,6 +632,9 @@ class Worker:
 
         self.open_path = path
         self.source_path = src
+        self.slice_offset = int(fat_slice["offset"]) if fat_slice is not None else 0
+        self.slice_size = int(fat_slice["size"]) if fat_slice is not None else 0
+        self.universal_slice = fat_slice
         self.entry_hint = want_entry
         self.format = "Linux Image (ARM64)" if kernel else self._format_name(program)
         if isinstance(hwmap_arg, dict) and hwmap_arg.get("peripherals"):
@@ -599,6 +645,12 @@ class Worker:
         meta = self._meta()
         meta["db_path"] = path
         meta["fw_entry"] = want_entry
+        if fat_slice is not None:
+            meta["universal"] = True
+            meta["slice_arch"] = fat_slice["arch"]
+            meta["slice_offset"] = fat_slice["offset"]
+            meta["slice_size"] = fat_slice["size"]
+            meta["slices"] = [s["arch"] for s in fat_slice["slices"]]
         if kernel and not args.get("proc"):
             meta.update(analysis_partial=True, analysis_note="仅分析内核启动入口，指定 ARM64 处理器可执行完整自动分析")
         return meta
@@ -1738,6 +1790,10 @@ class Worker:
             off = self._file_offset(ea)
             if off < 0:
                 raise RuntimeError("该地址没有对应的文件偏移（可能不在文件映射段）")
+            if self.slice_offset:
+                if self.slice_size and off + len(data) > self.slice_size:
+                    raise RuntimeError("文件偏移越界，补丁未应用")
+                off += self.slice_offset
             src = self.source_path or ""
             if not src or not os.path.isfile(src):
                 try:

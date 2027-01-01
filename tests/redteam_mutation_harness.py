@@ -88,9 +88,18 @@ def _run(path, out_root):
             if escaped:
                 raise AssertionError("archive output escaped output root")
         row["ok"] = True
-    except Exception as exc:
-        # Parser rejection is a valid result for malformed mutation input. It
-        # must remain bounded and be visible in the report.
+    except AssertionError:
+        # Assertions belong to this harness. In particular, the archive
+        # escape check below must fail the test instead of being re-labelled
+        # as a valid parser rejection.
+        raise
+    except (ValueError, OSError, EOFError, UnicodeError, struct.error,
+            zipfile.BadZipFile) as exc:
+        # These are expected rejection classes for malformed mutation input.
+        # Keep them visible in the report while treating the bounded rejection
+        # as a successful safety outcome. Unexpected exception classes are
+        # deliberately allowed to fail the harness because they may indicate
+        # a parser regression.
         row["ok"] = True
         row["rejected"] = type(exc).__name__
         row["error"] = str(exc)[:180]
@@ -104,7 +113,33 @@ def _run(path, out_root):
     return row
 
 
+def _regression_archive_escape_guard():
+    """Prove that an archive output escape cannot be reported as a rejection."""
+    with tempfile.TemporaryDirectory(prefix="takeapart_redteam_escape_") as td:
+        root = Path(td)
+        out = root / "out"
+        out.mkdir()
+        path = root / "zip_truncated_escape.zip"
+        path.write_bytes(b"not a real archive")
+        original = firmware._unpack_zip
+
+        def write_outside(_path, _out, _offset, _size):
+            (root / "escape.txt").write_bytes(b"escape")
+
+        firmware._unpack_zip = write_outside
+        try:
+            try:
+                _run(path, out)
+            except AssertionError as exc:
+                assert "escaped output root" in str(exc)
+            else:
+                raise AssertionError("archive escape was not rejected by the harness")
+        finally:
+            firmware._unpack_zip = original
+
+
 def main():
+    _regression_archive_escape_guard()
     with tempfile.TemporaryDirectory(prefix="takeapart_redteam_") as td:
         root = Path(td)
         out = root / "out"

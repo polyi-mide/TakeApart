@@ -17,7 +17,16 @@
   })();
   const POPUP_INIT_PATH = (() => {
     try {
-      return new URLSearchParams(location.search).get("path") || "";
+      return (typeof window !== "undefined" && window.POPUP_SCRUBBED_PATH)
+        || new URLSearchParams(location.search).get("path") || "";
+    } catch (e) {
+      return "";
+    }
+  })();
+  const POPUP_LAUNCH_TICKET = (() => {
+    try {
+      return (typeof window !== "undefined" && window.POPUP_LAUNCH_ID)
+        || new URLSearchParams(location.search).get("launch") || "";
     } catch (e) {
       return "";
     }
@@ -986,7 +995,20 @@
     if (current) forgetBrowserPopup(kind);
     const qs = new URLSearchParams({ popup: kind });
     if (API_TOKEN) qs.set("token", API_TOKEN);
-    if (targetPath) qs.set("path", targetPath);
+    if (targetPath) {
+      let launchId = "";
+      if (typeof api === "function") {
+        try {
+          const ticketRes = await api("/api/ui/popup-launch", {
+            method: "POST",
+            body: { kind, path: targetPath, role: "owner" },
+          });
+          launchId = (ticketRes && ticketRes.launch_id) || "";
+        } catch (_) { /* fallback below */ }
+      }
+      if (launchId) qs.set("launch", launchId);
+      else qs.set("path", targetPath);
+    }
     const feat = kind === "agent"
       ? "width=540,height=820,resizable=yes,scrollbars=yes"
       : "width=960,height=720,resizable=yes,scrollbars=yes";
@@ -1047,9 +1069,20 @@
         agentPoll();
         agMcpRefresh();
       } else if (POPUP_MODE === "model") {
-        const initP = POPUP_INIT_PATH || ($("#mdlPath") && $("#mdlPath").value);
-        if (initP && window.mdlOpen) {
-          setTimeout(() => window.mdlOpen(initP), 120);
+        const launchTicket = typeof POPUP_LAUNCH_TICKET !== "undefined" ? POPUP_LAUNCH_TICKET : "";
+        if (launchTicket && typeof api === "function") {
+          api(`/api/ui/popup-launch/${encodeURIComponent(launchTicket)}`).then((info) => {
+            const resolved = (info && info.path) || POPUP_INIT_PATH || ($("#mdlPath") && $("#mdlPath").value);
+            if (resolved && window.mdlOpen) window.mdlOpen(resolved);
+          }).catch(() => {
+            const fallback = POPUP_INIT_PATH || ($("#mdlPath") && $("#mdlPath").value);
+            if (fallback && window.mdlOpen) window.mdlOpen(fallback);
+          });
+        } else {
+          const initP = POPUP_INIT_PATH || ($("#mdlPath") && $("#mdlPath").value);
+          if (initP && window.mdlOpen) {
+            setTimeout(() => window.mdlOpen(initP), 120);
+          }
         }
       }
     }
@@ -1095,6 +1128,9 @@
       if (browserPopupWatch) {
         clearInterval(browserPopupWatch);
         browserPopupWatch = 0;
+      }
+      if (typeof abortAllRequests === "function") {
+        abortAllRequests("pagehide");
       }
       if (POPUP_MODE) {
         // Invalidate a queued runner still waiting for its settings to save.

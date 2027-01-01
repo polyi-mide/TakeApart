@@ -1,19 +1,50 @@
 "use strict";
 
-/* 每次启动随机生成的本地会话令牌，由 desktop.py / run.py 通过 ?token= 注入窗口 URL；
-   读出后立刻从地址栏去掉，避免残留在历史记录/截图里；后续 API 只走请求头 */
-const API_TOKEN = (() => {
-  let token = "";
+/* 每次启动随机生成的本地会话令牌，推荐通过一次性短时启动码 ?code= 换取令牌，
+   同时兼容 ?token= 与短期小窗票据 ?launch= / ?path=。读出后立刻从地址栏抹掉所有参数，
+   避免本机绝对路径或令牌残留在历史记录/地址栏/截图里；后续 API 只走请求头 */
+const _BOOT_URL = (() => {
+  const out = { token: "", code: "", path: "", launch: "", role: "", popup: "" };
   try {
     const params = new URLSearchParams(location.search);
-    token = params.get("token") || "";
-    if (params.has("token")) {
-      params.delete("token");
+    out.token = params.get("token") || "";
+    out.code = params.get("code") || "";
+    out.path = params.get("path") || "";
+    out.launch = params.get("launch") || "";
+    out.role = (params.get("role") || "").toLowerCase();
+    out.popup = (params.get("popup") || "").toLowerCase();
+    let dirty = false;
+    for (const key of ["token", "code", "path", "launch"]) {
+      if (params.has(key)) {
+        params.delete(key);
+        dirty = true;
+      }
+    }
+    if (dirty) {
       const qs = params.toString();
       history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + (location.hash || ""));
     }
   } catch (e) { /* ignore */ }
-  return token;
+  return out;
+})();
+let API_TOKEN = _BOOT_URL.token;
+let _BOOT_CODE = _BOOT_URL.code;
+let _BOOT_EXCHANGE_PROMISE = null;
+window.POPUP_SCRUBBED_PATH = _BOOT_URL.path;
+window.POPUP_LAUNCH_ID = _BOOT_URL.launch;
+window.POPUP_URL_ROLE = _BOOT_URL.role;
+
+const SESSION_ID = (() => {
+  try {
+    const prefix = _BOOT_URL.popup ? `popup-${_BOOT_URL.popup}` : "main";
+    if (!_BOOT_URL.popup) return "main";
+    const rnd = (typeof crypto !== "undefined" && crypto.randomUUID)
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(16).slice(2, 10);
+    return `${prefix}-${rnd}`;
+  } catch (_) {
+    return "main";
+  }
 })();
 
 /* ============================ state ============================ */
@@ -40,6 +71,7 @@ const S = {
   stringsLoaded: false,
   importsLoaded: false,
   segmentsLoaded: false,
+  entriesLoaded: false,
   namesLoaded: false,
   names: [],
   bookmarks: [],
@@ -69,7 +101,7 @@ const S = {
     state: null, busy: false, zoom: 1, mode: "vector", debug: null, audit: null, cross: null, pipeline: null,
     crossRunSeq: 0, resumeSeq: 0, toolSeq: 0, openSeq: 0, viewSeq: 0, serialSeq: 0, debugSeq: 0, closeBusy: false,
     showHiddenText: false,
-    evidenceFilter: { query: "", layer: "", provenance: "", minConfidence: "", expanded: false }, evidenceZoom: 1,
+    evidenceFilter: { query: "", layer: "", provenance: "", verification: "", minConfidence: "", expanded: false }, evidenceZoom: 1,
     hiddenLayers: new Set(), activeLayer: null, activeComp: null, activeNet: null,
     tool: "", pending: null, markers: [], measures: [], activeMark: null, annPath: null,
   },
@@ -208,24 +240,63 @@ function debounce(fn, ms = 140) {
 }
 
 // Each launch has its own ID. A delayed close cannot stop a newer task.
+// Popup roles: "owner" may reserve/claim/cancel its own tasks; "observer" is
+// strictly read-only synced from the main window.
 const popupKind = (new URLSearchParams(location.search).get("popup") || "").toLowerCase();
+const popupRole = (() => {
+  if (!popupKind) return "main";
+  const urlRole = (new URLSearchParams(location.search).get("role")
+    || (typeof window !== "undefined" && window.POPUP_URL_ROLE) || "").toLowerCase();
+  return urlRole === "observer" ? "observer" : "owner";
+})();
 const popupTasks = new Map();
 let popupGeneration = 0;
 
+function isObserverPopup() {
+  return Boolean(popupKind && popupRole === "observer");
+}
+
 function forgetPopupTask(id) {
-  clearInterval(popupTasks.get(id)?.timer);
+  const entry = popupTasks.get(id);
+  clearInterval(entry?.timer);
   popupTasks.delete(id);
 }
 
-async function launchTask(path, opts) {
+function _appendQueryParam(url, key, value) {
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}${encodeURIComponent(key)}=${encodeURIComponent(value)}`;
+}
+
+async function launchTask(path, opts = {}) {
   if (!popupKind) return api(path, opts);
+  if (isObserverPopup()) {
+    throw Error("观察者小窗仅可只读查看，不能执行该任务");
+  }
   const generation = popupGeneration;
-  const { popup_task: id } = await api("/api/ui/popup-reserve", { method: "POST" });
+  const reserveRes = await api("/api/ui/popup-reserve", {
+    method: "POST",
+    body: {
+      role: popupRole,
+      owner_id: typeof SESSION_ID === "string" ? SESSION_ID : "",
+      kind: String(path || "").split("?")[0].slice(0, 48),
+    },
+  });
+  const id = reserveRes && reserveRes.popup_task;
   if (!id || generation !== popupGeneration) {
     if (id) void cancelPopupTask(id);
     throw Error("小窗任务已取消");
   }
-  const task = { chat: path === "/api/agent/chat", running: false, renewing: false };
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  const basePath = String(path || "").split("?")[0];
+  const isChatLike = basePath === "/api/agent/chat" || basePath === "/api/agent/quick";
+  const task = {
+    chat: isChatLike,
+    asyncServer: basePath === "/api/agent/chat",
+    role: popupRole,
+    running: false,
+    renewing: false,
+    controller,
+  };
   popupTasks.set(id, task);
   task.timer = setInterval(async () => {
     if (task.renewing) return;
@@ -239,9 +310,23 @@ async function launchTask(path, opts) {
     finally { task.renewing = false; }
   }, 15000);
   try {
-    const result = await api(path, { ...opts, body: { ...opts.body, popup_task: id } });
-    // Chat returns on admission. Model runs return on completion.
-    if (task.chat) task.running = true;
+    const method = (opts.method || (opts.body !== undefined ? "POST" : "GET")).toUpperCase();
+    const nextHeaders = { ...(opts.headers || {}), "X-TakeApart-Popup-Task": id };
+    let reqPath = path;
+    let nextOpts;
+    if (method === "GET" && opts.body === undefined) {
+      reqPath = _appendQueryParam(path, "popup_task", id);
+      nextOpts = { ...opts, method: "GET", headers: nextHeaders };
+    } else {
+      nextOpts = { ...opts, headers: nextHeaders, body: { ...(opts.body || {}), popup_task: id } };
+    }
+    if (controller && !nextOpts.signal) {
+      nextOpts.signal = controller.signal;
+    }
+    const result = await api(reqPath, nextOpts);
+    // Chat returns on admission (background server thread). Quick overview and
+    // model operations return on completion.
+    if (task.asyncServer) task.running = true;
     return result;
   } catch (error) {
     // The server may have accepted the request before the response was lost.
@@ -255,6 +340,8 @@ async function launchTask(path, opts) {
 async function cancelPopupTask(id) {
   const headers = { "Content-Type": "application/json" };
   if (API_TOKEN) headers["X-TakeApart-Token"] = API_TOKEN;
+  if (typeof SESSION_ID === "string" && SESSION_ID) headers["X-TakeApart-Session"] = SESSION_ID;
+  headers["X-TakeApart-Popup-Role"] = popupRole;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const response = await fetch("/api/ui/popup-stop", {
@@ -275,29 +362,208 @@ async function stopPopupTasks(chatOnly = false) {
   for (const [id, task] of popupTasks) {
     if (chatOnly && !task.chat) continue;
     forgetPopupTask(id);
+    if (task.controller) {
+      try { task.controller.abort(); } catch (_) { /* ignore */ }
+    }
     requests.push(cancelPopupTask(id));
   }
   return (await Promise.all(requests)).every(Boolean);
 }
 
 function ownsPopupChat() {
-  return [...popupTasks.values()].some(task => task.chat && task.running);
+  return [...popupTasks.values()].some(task => task.chat && (task.running || !task.asyncServer));
+}
+
+const API_TIMEOUT_DEFAULT_MS = 30000;
+const API_TIMEOUT_LONG_MS = 300000;
+const LONG_API_PREFIXES = [
+  "/api/static/open", "/api/static/native-analyze", "/api/static/native-compare",
+  "/api/static/export_c", "/api/fw/scan", "/api/fw/deep", "/api/fw/extract",
+  "/api/fw/diff", "/api/fw/health", "/api/hw/open", "/api/hw/view",
+  "/api/hw/cross", "/api/hw/audit", "/api/hwmap/load", "/api/hwmap/apply",
+  "/api/model/open", "/api/model/strings", "/api/model/edit", "/api/model/patch",
+  "/api/model/selftest", "/api/model/run", "/api/pipeline/run",
+  "/api/agent/quick", "/api/agent/local/prepare", "/api/upload",
+];
+const _wsControllers = new Map();
+const _netState = { offline: false, lastMessage: "" };
+
+function _inferWorkspace(path) {
+  const p = String(path || "");
+  if (p.startsWith("/api/static/")) return "static";
+  if (p.startsWith("/api/debug/") || p.startsWith("/api/emu/")) return "debug";
+  if (p.startsWith("/api/fw/")) return "firmware";
+  if (p.startsWith("/api/hw")) return "hardware";
+  if (p.startsWith("/api/model/")) return "model";
+  if (p.startsWith("/api/agent/") || p.startsWith("/api/mcp/")) return "agent";
+  if (p.startsWith("/api/pipeline/")) return "pipeline";
+  return "";
+}
+
+function _isLongApi(path, opts) {
+  if (opts && opts.longTask) return true;
+  const clean = String(path || "").split("?")[0];
+  return LONG_API_PREFIXES.some((prefix) => clean === prefix || clean.startsWith(prefix + "/"));
+}
+
+function _trackWorkspaceController(ws, ctrl) {
+  if (!ws || !ctrl) return;
+  let bag = _wsControllers.get(ws);
+  if (!bag) {
+    bag = new Set();
+    _wsControllers.set(ws, bag);
+  }
+  bag.add(ctrl);
+}
+
+function _untrackWorkspaceController(ws, ctrl) {
+  const bag = ws && _wsControllers.get(ws);
+  if (!bag) return;
+  bag.delete(ctrl);
+  if (!bag.size) _wsControllers.delete(ws);
+}
+
+function abortWorkspaceRequests(workspace, reason = "workspace-reset") {
+  const bag = _wsControllers.get(workspace);
+  if (!bag) return 0;
+  let count = 0;
+  for (const ctrl of Array.from(bag)) {
+    bag.delete(ctrl);
+    try { ctrl.abort(reason); count++; } catch (_) { /* ignore */ }
+  }
+  _wsControllers.delete(workspace);
+  return count;
+}
+
+function abortAllRequests(reason = "teardown") {
+  let count = 0;
+  for (const ws of Array.from(_wsControllers.keys())) {
+    count += abortWorkspaceRequests(ws, reason);
+  }
+  return count;
+}
+
+function _setNetworkStatus(offline, message) {
+  _netState.offline = Boolean(offline);
+  _netState.lastMessage = message || "";
+  try {
+    const el = typeof $ === "function" ? $("#statusMsg") : null;
+    if (!el) return;
+    if (offline) {
+      el.textContent = message || "本地服务连接已断开，请检查服务后重试";
+      el.className = "err";
+      el.dataset.netState = "disconnected";
+    } else if (el.dataset.netState === "disconnected") {
+      el.textContent = "已恢复连接";
+      el.className = "";
+      delete el.dataset.netState;
+    }
+  } catch (_) { /* headless VM */ }
+}
+
+async function _ensureBootToken() {
+  if (API_TOKEN || typeof _BOOT_CODE !== "string" || !_BOOT_CODE) return;
+  if (!_BOOT_EXCHANGE_PROMISE) {
+    const code = _BOOT_CODE;
+    _BOOT_CODE = "";
+    _BOOT_EXCHANGE_PROMISE = fetch("/api/auth/exchange", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code }),
+    }).then(async (res) => {
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      if (data && data.token) API_TOKEN = String(data.token);
+    }).catch(() => { /* ignore */ }).finally(() => { _BOOT_EXCHANGE_PROMISE = null; });
+  }
+  await _BOOT_EXCHANGE_PROMISE;
 }
 
 async function api(path, opts = {}) {
-  const init = { method: opts.method || "GET", headers: {} };
+  if (!API_TOKEN && typeof _BOOT_CODE === "string" && _BOOT_CODE && path !== "/api/auth/exchange") {
+    await _ensureBootToken();
+  }
+  const init = { method: opts.method || "GET", headers: { ...(opts.headers || {}) } };
   if (API_TOKEN) init.headers["X-TakeApart-Token"] = API_TOKEN;
+  if (typeof SESSION_ID === "string" && SESSION_ID) init.headers["X-TakeApart-Session"] = SESSION_ID;
+  init.headers["X-TakeApart-Popup-Role"] = popupRole;
   if (opts.body !== undefined) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(opts.body);
   }
-  if (opts.signal) init.signal = opts.signal;
-  const r = await fetch(path, init);
+  const ws = opts.workspace !== undefined ? opts.workspace : _inferWorkspace(path);
+  const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0
+    ? Number(opts.timeoutMs)
+    : (_isLongApi(path, opts) ? API_TIMEOUT_LONG_MS : API_TIMEOUT_DEFAULT_MS);
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  let timedOut = false;
+  let timer = 0;
+  let onExternalAbort = null;
+  if (ctrl) {
+    init.signal = ctrl.signal;
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        ctrl.abort(opts.signal.reason || "aborted");
+      } else {
+        onExternalAbort = () => ctrl.abort(opts.signal.reason || "aborted");
+        opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+    if (ws && !opts.noWorkspaceAbort) _trackWorkspaceController(ws, ctrl);
+    timer = setTimeout(() => {
+      timedOut = true;
+      try { ctrl.abort("timeout"); } catch (_) { /* ignore */ }
+    }, timeoutMs);
+  } else if (opts.signal) {
+    init.signal = opts.signal;
+  }
+  let r;
+  try {
+    r = await fetch(path, init);
+  } catch (err) {
+    if (timedOut) {
+      const msg = `请求超时（>${Math.round(timeoutMs / 1000)}s），可重试`;
+      _setNetworkStatus(true, msg);
+      const e = new Error(msg);
+      e.code = "TIMEOUT";
+      e.retryable = true;
+      throw e;
+    }
+    if (err && err.name === "AbortError") {
+      const e = new Error("请求已取消");
+      e.code = "ABORTED";
+      throw e;
+    }
+    const msg = "与本地服务断开连接，请确认服务运行后重试";
+    _setNetworkStatus(true, msg);
+    const e = new Error(msg);
+    e.code = "NETWORK";
+    e.retryable = true;
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (ctrl && ws) _untrackWorkspaceController(ws, ctrl);
+    if (onExternalAbort && opts.signal) {
+      try { opts.signal.removeEventListener("abort", onExternalAbort); } catch (_) { /* ignore */ }
+    }
+  }
+  if (_netState.offline) _setNetworkStatus(false, "");
   let data = null;
   try { data = await r.json(); } catch (e) { data = null; }
   if (!r.ok) {
-    const detail = data && (data.detail || data.error) ? (data.detail || data.error) : `HTTP ${r.status}`;
-    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    const rawDetail = data && (data.detail || data.error) ? (data.detail || data.error) : `HTTP ${r.status}`;
+    const detailText = typeof rawDetail === "string" ? rawDetail : JSON.stringify(rawDetail);
+    const cid = (data && data.correlation_id)
+      || (r.headers && typeof r.headers.get === "function" ? r.headers.get("X-TakeApart-Correlation-Id") : "")
+      || "";
+    const msg = r.status >= 500 && cid ? `${detailText}（追踪号: ${cid}）` : detailText;
+    const err = new Error(msg);
+    err.status = r.status;
+    err.errorCode = (data && data.error_code) || "";
+    err.correlationId = cid;
+    err.payload = data;
+    err.retryable = r.status >= 500 || r.status === 408 || r.status === 429;
+    throw err;
   }
   return data;
 }
@@ -441,6 +707,7 @@ let pseudoRequestSeq = 0;
 let hexRequestSeq = 0;
 let xrefRequestSeq = 0;
 let segmentsRequestSeq = 0;
+let entriesRequestSeq = 0;
 let disasmRequestSeq = 0;
 
 function invalidateStaticPaneRequests() {
@@ -450,6 +717,7 @@ function invalidateStaticPaneRequests() {
   hexRequestSeq += 1;
   xrefRequestSeq += 1;
   segmentsRequestSeq += 1;
+  entriesRequestSeq += 1;
   disasmRequestSeq += 1;
 }
 
@@ -476,13 +744,14 @@ async function openFile(path) {
   const requestSeq = ++openRequestSeq;
   stringsRequestSeq += 1;
   invalidateStaticPaneRequests();
+  abortWorkspaceRequests("static", "switch-file");
   if (S.meta && S.meta.path !== path) {
     // 切换静态目标：先关闭旧目标并结束 Ghidra worker，避免 JVM 原生内存累积
     await staticClose(true, false);
   }
   if (requestSeq !== openRequestSeq) return;
   setOpenBusy(true);
-  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
+  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = S.entriesLoaded = false;
   S.strings = [];
   S.searchResults = [];
   try {
@@ -677,7 +946,7 @@ async function staticClose(silent = false, invalidate = true) {
   S.lastDisasmLines = [];
   S.funcs = []; S.imports = []; S.names = []; S.strings = []; S.searchResults = [];
   S.funcMap = new Map(); S.symMap = new Map();
-  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
+  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = S.entriesLoaded = false;
   S.namesLoaded = false;
   if (window.taNavClear) window.taNavClear();
   if (window.taOnStaticClosed) window.taOnStaticClosed();
@@ -693,6 +962,8 @@ async function staticClose(silent = false, invalidate = true) {
   $("#strList").innerHTML = ""; $("#strCount").textContent = "";
   $("#searchList").innerHTML = ""; $("#searchCount").textContent = "";
   $("#impList").innerHTML = ""; $("#segList").innerHTML = "";
+  const entryList = $("#entryList"); if (entryList) entryList.innerHTML = "";
+  const entryCount = $("#entryCount"); if (entryCount) entryCount.textContent = "";
   $("#disasm").innerHTML = ""; $("#disasm").classList.add("hidden");
   const cfgBox = $("#cfgGraph");
   if (cfgBox) cfgBox.innerHTML = "";
@@ -729,7 +1000,7 @@ async function onOpened(meta, requestSeq = openRequestSeq) {
   S.stringsTruncated = false;
   S.funcMap = new Map();
   S.symMap = new Map();
-  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = false;
+  S.stringsLoaded = S.importsLoaded = S.segmentsLoaded = S.entriesLoaded = false;
   S.namesLoaded = false;
   S.dbgCur = 0;
   $("#nameList").innerHTML = "";
@@ -1187,8 +1458,10 @@ function wireTabs() {
     const b = e.target.closest("button"); if (!b) return;
     $$("#leftTabs button").forEach((x) => x.classList.toggle("active", x === b));
     const id = b.dataset.tab;
-    $$(".tabbody .pane").forEach((p) => p.classList.remove("active"));
-    $("#pane" + id[0].toUpperCase() + id.slice(1)).classList.add("active");
+    $$("#left .tabbody .pane").forEach((p) => p.classList.remove("active"));
+    const targetPane = $("#pane" + id[0].toUpperCase() + id.slice(1));
+    if (targetPane) targetPane.classList.add("active");
+    if (id === "entries") loadEntries();
     if (id === "names") loadNames();
     if (id === "strings") loadStrings();
     if (id === "search") setTimeout(() => { const el = $("#searchPattern"); if (el) el.focus(); }, 20);
@@ -1367,6 +1640,34 @@ async function loadImports(requestSeq = openRequestSeq) {
     $("#impList").innerHTML = parts.join("") || `<div class="panehint">没有导入表</div>`;
   } catch (e) {
     S.importsLoaded = false;
+    toast(e.message, "error");
+  }
+}
+
+async function loadEntries() {
+  if (S.entriesLoaded || !S.meta) return;
+  S.entriesLoaded = true;
+  const epoch = staticViewEpoch;
+  const requestSeq = ++entriesRequestSeq;
+  const path = S.meta.path;
+  const box = $("#entryList");
+  const foot = $("#entryCount");
+  if (box) box.innerHTML = `<div class="panehint">读取入口与导出…</div>`;
+  try {
+    const data = await api("/api/static/entries");
+    if (epoch !== staticViewEpoch || requestSeq !== entriesRequestSeq || !S.meta || S.meta.path !== path) return;
+    const rows = data.entries || [];
+    if (box) {
+      box.innerHTML = rows.map((en) =>
+        `<div class="sitem" data-ea="${en.ea}" title="${esc(en.name || hx(en.ea))}">
+          <span class="sa">${hx(en.ea)}</span>${esc(en.name || "(entry)")}
+        </div>`).join("") || `<div class="panehint">没有入口点或导出表</div>`;
+    }
+    if (foot) foot.textContent = rows.length ? `共 ${rows.length} 项${data.truncated ? "（已截断）" : ""}` : "";
+  } catch (e) {
+    if (epoch !== staticViewEpoch || requestSeq !== entriesRequestSeq || !S.meta || S.meta.path !== path) return;
+    S.entriesLoaded = false;
+    if (box) box.innerHTML = `<div class="panehint">读取入口失败：${esc(e.message)}</div>`;
     toast(e.message, "error");
   }
 }
@@ -1637,6 +1938,10 @@ function renderDebug(st, force) {
   $("#btnDbgPause").disabled = !st.running;
   $("#btnDbgStepIn").disabled = !st.stopped || st.exited;
   $("#btnDbgStepOver").disabled = !st.stopped || st.exited;
+  const btnStepInI = $("#btnDbgStepInI");
+  if (btnStepInI) btnStepInI.disabled = !st.stopped || st.exited;
+  const btnStepOverI = $("#btnDbgStepOverI");
+  if (btnStepOverI) btnStepOverI.disabled = !st.stopped || st.exited;
   $("#btnDbgStepOut").disabled = !st.stopped || st.exited;
   $("#btnDbgStop").disabled = !st.active;
   $("#btnAttach").disabled = !st.active;
@@ -2063,6 +2368,54 @@ async function emuInstallGdb() {
   await emuRefresh();
 }
 
+let emuInspectSeq = 0;
+
+async function emuInspectElf(explicitPath) {
+  const inp = $("#emuElf");
+  const infoBox = $("#emuElfInfo") || $("#emuHint");
+  const path = String(explicitPath != null ? explicitPath : (inp ? inp.value : "")).trim().replace(/^"|"$/g, "");
+  if (!path) {
+    emuInspectSeq += 1;
+    if (infoBox && infoBox.id === "emuElfInfo") { infoBox.textContent = ""; infoBox.classList.add("hidden"); }
+    toast("请先选择或输入 ELF 路径", "error");
+    return null;
+  }
+  const seq = ++emuInspectSeq;
+  if (infoBox) { infoBox.classList.remove("hidden", "err"); infoBox.textContent = "正在读取 ELF 头…"; }
+  try {
+    const info = await api(`/api/emu/elf?path=${encodeURIComponent(path)}`);
+    const cur = (inp ? inp.value : "").trim().replace(/^"|"$/g, "");
+    if (seq !== emuInspectSeq || (cur && cur !== path)) return null;
+    const rec = (info.qemu || []).join(" / ") || "无默认 qemu-user";
+    const sel = $("#emuQemu");
+    if (sel && info.qemu && info.qemu.length) {
+      const want = info.qemu.map((n) => n.toLowerCase());
+      for (const opt of Array.from(sel.options || [])) {
+        const val = String(opt.value || opt.textContent || "").toLowerCase();
+        if (want.some((w) => val === w || val.endsWith("/" + w) || val.endsWith("\\" + w) || val.endsWith(w + ".exe"))) {
+          sel.value = opt.value;
+          break;
+        }
+      }
+    }
+    if (infoBox) {
+      infoBox.classList.remove("hidden", "err");
+      const msg = `ELF${info.bits} ${info.endian} · ${info.arch} (machine ${info.machine}) · 推荐 ${rec}` + (info.note ? ` · ${info.note}` : "");
+      infoBox.textContent = msg;
+    }
+    return info;
+  } catch (e) {
+    if (seq !== emuInspectSeq) return null;
+    if (infoBox) {
+      infoBox.classList.remove("hidden");
+      infoBox.classList.add("err");
+      infoBox.textContent = "ELF 识别失败：" + e.message;
+    }
+    toast(e.message, "error", 4000);
+    return null;
+  }
+}
+
 async function emuStart() {
   const elf = ($("#emuElf").value || "").trim().replace(/^"|"$/g, "");
   if (!elf) { toast("请填写或选择固件里的 ELF", "error"); return null; }
@@ -2190,6 +2543,13 @@ function wireEvents() {
     const it = e.target.closest(".sitem"); if (!it) return;
     gotoEA(Number(it.dataset.ea));
   });
+  const entryListEl = $("#entryList");
+  if (entryListEl) {
+    entryListEl.addEventListener("click", (e) => {
+      const it = e.target.closest(".sitem"); if (!it) return;
+      gotoEA(Number(it.dataset.ea));
+    });
+  }
   $("#segList").addEventListener("click", (e) => {
     const it = e.target.closest(".sitem"); if (!it) return;
     S.curEA = Number(it.dataset.ea);
@@ -2225,6 +2585,10 @@ function wireEvents() {
   $("#btnDbgRun").addEventListener("click", () => dbgAction(() => api("/api/debug/run", { method: "POST", body: { args: $("#dbgArgs").value, stdin: ($("#dbgStdin").value || "").trim() } }), "已运行"));
   $("#btnDbgStdin").addEventListener("click", () => openBrowse("stdin"));
   $("#btnEmuBrowse").addEventListener("click", () => openBrowse("emu"));
+  const btnEmuInspect = $("#btnEmuInspect");
+  if (btnEmuInspect) btnEmuInspect.addEventListener("click", () => emuInspectElf());
+  const emuElfInput = $("#emuElf");
+  if (emuElfInput) emuElfInput.addEventListener("keydown", (e) => { if (e.key === "Enter") emuInspectElf(); });
   $("#btnEmuStart").addEventListener("click", emuStart);
   $("#btnEmuConnect").addEventListener("click", emuConnect);
   $("#btnEmuStop").addEventListener("click", emuStop);
@@ -2240,6 +2604,10 @@ function wireEvents() {
   $("#btnFwStrings").addEventListener("click", fwShowStrings);
   $("#btnFwHealth").addEventListener("click", () => fwRunHealth());
   $("#btnFwDiff").addEventListener("click", fwToggleDiff);
+  const btnFwDiffBrowseA = $("#btnFwDiffBrowseA");
+  if (btnFwDiffBrowseA) btnFwDiffBrowseA.addEventListener("click", () => openBrowse("dir", "#fwDiffA"));
+  const btnFwDiffBrowseB = $("#btnFwDiffBrowseB");
+  if (btnFwDiffBrowseB) btnFwDiffBrowseB.addEventListener("click", () => openBrowse("dir", "#fwDiffB"));
   $("#btnFwDiffRun").addEventListener("click", fwRunDiff);
   $("#btnFwDiffClose").addEventListener("click", () => $("#fwDiffBar").classList.add("hidden"));
   $("#btnFwReveal").addEventListener("click", fwRevealCreds);
@@ -2268,6 +2636,10 @@ function wireEvents() {
   $("#btnDbgPause").addEventListener("click", () => dbgAction(() => api("/api/debug/interrupt", { method: "POST" }), "已暂停"));
   $("#btnDbgStepIn").addEventListener("click", () => dbgAction(() => api("/api/debug/step/in", { method: "POST" })));
   $("#btnDbgStepOver").addEventListener("click", () => dbgAction(() => api("/api/debug/step/over", { method: "POST" })));
+  const btnDbgStepInI = $("#btnDbgStepInI");
+  if (btnDbgStepInI) btnDbgStepInI.addEventListener("click", () => dbgAction(() => api("/api/debug/step/stepi", { method: "POST" })));
+  const btnDbgStepOverI = $("#btnDbgStepOverI");
+  if (btnDbgStepOverI) btnDbgStepOverI.addEventListener("click", () => dbgAction(() => api("/api/debug/step/nexti", { method: "POST" })));
   $("#btnDbgStepOut").addEventListener("click", () => dbgAction(() => api("/api/debug/step/out", { method: "POST" })));
   $("#btnDbgStop").addEventListener("click", () => dbgAction(() => api("/api/debug/stop", { method: "POST" }), "调试会话已结束"));
   $("#btnRefreshDbg").addEventListener("click", () => refreshDebug(true));
@@ -2481,9 +2853,27 @@ function wireEvents() {
     const addr = $("#memAddr").value.trim() || "0x0";
     const len = parseInt($("#memLen").value, 10) || 256;
     try {
-      const r = await api("/api/debug/mem/read", { method: "POST", body: { addr, len } });
+      let r;
+      try {
+        r = await api("/api/debug/mem/read", { method: "POST", body: { addr, len } });
+      } catch (e) {
+        if (e && e.status === 409 && e.payload && e.payload.requires_confirmation) {
+          const regs = (e.payload.read_sensitive_registers || [])
+            .map((x) => `${x.name} (${x.addr_hex}, ${x.read_action || "副作用"})：${x.read_side_effect || ""}`)
+            .join("\n");
+          if (!confirm(`⚠️ 该地址范围命中具有读取副作用的硬件寄存器：\n${regs}\n\n读取可能弹出 RX FIFO 或清除粘滞状态位。确定仍要读取？`)) {
+            status("已取消读取敏感寄存器");
+            return;
+          }
+          r = await api("/api/debug/mem/read", { method: "POST", body: { addr, len, confirm_side_effect: true } });
+        } else {
+          throw e;
+        }
+      }
       $("#memDump").textContent = (r.lines || []).join("\n");
-      status(`已读取 ${r.size} 字节 @ ${hx(r.addr)}`);
+      const warnSuffix = (r.side_effect_warnings && r.side_effect_warnings.length)
+        ? ` · ⚠ 含 ${r.side_effect_warnings.length} 个读敏感寄存器` : "";
+      status(`已读取 ${r.size} 字节 @ ${hx(r.addr)}${warnSuffix}`);
     } catch (e) { toast(e.message, "error"); }
   });
   $("#btnMemWrite").addEventListener("click", async () => {
@@ -2634,6 +3024,13 @@ async function openBrowse(mode = "open", targetSelector = "") {
   const requestSeq = ++browseRequestSeq;
   browseMode = mode;
   browseInputSelector = targetSelector || "";
+  const selInput = $("#browseSelected");
+  const openBtn = $("#btnBrowseOpen");
+  if (selInput) {
+    selInput.value = "";
+    selInput.placeholder = mode === "dir" ? "留空则使用当前浏览目录" : "选中的文件";
+  }
+  if (openBtn) openBtn.textContent = mode === "dir" ? "选择此目录" : "打开";
   openModal("browseModal");
   let start = S.settings.last_path || "";
   if (start) start = start.replace(/[\\/][^\\/]*$/, "") || start;
@@ -2689,6 +3086,7 @@ function wireBrowse() {
       }
       if (browseMode === "emu") {
         $("#emuElf").value = file.dataset.file;
+        emuInspectElf(file.dataset.file);
         return;
       }
       if (browseMode === "fw") {
@@ -2728,15 +3126,22 @@ function wireBrowse() {
     }
   });
   $("#btnBrowseOpen").addEventListener("click", () => {
-    const p = $("#browseSelected").value.trim();
-    if (!p) { toast("先选中文件", "error"); return; }
+    const raw = $("#browseSelected").value.trim();
+    const p = browseMode === "dir" ? (raw || browseCurrent) : raw;
+    if (!p) { toast(browseMode === "dir" ? "先进入或输入目录" : "先选中文件", "error"); return; }
     closeModal("browseModal");
+    if (browseMode === "dir" && browseInputSelector) {
+      const inp = $(browseInputSelector);
+      if (inp) inp.value = p;
+      return;
+    }
     if (browseMode === "stdin") {
       $("#dbgStdin").value = p;
       return;
     }
     if (browseMode === "emu") {
       $("#emuElf").value = p;
+      emuInspectElf(p);
       return;
     }
     if (browseMode === "fw") {
@@ -2824,7 +3229,7 @@ async function openHardware(path) {
     S.hw.audit = null;
     S.hw.cross = null;
     S.hw.pipeline = null;
-    S.hw.evidenceFilter = { query: "", layer: "", provenance: "", minConfidence: "", expanded: false };
+    S.hw.evidenceFilter = { query: "", layer: "", provenance: "", verification: "", minConfidence: "", expanded: false };
     S.hw.evidenceZoom = 1;
     S.hw.crossRunSeq = (S.hw.crossRunSeq || 0) + 1;
     S.hw.resumeSeq = (S.hw.resumeSeq || 0) + 1;
@@ -3396,9 +3801,20 @@ const EVIDENCE_PROVENANCE_LABEL = {
   unknown: "未知",
 };
 
+const EVIDENCE_VERIFICATION_LABEL = {
+  unverified: "待核验",
+  analyst_verified: "分析师已核验",
+  refuted: "已反驳",
+  confirmed_by_runtime: "运行时已确认",
+};
+
 function evidenceProvenanceLabel(value) {
   const key = String(value || "").toLowerCase();
   return EVIDENCE_PROVENANCE_LABEL[key] || "";
+}
+
+function evidenceVerificationLabel(value) {
+  return EVIDENCE_VERIFICATION_LABEL[String(value || "unverified").toLowerCase()] || "待核验";
 }
 
 function hwEvidenceNodeLabel(node) {
@@ -3413,6 +3829,7 @@ function hwEvidenceFilterValue(node, key) {
     return layer === "model" ? "models" : layer;
   }
   if (key === "provenance") return String(node.provenance || "").toLowerCase();
+  if (key === "verification") return String(node.verification_status || "unverified").toLowerCase();
   return [node.evidence_id, node.label, node.source_path, node.source_name, node.address,
     node.offset, node.partition, node.designator, node.net, node.node, node.register]
     .filter((value) => value !== undefined && value !== null && value !== "")
@@ -3425,6 +3842,7 @@ function hwEvidenceMatches(node, filter) {
   if (query && !hwEvidenceFilterValue(node, "query").includes(query)) return false;
   if (f.layer && hwEvidenceFilterValue(node, "layer") !== String(f.layer).toLowerCase()) return false;
   if (f.provenance && hwEvidenceFilterValue(node, "provenance") !== String(f.provenance).toLowerCase()) return false;
+  if (f.verification && hwEvidenceFilterValue(node, "verification") !== String(f.verification).toLowerCase()) return false;
   if (f.minConfidence !== "" && f.minConfidence !== undefined) {
     const threshold = Number(f.minConfidence);
     const confidence = Number(node && node.confidence);
@@ -3492,21 +3910,24 @@ function hwEvidenceGraphHtml(pipe) {
     const rawLayer = String(node.layer || "firmware").toLowerCase();
     const layer = rawLayer === "model" ? "models" : rawLayer;
     const provenance = evidenceProvenanceLabel(node.provenance);
+    const verification = evidenceVerificationLabel(node.verification_status);
     return `<button type="button" class="evidence-node ev-layer-${esc(layer)}${low}" data-evidence-node="${esc(node.evidence_id)}" style="left:${(pos.x / 1000 * 100).toFixed(2)}%;top:${pos.y}px;width:22%;" title="${esc(node.label || node.evidence_id)}">
       <span class="evidence-node-layer">${esc(EVIDENCE_LAYER_LABEL[layer] || layer)}</span>
       <span class="evidence-node-label">${esc(hwEvidenceNodeLabel(node))}</span>
-      <span class="evidence-node-id">${esc(node.evidence_id)} · ${Number.isFinite(confidence) ? confidence.toFixed(2) : "?"}${provenance ? ` · ${esc(provenance)}` : ""}</span>
+      <span class="evidence-node-id">${esc(node.evidence_id)} · ${Number.isFinite(confidence) ? confidence.toFixed(2) : "?"}${provenance ? ` · ${esc(provenance)}` : ""} · ${esc(verification)}</span>
     </button>`;
   }).join("");
   const hidden = Math.max(0, filteredNodes.length - visible.length);
   const counts = layerOrder.map((layer) => `${EVIDENCE_LAYER_LABEL[layer]} ${groups.get(layer).length}`).join(" · ");
   const selectedLayer = String(filter.layer || "");
   const selectedProvenance = String(filter.provenance || "");
+  const selectedVerification = String(filter.verification || "");
   const selectedMinConfidence = String(filter.minConfidence || "");
   const filterHtml = `<div class="evidence-graph-filters" role="group" aria-label="证据图筛选">
     <input class="text" data-evidence-filter="query" value="${esc(filter.query || "")}" placeholder="搜索 evidence_id、标签、路径、地址" aria-label="搜索证据">
     <select data-evidence-filter="layer" aria-label="按层筛选"><option value="">全部层</option>${layerOrder.map((layer) => `<option value="${layer}"${selectedLayer === layer ? " selected" : ""}>${esc(EVIDENCE_LAYER_LABEL[layer])}</option>`).join("")}</select>
     <select data-evidence-filter="provenance" aria-label="按来源筛选"><option value="">全部来源</option>${Object.entries(EVIDENCE_PROVENANCE_LABEL).map(([key, label]) => `<option value="${key}"${selectedProvenance === key ? " selected" : ""}>${esc(label)}</option>`).join("")}</select>
+    <select data-evidence-filter="verification" aria-label="按验证状态筛选"><option value="">全部验证状态</option>${Object.entries(EVIDENCE_VERIFICATION_LABEL).map(([key, label]) => `<option value="${key}"${selectedVerification === key ? " selected" : ""}>${esc(label)}</option>`).join("")}</select>
     <select data-evidence-filter="minConfidence" aria-label="最低置信度"><option value="">任意置信度</option><option value="0.5"${selectedMinConfidence === "0.5" ? " selected" : ""}>≥ 0.50</option><option value="0.8"${selectedMinConfidence === "0.8" ? " selected" : ""}>≥ 0.80</option></select>
     <button type="button" class="ghost small" data-evidence-filter-clear>清除筛选</button>
     <span class="dim small" data-evidence-zoom-label>图缩放 ${Math.round(zoom * 100)}%</span>
@@ -3543,15 +3964,32 @@ function hwEvidenceNodeDetail(node) {
   ];
   const provenance = evidenceProvenanceLabel(node.provenance);
   if (provenance) rows.push(`证据来源 <span class="chip ${node.provenance === "unknown" ? "err" : node.provenance === "inferred" ? "busy" : "gray"}">${esc(provenance)}</span>`);
+  const verification = String(node.verification_status || "unverified").toLowerCase();
+  rows.push(`验证状态 <span class="chip ${verification === "confirmed_by_runtime" || verification === "analyst_verified" ? "ok" : verification === "refuted" ? "err" : "busy"}">${esc(evidenceVerificationLabel(verification))}</span>`);
+  if (node.confidence_capped) {
+    rows.push(`<span class="chip busy">置信度已封顶</span> <span class="dim small">${esc(node.confidence_cap_reason || "加载基址尚未核验，不可视为 confirmed")}</span>`);
+  }
+  if (node.read_sensitive) {
+    rows.push(`<span class="chip err">⚠ 读敏感寄存器 (${esc(node.read_action || "side-effect")})</span>`);
+  }
   if (node.source_path) rows.push(`来源 <code>${esc(node.source_path)}</code>`);
   const meta = ["partition", "offset", "size", "designator", "net", "node", "address", "register", "format",
-    "validation_status", "source_offset", "source_size", "next_scan_offset", "next_scan_size"]
+    "validation_status", "source_offset", "source_size", "next_scan_offset", "next_scan_size", "verification_status",
+    "access_type", "insn_ea", "svd_defined", "verified_by", "verified_at", "verification_note"]
     .filter((key) => node[key] !== undefined && node[key] !== null && node[key] !== "")
     .map((key) => `${esc(key)}=${esc(String(node[key]))}`);
   if (meta.length) rows.push(`<span class="dim small">${meta.join(" · ")}</span>`);
   const rawLayer = String(node.layer || "").toLowerCase();
   const layer = rawLayer === "model" ? "models" : rawLayer;
   const actions = [];
+  const eidEsc = esc(node.evidence_id || "");
+  if (eidEsc) {
+    actions.push(`<button class="ghost small" data-evidence-verify="${eidEsc}" data-verify-status="analyst_verified">✓ 分析师核验</button>`);
+    actions.push(`<button class="ghost small" data-evidence-verify="${eidEsc}" data-verify-status="refuted">✕ 标为反驳</button>`);
+    if (verification !== "unverified") {
+      actions.push(`<button class="ghost small" data-evidence-verify="${eidEsc}" data-verify-status="unverified">重置待核验</button>`);
+    }
+  }
   if (layer === "firmware" && node.source_path) {
     const source = esc(node.source_path);
     if (S.meta && S.meta.path === node.source_path && node.address) {
@@ -3752,8 +4190,66 @@ function hwRenderPipelineSection(pipe) {
       }).join("")
     : "";
 
+  const aspace = sFw.address_space || null;
+  const pidx = sFw.peripheral_index || null;
+  const asPolicy = (pipe.evidence_graph && pipe.evidence_graph.address_space_policy) || {};
+  const asStatus = String((aspace && aspace.verification_status) || asPolicy.status || "unspecified").toLowerCase();
+  const asChipCls = (asStatus === "analyst_verified" || asStatus === "confirmed_by_runtime") ? "ok" : (asStatus === "refuted" ? "err" : "busy");
+  const addressSpaceHtml = (aspace || (pidx && pidx.accesses && pidx.accesses.length)) ? `<div class="hwcrossblock" data-address-space-bar>
+    <div class="hwname">地址空间假设与证据图资产
+      <span class="chip ${asChipCls}">${esc(evidenceVerificationLabel(asStatus))}</span>
+      ${aspace && aspace.load_base ? `<span class="chip gray mono">load_base=${esc(aspace.load_base)}</span>` : '<span class="chip busy">未指定基址</span>'}
+      ${aspace && aspace.runtime_base ? `<span class="chip gray mono">runtime=${esc(aspace.runtime_base)}</span>` : ""}
+      ${asPolicy.confidence_cap && asPolicy.confidence_cap < 0.95 ? `<span class="chip busy">Join 置信度封顶 ≤ ${Number(asPolicy.confidence_cap).toFixed(2)}</span>` : ""}
+    </div>
+    ${asPolicy.confidence_cap_reason ? `<div class="dim small">${esc(asPolicy.confidence_cap_reason)}</div>` : ""}
+    <div class="evidence-node-actions" style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap">
+      <button type="button" class="ghost small" data-as-verify="analyst_verified">✓ 确认当前加载基址</button>
+      <button type="button" class="ghost small" data-as-verify="refuted">✕ 反驳基址假设</button>
+      <button type="button" class="ghost small" data-evidence-export="json">导出证据图 JSON (v1.1)</button>
+      <button type="button" class="ghost small" data-evidence-export="sqlite">导出 SQLite 证据库</button>
+    </div>
+  </div>` : `<div class="hwcrossblock"><div class="evidence-node-actions" style="display:flex;gap:6px;flex-wrap:wrap">
+    <button type="button" class="ghost small" data-evidence-export="json">导出证据图 JSON (v1.1)</button>
+    <button type="button" class="ghost small" data-evidence-export="sqlite">导出 SQLite 证据库</button>
+  </div></div>`;
+
+  const pMode = S.hw.mmioIndexView || "peripheral";
+  const byPeriph = (pidx && Array.isArray(pidx.by_peripheral)) ? pidx.by_peripheral : [];
+  const byFunc = (pidx && Array.isArray(pidx.by_function)) ? pidx.by_function : [];
+  let mmioIndexHtml = "";
+  if (byPeriph.length || byFunc.length) {
+    const pSum = (pidx && pidx.summary) || {};
+    const bodyHtml = pMode === "function"
+      ? byFunc.slice(0, 24).map((fn) => `<div class="pipe-hop">
+          <span class="ph-badge mono">${esc(fn.function_ea_hex || "?")}</span>
+          <div class="ph-body">
+            <div class="ph-lbl">${esc(fn.function_name)} <span class="chip gray">${fn.access_count} 次访问</span>${fn.read_sensitive_count ? ` <span class="chip err">⚠ ${fn.read_sensitive_count} 读敏感</span>` : ""}</div>
+            <div class="ph-det">${(fn.accesses || []).slice(0, 6).map((a) => `<code>${esc(a.register)}</code> [${esc(a.access_type)}, conf=${Number(a.confidence).toFixed(2)}${a.gpio_bits && a.gpio_bits.length ? `, bit=${a.gpio_bits.join(",")}` : ""}]`).join(" · ")}</div>
+          </div>
+          ${fn.function_ea != null ? `<button class="ghost small" data-pipe-act="static_goto" data-pipe-val="${esc(String(fn.function_ea))}">跳转</button>` : ""}
+        </div>`).join("")
+      : byPeriph.slice(0, 24).map((p) => `<div class="pipe-hop">
+          <span class="ph-badge">${esc(p.peripheral)}</span>
+          <div class="ph-body">
+            <div class="ph-lbl">${esc(p.peripheral)} <span class="mono dim">${esc(p.base_hex || "")}</span> · <span class="chip gray">${p.function_count} 函数</span>${p.read_sensitive_count ? ` <span class="chip err">⚠ 读敏感</span>` : ""}${p.board_nets && p.board_nets.length ? ` · 板图 ${esc(p.board_nets.slice(0, 2).join(", "))}` : ""}</div>
+            <div class="ph-det">${(p.registers || []).slice(0, 6).map((r) => `<code>${esc(r.register)}</code> (${esc(r.mmio_hex)}${r.read_sensitive ? " ⚠" : ""}) ← ${(r.functions || []).slice(0, 3).map((f) => `${esc(f.function_name)}[${esc(f.access_type)}]`).join(", ")}`).join(" ; ")}</div>
+          </div>
+        </div>`).join("");
+    mmioIndexHtml = `<div class="hwcrossblock" data-mmio-index-panel>
+      <div class="hwname">外设访问指纹双向索引
+        <span class="chip ok">${pSum.peripherals_total || byPeriph.length} 外设</span>
+        <span class="chip gray">${pSum.functions_total || byFunc.length} 函数</span>
+        <span class="chip gray">${pSum.accesses_total || 0} 访问</span>
+        <button type="button" class="ghost small${pMode === "peripheral" ? " on" : ""}" data-mmio-view="peripheral">按外设 → 函数</button>
+        <button type="button" class="ghost small${pMode === "function" ? " on" : ""}" data-mmio-view="function">按函数 → 外设</button>
+      </div>
+      <div class="pipe-hops">${bodyHtml}</div>
+    </div>`;
+  }
+
   const graphHtml = hwEvidenceGraphHtml(pipe);
-  return barHtml + graphHtml +
+  return barHtml + addressSpaceHtml + mmioIndexHtml + graphHtml +
     (chains.length ? `<div class="panehint hwaudithead">跨层因果链路（${chains.length}）</div>` + chainHtml : "") +
     cfHtml;
 }
@@ -4801,7 +5297,7 @@ async function hwSyncState() {
     S.hw.audit = null;
     S.hw.cross = null;
     S.hw.pipeline = null;
-    S.hw.evidenceFilter = { query: "", layer: "", provenance: "", minConfidence: "", expanded: false };
+    S.hw.evidenceFilter = { query: "", layer: "", provenance: "", verification: "", minConfidence: "", expanded: false };
     S.hw.evidenceZoom = 1;
     S.hw.zoom = 1;
     S.hw.hiddenLayers = new Set();
@@ -4828,6 +5324,7 @@ async function hwClose() {
   // slow close cannot let an in-flight probe repopulate the panel.
   S.hw.serialSeq = (S.hw.serialSeq || 0) + 1;
   S.hw.debugSeq = (S.hw.debugSeq || 0) + 1;
+  abortWorkspaceRequests("hardware", "close");
   const serialResult = $("#hwSerialResult");
   if (serialResult) serialResult.textContent = "";
   const serialPass = $("#hwSerialPass");
@@ -4840,7 +5337,7 @@ async function hwClose() {
   S.hw.state = null;
   S.hw.cross = null;
   S.hw.pipeline = null;
-  S.hw.evidenceFilter = { query: "", layer: "", provenance: "", minConfidence: "", expanded: false };
+  S.hw.evidenceFilter = { query: "", layer: "", provenance: "", verification: "", minConfidence: "", expanded: false };
   S.hw.evidenceZoom = 1;
   $("#hwPath").value = "";
   const closeAbort = typeof AbortController === "function" ? new AbortController() : null;
@@ -4932,6 +5429,16 @@ function wireHardware() {
   });
   const pipeFillBtn = $("#btnHwPipeFill");
   if (pipeFillBtn) pipeFillBtn.addEventListener("click", () => { hwCrossPrefill(true); toast("已填入当前已打开的各层资产路径", "ok", 1800); });
+  const hwCrossBrowsers = [
+    ["#btnHwCrossBrowseHwmap", "input", "#hwCrossHwmap"],
+    ["#btnHwCrossBrowseFw", "input", "#hwCrossFw"],
+    ["#btnHwCrossBrowseRoot", "dir", "#hwCrossRoot"],
+    ["#btnHwCrossBrowseModel", "input", "#hwCrossModel"],
+  ];
+  for (const [btnSel, mode, inpSel] of hwCrossBrowsers) {
+    const btn = $(btnSel);
+    if (btn) btn.addEventListener("click", () => openBrowse(mode, inpSel));
+  }
   const pipeSarifBtn = $("#btnHwPipeSarif");
   if (pipeSarifBtn) pipeSarifBtn.addEventListener("click", hwDownloadSarif);
   const sessionsBtn = $("#btnHwSessions");
@@ -4947,7 +5454,7 @@ function wireHardware() {
   $("#hwCross").addEventListener("click", async (e) => {
     const clearFilter = e.target.closest("[data-evidence-filter-clear]");
     if (clearFilter) {
-      S.hw.evidenceFilter = { query: "", layer: "", provenance: "", minConfidence: "", expanded: false };
+      S.hw.evidenceFilter = { query: "", layer: "", provenance: "", verification: "", minConfidence: "", expanded: false };
       S.hw.evidenceZoom = 1;
       hwRenderCross();
       return;
@@ -4964,6 +5471,73 @@ function wireHardware() {
       const action = zoom.dataset.evidenceZoom;
       const next = action === "in" ? current + .25 : action === "out" ? current - .25 : 1;
       S.hw.evidenceZoom = Math.max(.5, Math.min(2, Math.round(next * 100) / 100));
+      hwRenderCross();
+      return;
+    }
+    const verifyBtn = e.target.closest("[data-evidence-verify]");
+    if (verifyBtn) {
+      const eid = verifyBtn.dataset.evidenceVerify;
+      const st = verifyBtn.dataset.verifyStatus;
+      try {
+        const res = await api("/api/evidence/verify", {
+          method: "POST",
+          body: { evidence_id: eid, verification_status: st, actor: "analyst" },
+        });
+        const graph = S.hw.pipeline && S.hw.pipeline.evidence_graph;
+        if (graph && Array.isArray(graph.nodes) && res && res.node) {
+          const idx = graph.nodes.findIndex((n) => String(n.evidence_id) === eid);
+          if (idx >= 0) graph.nodes[idx] = res.node;
+        }
+        hwRenderCross();
+        if (res && res.node) await hwEvidenceSelect(res.node);
+        toast(`已更新节点核验状态为 ${evidenceVerificationLabel(st)}`, "ok");
+      } catch (err) { toast(err.message, "error"); }
+      return;
+    }
+    const asVerifyBtn = e.target.closest("[data-as-verify]");
+    if (asVerifyBtn) {
+      const nextStatus = asVerifyBtn.dataset.asVerify;
+      const curAs = (S.hw.pipeline && S.hw.pipeline.stages && S.hw.pipeline.stages.firmware && S.hw.pipeline.stages.firmware.address_space) || {};
+      const inputBase = nextStatus === "analyst_verified"
+        ? (prompt("确认静态加载基址（留空保持当前值）：", curAs.load_base || "0x08000000") ?? "")
+        : (curAs.load_base || "");
+      try {
+        const res = await api("/api/pipeline/address-space", {
+          method: "POST",
+          body: {
+            load_base: String(inputBase || curAs.load_base || "").trim(),
+            verification_status: nextStatus,
+            mapping_source: nextStatus === "analyst_verified" ? "analyst_confirmed" : "analyst_refuted",
+          },
+        });
+        if (res && res.report) S.hw.pipeline = res.report;
+        hwRenderCross();
+        toast(`地址空间状态已更新为 ${evidenceVerificationLabel(nextStatus)}`, "ok");
+      } catch (err) { toast(err.message, "error"); }
+      return;
+    }
+    const exportBtn = e.target.closest("[data-evidence-export]");
+    if (exportBtn) {
+      const kind = exportBtn.dataset.evidenceExport;
+      try {
+        if (kind === "sqlite") {
+          const r = await api("/api/pipeline/evidence.sqlite", { method: "POST", body: {} });
+          toast(`已导出 SQLite 证据库（${r.nodes} 节点 / ${r.edges} 边）：${r.path}`, "ok", 5500);
+        } else {
+          const r = await api("/api/pipeline/evidence.json", { method: "POST", body: {} });
+          const blob = new Blob([JSON.stringify(r, null, 2)], { type: "application/json;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url; a.download = "takeapart-evidence-graph.json"; a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          toast("已导出版本化证据图 JSON (v1.1)", "ok");
+        }
+      } catch (err) { toast(err.message, "error"); }
+      return;
+    }
+    const mmioViewBtn = e.target.closest("[data-mmio-view]");
+    if (mmioViewBtn) {
+      S.hw.mmioIndexView = mmioViewBtn.dataset.mmioView || "peripheral";
       hwRenderCross();
       return;
     }
@@ -6054,8 +6628,11 @@ async function agQuickOverview() {
   btn.disabled = true;
   btn.textContent = "剖析中…";
   try {
-    const r = await api("/api/agent/quick", {
-      method: "POST", body: {
+    const r = await launchTask("/api/agent/quick", {
+      method: "POST",
+      workspace: "agent",
+      longTask: true,
+      body: {
         scope: $("#agScope")?.value || "current_target",
         fw_path: S.fwPath || "",
         fw_dir: S.fwLastDir || "",

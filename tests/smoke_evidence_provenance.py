@@ -24,6 +24,9 @@ def main():
     assert any(node["provenance"] == "unknown" for node in graph["nodes"])
     assert all(edge["provenance"] in allowed for edge in graph["edges"])
     assert set(graph["provenance_schema"]) == allowed
+    assert graph["schema_version"] == "1.1"
+    assert "verification_schema" in graph
+    assert all(row["verification_status"] == "unverified" for row in graph["nodes"])
     json.dumps(graph, ensure_ascii=False, allow_nan=False)
 
     legacy = build({"chains": [{"hops": [{"layer": "firmware", "label": "old"}]}]})

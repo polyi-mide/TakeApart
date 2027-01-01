@@ -126,21 +126,103 @@ _MACHO_MAGIC = {
 _MACHO_CPU = {
     7: "x86", 0x01000007: "x86-64", 12: "arm",
     0x0100000C: "arm64", 0x01000012: "arm64_32",
+    18: "ppc", 0x0200000C: "arm64_32",
+}
+_MACHO_FAT_SPECS = {
+    b"\xca\xfe\xba\xbe": ("big", 20, 4),     # FAT_MAGIC
+    b"\xbe\xba\xfe\xca": ("little", 20, 4),  # FAT_CIGAM
+    b"\xca\xfe\xba\xbf": ("big", 32, 8),     # FAT_MAGIC_64
+    b"\xbf\xba\xfe\xca": ("little", 32, 8),  # FAT_CIGAM_64
 }
 
 
-def _parse_macho_header(raw, base=0):
+def _macho_unixthread_pc(raw, cmd_off, cmdsize, order, arch):
+    """Extract thread-state entry PC from LC_UNIXTHREAD without trusting bounds."""
+    if cmdsize < 16 or cmd_off + 16 > len(raw):
+        return None
+    flavor = _u(raw, cmd_off + 8, 4, order) or 0
+    state_off = cmd_off + 16
+    if arch == "x86-64" and flavor == 4 and state_off + 17 * 8 <= cmd_off + cmdsize:
+        return _u(raw, state_off + 16 * 8, 8, order)
+    if arch == "arm64" and flavor == 6 and state_off + 33 * 8 <= cmd_off + cmdsize:
+        return _u(raw, state_off + 32 * 8, 8, order)
+    if arch == "x86" and flavor == 1 and state_off + 11 * 4 <= cmd_off + cmdsize:
+        return _u(raw, state_off + 10 * 4, 4, order)
+    if arch == "arm" and flavor == 1 and state_off + 16 * 4 <= cmd_off + cmdsize:
+        return _u(raw, state_off + 15 * 4, 4, order)
+    return None
+
+
+def _macho_add_addr(base_addr, offset_val):
+    if base_addr is None or offset_val is None:
+        return None
+    val = int(base_addr) + int(offset_val)
+    return val if 0 <= val <= _ADDR_MAX else None
+
+
+def _macho_peek_entry(raw, need, ncmds, sizeofcmds, order, bits, arch):
+    """Scan bounded Mach-O load commands for __TEXT vmaddr and LC_MAIN/LC_UNIXTHREAD."""
+    cmd_off = need
+    cmd_end = min(len(raw), need + sizeofcmds)
+    text_vmaddr = None
+    entryoff = None
+    thread_pc = None
+    for _ in range(min(ncmds, 4096)):
+        if cmd_off + 8 > cmd_end:
+            break
+        cmd = _u(raw, cmd_off, 4, order) or 0
+        cmdsize = _u(raw, cmd_off + 4, 4, order) or 0
+        if cmdsize < 8 or cmd_off + cmdsize > cmd_end:
+            break
+        if cmd == 0x19 and cmdsize >= 72:  # LC_SEGMENT_64
+            segname = raw[cmd_off + 8:cmd_off + 24].split(b"\0", 1)[0].decode("ascii", "replace")
+            if segname == "__TEXT":
+                text_vmaddr = _u(raw, cmd_off + 24, 8, order)
+        elif cmd == 0x1 and cmdsize >= 56:  # LC_SEGMENT
+            segname = raw[cmd_off + 8:cmd_off + 24].split(b"\0", 1)[0].decode("ascii", "replace")
+            if segname == "__TEXT":
+                text_vmaddr = _u(raw, cmd_off + 24, 4, order)
+        elif cmd == 0x80000028 and cmdsize >= 24:  # LC_MAIN
+            entryoff = _u(raw, cmd_off + 8, 8, order)
+        elif cmd == 0x5 and thread_pc is None:  # LC_UNIXTHREAD
+            thread_pc = _macho_unixthread_pc(raw, cmd_off, cmdsize, order, arch)
+        cmd_off += cmdsize
+    if entryoff is not None and text_vmaddr is not None:
+        return _macho_add_addr(text_vmaddr, entryoff) or 0
+    if thread_pc:
+        return thread_pc if 0 <= thread_pc <= _ADDR_MAX else 0
+    return 0
+
+
+def _macho_preferred_slice_key(item):
+    return (0 if item["cpu"] in (0x01000007, 0x0100000C) else 1, item["offset"])
+
+
+def _normalize_macho_proc_hint(proc):
+    key = str(proc or "").strip().lower()
+    if not key:
+        return ""
+    if key in ("arm64", "aarch64", "arm:armv8-a", "arm:armv8a") or key.startswith("aarch64:"):
+        return "arm64"
+    if key in ("x86-64", "x86_64", "x64", "amd64") or "x86:le:64" in key:
+        return "x86-64"
+    if key in ("x86", "i386", "i686") or "x86:le:32" in key:
+        return "x86"
+    if key in ("arm", "armv7", "thumb") or key.startswith("arm:"):
+        return "arm"
+    if key in ("ppc64", "powerpc64") or "powerpc:be:64" in key or "powerpc:le:64" in key:
+        return "ppc64"
+    if key in ("ppc", "powerpc") or key.startswith("powerpc:"):
+        return "ppc"
+    return ""
+
+
+def _parse_macho_header(raw, base=0, total_size=None):
     if len(raw) < 8:
         return None
     magic = bytes(raw[:4])
-    fat_specs = {
-        b"\xca\xfe\xba\xbe": ("big", 20, 4),  # FAT_MAGIC
-        b"\xbe\xba\xfe\xca": ("little", 20, 4),  # FAT_CIGAM
-        b"\xca\xfe\xba\xbf": ("big", 32, 8),  # FAT_MAGIC_64
-        b"\xbf\xba\xfe\xca": ("little", 32, 8),  # FAT_CIGAM_64
-    }
-    if magic in fat_specs:
-        endian, record_size, width = fat_specs[magic]
+    if magic in _MACHO_FAT_SPECS:
+        endian, record_size, width = _MACHO_FAT_SPECS[magic]
         nfat = _u(raw, 4, 4, endian) or 0
         table_size = 8 + nfat * record_size
         if not 0 < nfat <= 32:
@@ -148,8 +230,12 @@ def _parse_macho_header(raw, base=0):
         if table_size > 4096 or len(raw) < table_size:
             return {"format": "Mach-O universal", "valid": False,
                     "reason": "fat 架构记录表不完整"}
+        limit = (int(total_size) if isinstance(total_size, int) and total_size >= len(raw)
+                 else len(raw))
+        slices = []
         for index in range(nfat):
             off = 8 + index * record_size
+            cpu = _u(raw, off, 4, endian) or 0
             payload_off = _u(raw, off + 8, width, endian)
             payload_size = _u(raw, off + 8 + width, width, endian)
             if payload_off is None or payload_size is None or payload_size <= 0:
@@ -161,14 +247,32 @@ def _parse_macho_header(raw, base=0):
             # A fat header is not valid merely because its table fits.  A
             # truncated upload could otherwise be reported as a usable native
             # container while every advertised slice lies past EOF.
-            if payload_off + payload_size > len(raw):
+            if payload_off + payload_size > limit:
                 return {"format": "Mach-O universal", "valid": False,
                         "reason": "fat 架构载荷不完整或超出文件范围"}
-        return {"format": "Mach-O universal", "valid": True, "reason": "",
-                "arch": "universal", "bits": 0,
-                "endianness": endian,
-                "machine": None, "nfat_arch": nfat, "fat64": record_size == 32, "entry": 0,
-                "runtime_entry": _safe_int(base)}
+            slices.append({
+                "arch": _MACHO_CPU.get(cpu, f"cpu-{cpu:#x}"),
+                "cpu": cpu,
+                "offset": payload_off,
+                "size": payload_size,
+            })
+        preferred = sorted(slices, key=_macho_preferred_slice_key)[0]
+        out = {"format": "Mach-O universal", "valid": True, "reason": "",
+               "universal": True, "arch": "universal", "bits": 0,
+               "endianness": endian,
+               "machine": None, "nfat_arch": nfat, "fat64": record_size == 32,
+               "slices": slices, "selected_slice": preferred,
+               "entry": 0, "runtime_entry": _safe_int(base)}
+        if preferred["offset"] + 28 <= len(raw):
+            slice_end = min(len(raw), preferred["offset"] + preferred["size"])
+            sub = _parse_macho_header(raw[preferred["offset"]:slice_end], base=base,
+                                      total_size=preferred["size"])
+            if sub and sub.get("valid") and sub.get("format") in ("Mach-O32", "Mach-O64"):
+                out.update(
+                    arch=sub["arch"], bits=sub["bits"], machine=sub["machine"],
+                    entry=sub["entry"], runtime_entry=sub["runtime_entry"],
+                )
+        return out
     spec = _MACHO_MAGIC.get(magic)
     if spec is None:
         return None
@@ -187,11 +291,271 @@ def _parse_macho_header(raw, base=0):
     valid = 0 < ncmds <= 4096 and sizeofcmds <= 64 * 1024 * 1024
     if valid and len(raw) < need + sizeofcmds:
         valid = False
+    entry = (_macho_peek_entry(raw, need, ncmds, sizeofcmds, order, bits, arch)
+             if valid else 0)
+    base_val = _safe_int(base)
     return {"format": f"Mach-O{bits}", "valid": valid,
             "reason": "" if valid else "Mach-O load commands 不完整或越界",
             "arch": arch, "bits": bits, "endianness": "little" if prefix == "<" else "big",
             "machine": cpu, "ncmds": ncmds, "sizeofcmds": sizeofcmds,
-            "entry": 0, "runtime_entry": _safe_int(base)}
+            "entry": entry, "runtime_entry": (_macho_add_addr(entry, base_val) or base_val) if entry else base_val}
+
+
+def _parse_macho_thin(raw, name, load_base, *, outer_sha="", outer_size=None):
+    """Parse a bounded thin Mach-O 32/64 image into segments, sections, symbols, and entry."""
+    if len(raw) < 8:
+        return None
+    spec = _MACHO_MAGIC.get(bytes(raw[:4]))
+    if spec is None:
+        return None
+    order, bits = spec
+    need = 32 if bits == 64 else 28
+    base = _safe_int(load_base)
+    if len(raw) < need:
+        return {"format": f"Mach-O{bits}", "valid": False, "reason": "Mach-O 头部不完整",
+                "name": _safe_text(name, 256), "arch": "unknown", "bits": bits,
+                "endianness": order, "machine": None, "type": 0, "entry": None,
+                "load_base": base, "segments": [], "symbols": [], "sections": [],
+                "raw_size": outer_size if outer_size is not None else len(raw),
+                "sha256": outer_sha or _sha(raw), "truncated": False,
+                "diagnostics": ["Mach-O 头部不完整"]}
+    cpu = _u(raw, 4, 4, order) or 0
+    filetype = _u(raw, 12, 4, order) or 0
+    ncmds = _u(raw, 16, 4, order) or 0
+    sizeofcmds = _u(raw, 20, 4, order) or 0
+    arch = _MACHO_CPU.get(cpu, f"cpu-{cpu:#x}")
+    valid = 0 < ncmds <= 4096 and sizeofcmds <= 64 * 1024 * 1024 and len(raw) >= need + sizeofcmds
+    diagnostics = []
+    segments = []
+    sections = []
+    section_exec = []  # 1-based section index -> is executable code section
+    symbols = []
+    segment_budget = MAX_IMAGE_BYTES
+    segment_budget_hit = False
+    text_vmaddr = None
+    entryoff = None
+    thread_pc = None
+    symtab_cmd = None
+
+    if not valid:
+        diagnostics.append("Mach-O load commands 不完整或越界")
+    else:
+        cmd_off = need
+        cmd_end = min(len(raw), need + sizeofcmds)
+        for _ in range(min(ncmds, 4096)):
+            if cmd_off + 8 > cmd_end:
+                diagnostics.append("Mach-O load command 表提前结束")
+                break
+            cmd = _u(raw, cmd_off, 4, order) or 0
+            cmdsize = _u(raw, cmd_off + 4, 4, order) or 0
+            if cmdsize < 8 or cmd_off + cmdsize > cmd_end:
+                diagnostics.append("Mach-O load command 长度越界")
+                break
+            if cmd in (0x1, 0x19):  # LC_SEGMENT / LC_SEGMENT_64
+                is64 = cmd == 0x19
+                hdr_len = 72 if is64 else 56
+                sect_len = 80 if is64 else 68
+                if cmdsize >= hdr_len:
+                    segname = raw[cmd_off + 8:cmd_off + 24].split(b"\0", 1)[0].decode("ascii", "replace")
+                    if is64:
+                        vmaddr = _u(raw, cmd_off + 24, 8, order) or 0
+                        vmsize = _u(raw, cmd_off + 32, 8, order) or 0
+                        fileoff = _u(raw, cmd_off + 40, 8, order) or 0
+                        filesize = _u(raw, cmd_off + 48, 8, order) or 0
+                        initprot = _u(raw, cmd_off + 60, 4, order) or 0
+                        nsects = _u(raw, cmd_off + 64, 4, order) or 0
+                    else:
+                        vmaddr = _u(raw, cmd_off + 24, 4, order) or 0
+                        vmsize = _u(raw, cmd_off + 28, 4, order) or 0
+                        fileoff = _u(raw, cmd_off + 32, 4, order) or 0
+                        filesize = _u(raw, cmd_off + 36, 4, order) or 0
+                        initprot = _u(raw, cmd_off + 44, 4, order) or 0
+                        nsects = _u(raw, cmd_off + 48, 4, order) or 0
+                    if segname == "__TEXT" and text_vmaddr is None:
+                        text_vmaddr = vmaddr
+                    seg_exec = bool(initprot & 4)
+                    seg_flags = (1 if seg_exec else 0) | (2 if (initprot & 2) else 0)
+                    if filesize > 0 and len(segments) < MAX_SEGMENTS:
+                        if segment_budget <= 0:
+                            segment_budget_hit = True
+                        else:
+                            if filesize > segment_budget:
+                                segment_budget_hit = True
+                            part = _slice(raw, fileoff, min(filesize, segment_budget))
+                            if part:
+                                segment_budget -= len(part)
+                                segments.append(_segment(
+                                    vmaddr + base, part, fileoff, seg_flags,
+                                    min(vmsize, MAX_IMAGE_BYTES), segname or f"SEG_{len(segments)}",
+                                ))
+                    # Parse section headers inside this segment.
+                    sect_off = cmd_off + hdr_len
+                    max_sects = min(nsects, (cmdsize - hdr_len) // sect_len, MAX_SECTIONS)
+                    for _si in range(max_sects):
+                        if len(section_exec) >= MAX_SECTIONS:
+                            break
+                        sname = raw[sect_off:sect_off + 16].split(b"\0", 1)[0].decode("ascii", "replace")
+                        if is64:
+                            saddr = _u(raw, sect_off + 32, 8, order) or 0
+                            ssize = _u(raw, sect_off + 40, 8, order) or 0
+                            soff = _u(raw, sect_off + 48, 4, order) or 0
+                            sflags = _u(raw, sect_off + 64, 4, order) or 0
+                        else:
+                            saddr = _u(raw, sect_off + 32, 4, order) or 0
+                            ssize = _u(raw, sect_off + 36, 4, order) or 0
+                            soff = _u(raw, sect_off + 40, 4, order) or 0
+                            sflags = _u(raw, sect_off + 56, 4, order) or 0
+                        is_code_sect = bool(seg_exec or (sflags & 0x80000400))
+                        section_exec.append(is_code_sect)
+                        if len(sections) < MAX_SECTIONS:
+                            sections.append({
+                                "name": _safe_text(f"{segname},{sname}" if segname else sname, 96),
+                                "address": _macho_add_addr(saddr, base) or 0,
+                                "offset": soff,
+                                "size": min(ssize, MAX_IMAGE_BYTES),
+                                "flags": sflags,
+                            })
+                        sect_off += sect_len
+            elif cmd == 0x80000028 and cmdsize >= 24:  # LC_MAIN
+                entryoff = _u(raw, cmd_off + 8, 8, order)
+            elif cmd == 0x5 and thread_pc is None:  # LC_UNIXTHREAD
+                thread_pc = _macho_unixthread_pc(raw, cmd_off, cmdsize, order, arch)
+            elif cmd == 0x2 and cmdsize >= 24 and symtab_cmd is None:  # LC_SYMTAB
+                symtab_cmd = (
+                    _u(raw, cmd_off + 8, 4, order) or 0,   # symoff
+                    _u(raw, cmd_off + 12, 4, order) or 0,  # nsyms
+                    _u(raw, cmd_off + 16, 4, order) or 0,  # stroff
+                    _u(raw, cmd_off + 20, 4, order) or 0,  # strsize
+                )
+            cmd_off += cmdsize
+
+    # Parse LC_SYMTAB symbols within strict memory and count bounds.
+    if symtab_cmd is not None:
+        symoff, nsyms, stroff, strsize = symtab_cmd
+        if stroff and strsize:
+            capped_str = min(strsize, MAX_SECTION_DATA_BYTES)
+            strtab = _slice(raw, stroff, capped_str)
+            if strsize > capped_str:
+                segment_budget_hit = True
+                diagnostics.append("Mach-O 符号字符串表超出分析预算，已截断")
+            entsize = 16 if bits == 64 else 12
+            max_syms = min(nsyms, MAX_SYMBOLS)
+            for idx in range(max_syms):
+                off = symoff + idx * entsize
+                if off + entsize > len(raw):
+                    break
+                n_strx = _u(raw, off, 4, order) or 0
+                n_type = raw[off + 4]
+                n_sect = raw[off + 5]
+                n_value = (_u(raw, off + 8, 8, order) if bits == 64 else _u(raw, off + 8, 4, order)) or 0
+                if (n_type & 0xE0) != 0:  # STAB debug entry
+                    continue
+                if (n_type & 0x0E) != 0x0E or n_sect == 0 or not n_value:  # require N_SECT defined
+                    continue
+                if not n_strx or n_strx >= len(strtab):
+                    continue
+                end = strtab.find(b"\0", n_strx, min(len(strtab), n_strx + 256))
+                sym_name = strtab[n_strx:end if end >= 0 else len(strtab)].decode("utf-8", "replace")
+                if not sym_name:
+                    continue
+                sym_addr = _macho_add_addr(n_value, base)
+                if sym_addr is None:
+                    continue
+                is_fn = 0 < n_sect <= len(section_exec) and section_exec[n_sect - 1]
+                symbols.append({
+                    "name": _safe_text(sym_name, 256),
+                    "address": sym_addr,
+                    "size": 0,
+                    "type": "function" if is_fn else "data",
+                    "defined": True,
+                })
+                if len(symbols) >= MAX_SYMBOLS:
+                    diagnostics.append("符号数量达到上限")
+                    break
+
+    entry = None
+    if entryoff is not None:
+        if text_vmaddr is not None:
+            entry = _macho_add_addr(_macho_add_addr(text_vmaddr, entryoff), base)
+        else:
+            for seg in segments:
+                fo = seg.get("file_offset", 0)
+                if seg.get("executable") and fo <= entryoff < fo + seg.get("size", 0):
+                    entry = _macho_add_addr(seg["vaddr"], entryoff - fo)
+                    break
+    elif thread_pc:
+        entry = _macho_add_addr(thread_pc, base)
+
+    if valid and not segments:
+        diagnostics.append("没有可用的 Mach-O 可加载段")
+    if segment_budget_hit:
+        diagnostics.append("Mach-O 段总大小达到分析预算，后续段已截断")
+    return {
+        "format": f"Mach-O{bits}", "valid": valid,
+        "reason": "" if valid else "Mach-O load commands 不完整或越界",
+        "name": _safe_text(name, 256),
+        "arch": arch, "bits": bits, "endianness": order,
+        "machine": cpu, "type": filetype, "ncmds": ncmds, "sizeofcmds": sizeofcmds,
+        "entry": entry, "runtime_entry": entry if entry is not None else base,
+        "load_base": base, "segments": segments, "symbols": symbols,
+        "sections": sections,
+        "raw_size": outer_size if outer_size is not None else len(raw),
+        "sha256": outer_sha or _sha(raw),
+        "truncated": segment_budget_hit, "diagnostics": diagnostics,
+    }
+
+
+def _parse_macho(raw, name, load_base):
+    """Parse thin or fat/universal Mach-O images with strict bounds."""
+    if len(raw) < 8:
+        return None
+    magic = bytes(raw[:4])
+    if magic in _MACHO_MAGIC:
+        return _parse_macho_thin(raw, name, load_base)
+    if magic not in _MACHO_FAT_SPECS:
+        return None
+    header = _parse_macho_header(raw, base=load_base)
+    outer_sha = _sha(raw)
+    if not header or not header.get("valid"):
+        out = dict(header or {"format": "Mach-O universal", "valid": False})
+        out.update(name=_safe_text(name, 256), load_base=_safe_int(load_base),
+                   segments=[], symbols=[], sections=[], raw_size=len(raw),
+                   sha256=outer_sha, truncated=False,
+                   diagnostics=[out.get("reason") or "Mach-O universal 头无效"])
+        return out
+    endian, record_size, width = _MACHO_FAT_SPECS[magic]
+    nfat = _u(raw, 4, 4, endian) or 0
+    slices = []
+    for index in range(min(nfat, 32)):
+        off = 8 + index * record_size
+        cpu = _u(raw, off, 4, endian) or 0
+        payload_off = _u(raw, off + 8, width, endian) or 0
+        payload_size = _u(raw, off + 8 + width, width, endian) or 0
+        if payload_size > 0 and payload_off + payload_size <= len(raw):
+            slices.append((cpu, payload_off, payload_size))
+    # Prefer native 64-bit slices when multiple architectures are present.
+    preferred = sorted(
+        slices,
+        key=lambda item: (0 if item[0] in (0x01000007, 0x0100000C) else 1, item[1]),
+    )
+    for _cpu, payload_off, payload_size in preferred:
+        sub = _parse_macho_thin(
+            raw[payload_off:payload_off + payload_size],
+            name, load_base, outer_sha=outer_sha, outer_size=len(raw),
+        )
+        if sub and sub.get("valid"):
+            sub["universal"] = True
+            sub["nfat_arch"] = nfat
+            sub.setdefault("diagnostics", []).append(
+                f"Mach-O universal 共 {nfat} 个切片，原生分析当前展开 {sub.get('arch')} 切片"
+            )
+            return sub
+    out = dict(header)
+    out.update(name=_safe_text(name, 256), load_base=_safe_int(load_base),
+               segments=[], symbols=[], sections=[], raw_size=len(raw),
+               sha256=outer_sha, truncated=False,
+               diagnostics=["Mach-O universal 未找到可解析的切片"])
+    return out
 
 
 def _parse_zboot_header(raw, base=0):
@@ -563,14 +927,14 @@ def _parse_pe(raw, name, load_base, *, header_only=False):
     return image
 
 
-def native_header(raw, *, base=0, max_bytes=65536):
-    """Read only fixed ELF/PE fields within the supplied prefix budget."""
+def native_header(raw, *, base=0, max_bytes=65536, total_size=None):
+    """Read only fixed ELF/PE/Mach-O fields within the supplied prefix budget."""
     cap = _safe_int(max_bytes, 65536, 0, MAX_IMAGE_BYTES)
     result = cfg_core.discover_entry_points(raw, base=base, max_bytes=cap)
     if isinstance(raw, (bytes, bytearray, memoryview)):
         prefix = bytes(memoryview(raw)[:cap])
         zboot = _parse_zboot_header(prefix, base=base)
-        macho = _parse_macho_header(prefix, base=base)
+        macho = _parse_macho_header(prefix, base=base, total_size=total_size)
         if zboot:
             result.update(zboot)
         elif macho:
@@ -586,11 +950,107 @@ def native_header(raw, *, base=0, max_bytes=65536):
     return result
 
 
+def native_header_path(path, *, base=0, max_bytes=65536):
+    """Read bounded header metadata from a local file without full-file reads.
+
+    Passes the actual file length to universal Mach-O bounds checks and seeks
+    at most once (bounded by ``max_bytes``) to inspect the preferred thin slice
+    header when it starts past the initial prefix window.
+    """
+    cap = _safe_int(max_bytes, 65536, 64, MAX_IMAGE_BYTES)
+    file_size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        raw = fh.read(cap + 1)
+        result = native_header(raw, base=base, max_bytes=cap, total_size=file_size)
+        if result.get("format") == "Mach-O universal" and result.get("valid"):
+            sel = result.get("selected_slice")
+            if isinstance(sel, dict) and result.get("arch") == "universal":
+                s_off = sel.get("offset", 0)
+                s_size = sel.get("size", 0)
+                if 0 <= s_off < file_size and s_size >= 28:
+                    fh.seek(s_off)
+                    slice_head = fh.read(min(s_size, cap))
+                    sub = _parse_macho_header(slice_head, base=base, total_size=s_size)
+                    if sub and sub.get("valid") and sub.get("format") in ("Mach-O32", "Mach-O64"):
+                        result.update(
+                            arch=sub["arch"], bits=sub["bits"], machine=sub["machine"],
+                            entry=sub["entry"], runtime_entry=sub["runtime_entry"],
+                        )
+    return result
+
+
+def select_macho_fat_slice(path, proc=""):
+    """Inspect a local file and select a bounded thin slice if it is a Universal Mach-O.
+
+    Returns ``None`` for non-fat files (including Java ``.class`` files that
+    share the ``0xCAFEBABE`` magic with ``nfat > 32``).  Raises ``RuntimeError``
+    if a Universal Mach-O header has truncated or invalid slice entries.
+    """
+    try:
+        file_size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return None
+    if len(head) < 8 or bytes(head[:4]) not in _MACHO_FAT_SPECS:
+        return None
+    endian, _record_size, _width = _MACHO_FAT_SPECS[bytes(head[:4])]
+    nfat = _u(head, 4, 4, endian) or 0
+    if not 0 < nfat <= 32:
+        # Java class files begin with 0xCAFEBABE followed by minor/major versions
+        # (typically >= 45), so nfat > 32 is not a Fat Mach-O container.
+        return None
+    hdr = _parse_macho_header(head, base=0, total_size=file_size)
+    if not hdr or not hdr.get("valid"):
+        raise RuntimeError((hdr or {}).get("reason") or "Mach-O universal 头无效")
+    valid_slices = []
+    try:
+        with open(path, "rb") as fh:
+            for item in hdr.get("slices") or ():
+                off, size = item["offset"], item["size"]
+                if size < 28 or off + size > file_size:
+                    continue
+                fh.seek(off)
+                smagic = fh.read(4)
+                if smagic in _MACHO_MAGIC:
+                    valid_slices.append(dict(item))
+    except OSError as exc:
+        raise RuntimeError(f"读取 Mach-O universal 切片失败: {exc}") from exc
+    if not valid_slices:
+        raise RuntimeError("Mach-O universal 未找到有效的薄切片（thin Mach-O）")
+    want_arch = _normalize_macho_proc_hint(proc)
+    matched = [s for s in valid_slices if want_arch and s["arch"] == want_arch]
+    if matched:
+        chosen = sorted(matched, key=_macho_preferred_slice_key)[0]
+        matched_proc = True
+    else:
+        chosen = sorted(valid_slices, key=_macho_preferred_slice_key)[0]
+        matched_proc = False
+    return {
+        "offset": chosen["offset"],
+        "size": chosen["size"],
+        "arch": chosen["arch"],
+        "cpu": chosen["cpu"],
+        "nfat_arch": hdr["nfat_arch"],
+        "slices": valid_slices,
+        "matched_proc": matched_proc,
+    }
+
+
 def load_image(data, *, name="blob", arch="", base=0, entry=None):
     """Parse bounded bytes into a JSON-safe native image record."""
     raw, truncated = _bounded_bytes(data)
     zboot = _parse_zboot_header(raw, base=base)
-    macho = _parse_macho_header(raw, base=base)
+    if zboot:
+        comp_off = zboot.get("compressed_offset")
+        diag = (f"Linux EFI zImage 压缩内核外壳，载荷偏移 0x{comp_off:x}；可先用固件提取解压载荷"
+                if isinstance(comp_off, int) else "Linux EFI zImage 外壳，未在当前窗口定位压缩载荷")
+        zboot.update(
+            name=_safe_text(name, 256), load_base=_safe_int(base),
+            segments=[], symbols=[], sections=[], raw_size=len(raw),
+            sha256=_sha(raw), truncated=False, diagnostics=[diag],
+        )
+    macho = None if zboot else _parse_macho(raw, name, base)
     kernel = bool(zboot or cfg_core.is_arm64_image(raw))
     image = zboot or macho or (None if kernel else (_parse_elf(raw, name, base) or _parse_pe(raw, name, base)))
     if image is None:
@@ -609,7 +1069,7 @@ def load_image(data, *, name="blob", arch="", base=0, entry=None):
                          endianness="big" if raw[24] & 1 else "little", efi_stub=raw.startswith(b"MZ"))
         else:
             image["diagnostics"].append("原始镜像没有容器头，架构来自调用方")
-    if arch and image.get("format") != "ELF" and image.get("format") != "PE":
+    if arch and image.get("format") not in ("ELF", "PE", "Mach-O32", "Mach-O64"):
         image["arch"] = _safe_text(arch, 40)
     if _is_thumb_arch(image.get("arch")) and image.get("entry") is not None:
         image["entry"] = _normalise_code_address(image.get("entry"), image.get("arch"))
@@ -1034,12 +1494,13 @@ def analyze_image(data, *, name="blob", arch="", base=0, entry=None,
         cfg_truncated = True
     graph = reverse_core.build_function_dossiers(functions, relations, source=evidence_source,
                                                  max_functions=cap, max_edges=MAX_RELATIONS)
-    entry_only = (image.get("format") in ("ELF", "PE") and len(functions) == 1
+    structured_fmt = image.get("format") in ("ELF", "PE", "Mach-O32", "Mach-O64")
+    entry_only = (structured_fmt and len(functions) == 1
                   and functions[0].get("source") == "entry")
     has_unresolved_flow = any(bool((fn.get("cfg") or {}).get("unknown")) for fn in functions)
     exec_bytes = sum(int(seg.get("size") or 0) for seg in (image.get("segments") or ()) if seg.get("executable"))
     fn_bytes = sum(int(fn.get("size") or 0) for fn in functions)
-    stripped_uncovered = (image.get("format") in ("ELF", "PE") and not image.get("symbols")
+    stripped_uncovered = (structured_fmt and not image.get("symbols")
                           and exec_bytes > 4096 and fn_bytes * 2 < exec_bytes)
     coverage_status = ("partial" if image.get("truncated") or cfg_truncated or entry_only
                        or has_unresolved_flow or stripped_uncovered or not functions else "complete")

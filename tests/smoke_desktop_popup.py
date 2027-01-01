@@ -116,8 +116,13 @@ def main():
     system = types.ModuleType("System")
     system.Action = lambda fn: fn
     sys.modules["System"] = system
+    created_urls = []
     fake_webview = types.ModuleType("webview")
-    fake_webview.create_window = lambda *args, **kwargs: _FakeWindow()
+    def _fake_create_window(*args, **kwargs):
+        if len(args) >= 2:
+            created_urls.append(str(args[1]))
+        return _FakeWindow()
+    fake_webview.create_window = _fake_create_window
     sys.modules["webview"] = fake_webview
     try:
         # PID cleanup must reject a recycled PID whose creation token differs.
@@ -218,6 +223,16 @@ def main():
             for item in fallback_windows:
                 fallback_api._claim_closed(item)
             assert len(fallback_api._closed_ids) <= 256
+
+        # P1: Desktop model popup must use a short-lived launch ticket instead
+        # of placing raw local absolute paths into the popup URL.
+        created_urls.clear()
+        sec_api = desktop.DesktopApi("http://127.0.0.1:1", "test", set())
+        secret_path = r"C:\Users\alice\private\secret_model.gguf"
+        assert sec_api.open_popup("model", secret_path)["ok"]
+        assert created_urls, "expected popup URL to be created"
+        assert "launch=" in created_urls[-1], created_urls[-1]
+        assert "path=" not in created_urls[-1] and "alice" not in created_urls[-1], created_urls[-1]
         print("DESKTOP POPUP CLOSE SMOKE: PASS x5")
     finally:
         desktop.lifecycle.process_creation_token = old_creation_token

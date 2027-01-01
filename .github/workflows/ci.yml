@@ -84,6 +84,14 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/smoke_popup_tasks.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_error_and_session.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_golden_loop.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_evidence_loop_hardening.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/fuzz_parsers.py --iters 35
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node tests/smoke_panels_ui.cjs
           node tests/smoke_model_ui.cjs
           node tests/smoke_static_open_ui.cjs

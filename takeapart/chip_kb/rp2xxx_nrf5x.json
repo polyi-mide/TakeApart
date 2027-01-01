@@ -1,0 +1,90 @@
+{
+  "schema_version": "1.0",
+  "pack_id": "rp2xxx-nrf5x-family",
+  "pack_version": "1.0.0",
+  "vendor": "Raspberry Pi / Nordic",
+  "description": "RP2040 / RP2350 and nRF5x MCU rules, MMIO profiles, DTS-to-SVD alias rules, and PL011 template",
+  "mcu_rules": [
+    {"token": "NRF53", "priority": 190, "family": "NRF53", "vendor": "Nordic", "core": "ARM Cortex-M33", "arch_label": "ARM Cortex-M", "proc": "ARM:ARMv7-M", "base": "0x00000000", "debug": "SWD", "note": "Cortex-M33（ARMv8-M），Ghidra 可尝试 ARM:LE:32:Cortex"},
+    {"token": "NRF52", "priority": 190, "family": "NRF52", "vendor": "Nordic", "core": "ARM Cortex-M4F", "arch_label": "ARM Cortex-M", "proc": "ARM:ARMv7-M", "base": "0x00000000", "debug": "SWD"},
+    {"token": "NRF51", "priority": 190, "family": "NRF51", "vendor": "Nordic", "core": "ARM Cortex-M0", "arch_label": "ARM Cortex-M", "proc": "ARM:ARMv7-M", "base": "0x00000000", "debug": "SWD"},
+    {"token": "NRF91", "priority": 190, "family": "NRF91", "vendor": "Nordic", "core": "ARM Cortex-M33", "arch_label": "ARM Cortex-M", "proc": "ARM:ARMv7-M", "base": "0x00000000", "debug": "SWD"},
+    {"token": "NRF", "priority": 140, "family": "NRF", "vendor": "Nordic", "core": "ARM Cortex-M", "arch_label": "ARM Cortex-M", "proc": "ARM:ARMv7-M", "base": "0x00000000", "debug": "SWD"},
+    {"token": "RP2040", "priority": 200, "family": "RP2040", "vendor": "Raspberry Pi", "core": "ARM Cortex-M0+ (双核)", "arch_label": "ARM Cortex-M", "proc": "ARM:ARMv7-M", "base": "0x10000000", "debug": "SWD (SWCLK/SWDIO) / BOOTSEL", "note": "Boot ROM 在 0x00000000，外部 Flash 映射在 0x10000000"},
+    {"token": "RP2350", "priority": 200, "family": "RP2350", "vendor": "Raspberry Pi", "core": "ARM Cortex-M33 / RISC-V Hazard3", "arch_label": "ARM Cortex-M", "proc": "ARM:ARMv7-M", "base": "0x10000000", "debug": "SWD / BOOTSEL", "note": "Flash 映射在 0x10000000"}
+  ],
+  "mmio_profiles": [
+    {
+      "id": "nrf52",
+      "family": "nRF52",
+      "priority": 190,
+      "match_tokens": ["NRF5", "NRF9"],
+      "default_base": "0x00000000",
+      "include_scs": true,
+      "regions": [
+        {"name": "SRAM", "base": "0x20000000", "size": "0x00040000", "r": true, "w": true, "x": false, "volatile": false},
+        {"name": "FICR_UICR", "base": "0x10000000", "size": "0x00002000", "r": true, "w": true, "x": false, "volatile": true},
+        {"name": "PERIPH", "base": "0x40000000", "size": "0x20000000", "r": true, "w": true, "x": false, "volatile": true},
+        {"name": "CORTEX_M_SCS", "base": "0xE000E000", "size": "0x00010000", "r": true, "w": true, "x": false, "volatile": true}
+      ],
+      "registers": [
+        {"addr": "0x40010000", "name": "NRF_WDT_TASKS_START", "peripheral": "WDT", "category": "watchdog", "desc": "nRF52 看门狗启动"},
+        {"addr": "0x40010504", "name": "NRF_WDT_CRV", "peripheral": "WDT", "category": "watchdog", "desc": "nRF52 看门狗超时计数"},
+        {"addr": "0x40010600", "name": "NRF_WDT_RR0", "peripheral": "WDT", "category": "watchdog", "desc": "nRF52 看门狗喂狗寄存器 RR0（写入 0x6E524635）"},
+        {"addr": "0x40002000", "name": "NRF_UART0_BASE", "peripheral": "UART0", "category": "uart", "desc": "nRF52 UART0 / UARTE0 基址"},
+        {"addr": "0x40002518", "name": "NRF_UART0_RXD", "peripheral": "UART0", "category": "uart", "desc": "nRF52 UART0 接收数据", "read_sensitive": true, "read_action": "fifo_pop", "read_side_effect": "读取 UART0 RXD 会弹出接收 FIFO 字节"},
+        {"addr": "0x4000251C", "name": "NRF_UART0_TXD", "peripheral": "UART0", "category": "uart", "desc": "nRF52 UART0 发送数据"},
+        {"addr": "0x40003000", "name": "NRF_SPIM0_TWIM0", "peripheral": "SPI0/TWI0", "category": "spi", "desc": "nRF52 SPI0 / I2C0 基址"},
+        {"addr": "0x50000504", "name": "NRF_P0_OUT", "peripheral": "P0", "category": "gpio", "desc": "nRF52 GPIO P0 输出"},
+        {"addr": "0x50000510", "name": "NRF_P0_IN", "peripheral": "P0", "category": "gpio", "desc": "nRF52 GPIO P0 输入"},
+        {"addr": "0x4001E504", "name": "NRF_NVMC_CONFIG", "peripheral": "NVMC", "category": "flash", "desc": "nRF52 Flash 写/擦使能"},
+        {"addr": "0x10001208", "name": "NRF_UICR_APPROTECT", "peripheral": "UICR", "category": "protection", "desc": "nRF52 SWD 调试读保护（APPROTECT）"}
+      ]
+    },
+    {
+      "id": "rp2040",
+      "family": "RP2040",
+      "priority": 180,
+      "match_tokens": ["RP2040", "RP2350"],
+      "match_bases": ["0x10000000"],
+      "default_base": "0x10000000",
+      "include_scs": true,
+      "regions": [
+        {"name": "SRAM", "base": "0x20000000", "size": "0x00042000", "r": true, "w": true, "x": false, "volatile": false},
+        {"name": "APB_PERIPH", "base": "0x40000000", "size": "0x00100000", "r": true, "w": true, "x": false, "volatile": true},
+        {"name": "USB_PERIPH", "base": "0x50100000", "size": "0x00020000", "r": true, "w": true, "x": false, "volatile": true},
+        {"name": "SIO", "base": "0xD0000000", "size": "0x00001000", "r": true, "w": true, "x": false, "volatile": true},
+        {"name": "CORTEX_M_SCS", "base": "0xE000E000", "size": "0x00010000", "r": true, "w": true, "x": false, "volatile": true}
+      ],
+      "registers": [
+        {"addr": "0x40058000", "name": "RP_WATCHDOG_CTRL", "peripheral": "WATCHDOG", "category": "watchdog", "desc": "RP2040 看门狗控制"},
+        {"addr": "0x40058004", "name": "RP_WATCHDOG_LOAD", "peripheral": "WATCHDOG", "category": "watchdog", "desc": "RP2040 看门狗喂狗装载"},
+        {"addr": "0x40034000", "name": "RP_UART0_DR", "peripheral": "UART0", "category": "uart", "desc": "RP2040 UART0 数据寄存器", "read_sensitive": true, "read_action": "fifo_pop", "read_side_effect": "读取 PL011 UARTDR 会弹出 RX FIFO"},
+        {"addr": "0x40038000", "name": "RP_UART1_DR", "peripheral": "UART1", "category": "uart", "desc": "RP2040 UART1 数据寄存器", "read_sensitive": true, "read_action": "fifo_pop", "read_side_effect": "读取 PL011 UARTDR 会弹出 RX FIFO"},
+        {"addr": "0x4003C000", "name": "RP_SPI0_BASE", "peripheral": "SPI0", "category": "spi", "desc": "RP2040 SPI0 基址"},
+        {"addr": "0x40044000", "name": "RP_I2C0_BASE", "peripheral": "I2C0", "category": "i2c", "desc": "RP2040 I2C0 基址"},
+        {"addr": "0xD0000004", "name": "RP_SIO_GPIO_IN", "peripheral": "SIO", "category": "gpio", "desc": "RP2040 GPIO 输入读取"},
+        {"addr": "0xD0000010", "name": "RP_SIO_GPIO_OUT", "peripheral": "SIO", "category": "gpio", "desc": "RP2040 GPIO 输出控制"}
+      ]
+    }
+  ],
+  "dts_alias_rules": [
+    {"chip_tokens": ["nrf5", "nrf9"], "dt_pattern": "^(?:uart|serial)(\\d+)$", "svd_candidates": ["UARTE{n}", "UART{n}"]},
+    {"chip_tokens": ["nrf5", "nrf9"], "dt_pattern": "^i2c(\\d+)$", "svd_candidates": ["TWIM{n}", "TWI{n}", "TWIS{n}"]},
+    {"chip_tokens": ["nrf5", "nrf9"], "dt_pattern": "^spi(\\d+)$", "svd_candidates": ["SPIM{n}", "SPI{n}", "SPIS{n}"]},
+    {"chip_tokens": ["rp2040", "rp2350"], "dt_pattern": "^(?:uart|serial)(\\d+)$", "svd_candidates": ["UART{n}"]}
+  ],
+  "ip_templates": {
+    "pl011_uart": [
+      {"offset": "0x00", "name": "DR", "size": 4, "desc": "数据寄存器", "read_sensitive": true, "read_action": "fifo_pop", "read_side_effect": "读取 PL011 DR 会弹出 RX FIFO"},
+      {"offset": "0x04", "name": "RSR_ECR", "size": 4, "desc": "接收状态 / 错误清除"},
+      {"offset": "0x18", "name": "FR", "size": 4, "desc": "标志寄存器（TXFF / RXFE / BUSY）"},
+      {"offset": "0x24", "name": "IBRD", "size": 4, "desc": "整数波特率分频"},
+      {"offset": "0x28", "name": "FBRD", "size": 4, "desc": "小数波特率分频"},
+      {"offset": "0x2C", "name": "LCR_H", "size": 4, "desc": "线路控制"},
+      {"offset": "0x30", "name": "CR", "size": 4, "desc": "控制寄存器"},
+      {"offset": "0x38", "name": "IMSC", "size": 4, "desc": "中断屏蔽"},
+      {"offset": "0x44", "name": "ICR", "size": 4, "desc": "中断清除"}
+    ]
+  }
+}

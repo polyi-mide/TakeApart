@@ -23,7 +23,7 @@
   <div class="openbar">
     <div class="openfield">
       <svg class="openicon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-      <input id="filePath" spellcheck="false" placeholder="拖入文件或输入路径（ELF / PE / 固件 / Altium / KiCad / PDF / 模型）">
+      <input id="filePath" spellcheck="false" placeholder="拖入文件或输入路径（ELF / PE / Mach-O / 固件 / Altium / KiCad / PDF / 模型）">
       <button id="btnBrowse" class="ghost small" title="浏览本机文件">浏览</button>
     </div>
     <button id="btnOpen" class="primary">打开</button>
@@ -87,6 +87,7 @@
     <aside id="left">
       <div class="tabs" id="leftTabs">
         <button data-tab="funcs" class="active">函数</button>
+        <button data-tab="entries">入口</button>
         <button data-tab="names">名称</button>
         <button data-tab="strings">字符串</button>
         <button data-tab="search">搜索</button>
@@ -99,6 +100,11 @@
           <input id="funcFilter" class="filter" spellcheck="false" placeholder="过滤函数名 / 地址…">
           <div id="funcList" class="list"></div>
           <div id="funcCount" class="listfoot"></div>
+        </div>
+        <div id="paneEntries" class="pane">
+          <div class="panehint">程序入口点与导出符号；点击跳转反汇编</div>
+          <div id="entryList" class="list"></div>
+          <div id="entryCount" class="listfoot"></div>
         </div>
         <div id="paneNames" class="pane">
           <input id="nameFilter" class="filter" spellcheck="false" placeholder="过滤名称（函数 / 标号 / 数据）…">
@@ -195,7 +201,7 @@
               <button type="button" class="wcard" data-launch-ws="static">
                 <span class="wcard-k">STATIC</span>
                 <strong class="wcard-t">二进制静态分析</strong>
-                <span class="wcard-d">PE / ELF / 裸机固件反汇编、Ghidra 反编译、CFG 与设备树 MMIO 注入</span>
+                <span class="wcard-d">PE / ELF / Mach-O / 裸机固件反汇编、Ghidra 反编译、CFG 与设备树 MMIO 注入</span>
               </button>
               <button type="button" class="wcard" id="btnFwScan" data-launch-ws="firmware">
                 <span class="wcard-k">FIRMWARE</span>
@@ -210,7 +216,7 @@
               <button type="button" class="wcard" data-launch-ws="model">
                 <span class="wcard-k">MODEL</span>
                 <strong class="wcard-t">端侧 AI 模型审计</strong>
-                <span class="wcard-d">GGUF / ONNX / TFLite / Safetensors / RKNN 结构检视与 Pickle 危险载荷静态审计</span>
+                <span class="wcard-d">GGUF / ONNX / TFLite / Safetensors / Paddle / Caffe / RKNN 结构检视与 Pickle 审计</span>
               </button>
               <button type="button" class="wcard" data-launch-ws="debug">
                 <span class="wcard-k">DEBUG</span>
@@ -238,6 +244,8 @@
                   <option value="ppc64">PowerPC 64 大端</option>
                   <option value="riscv32">RISC-V 32 位（RV32 / CH32V / ESP32-C）</option>
                   <option value="riscv">RISC-V 64 位（RV64）</option>
+                  <option value="SuperH4:LE:32:default">SuperH SH-4（32 位小端）</option>
+                  <option value="SuperH4:BE:32:default">SuperH SH-2/4（32 位大端）</option>
                   <option value="XTENSA">Xtensa（ESP32 等）</option>
                   <option value="8051">8051</option>
                   <option value="AVR">AVR</option>
@@ -293,8 +301,10 @@
           <button id="btnDbgLoad" class="primary small">加载</button>
           <button id="btnDbgRun" class="small">运行</button>
           <button id="btnDbgPause" class="ghost small">暂停</button>
-          <button id="btnDbgStepIn" class="ghost small">单步</button>
-          <button id="btnDbgStepOver" class="ghost small">步过</button>
+          <button id="btnDbgStepIn" class="ghost small" title="源码/指令步入（无符号时自动降级为指令步入）">单步</button>
+          <button id="btnDbgStepOver" class="ghost small" title="源码/函数步过">步过</button>
+          <button id="btnDbgStepInI" class="ghost small" title="汇编指令级步入（stepi，无源码/剥离符号二进制必备）">指令步入</button>
+          <button id="btnDbgStepOverI" class="ghost small" title="汇编指令级步过（nexti，跳过 call 指令）">指令步过</button>
           <button id="btnDbgStepOut" class="ghost small">跳出</button>
           <button id="btnDbgStop" class="ghost danger small">结束</button>
         </div>
@@ -373,7 +383,9 @@
           <div class="row cardrow">
             <input id="emuElf" spellcheck="false" class="grow" placeholder="解包目录里的 ELF 路径">
             <button id="btnEmuBrowse" class="ghost small" title="选择固件里的 ELF">…</button>
+            <button id="btnEmuInspect" class="ghost small" title="读取 ELF 头识别架构并匹配 qemu-user">识别</button>
           </div>
+          <div id="emuElfInfo" class="panehint emuhint hidden"></div>
           <div class="row cardrow">
             <select id="emuQemu" title="本机检测到的 qemu-user"></select>
             <input id="emuPort" spellcheck="false" value="1234" class="emupo" title="GDB 端口">
@@ -487,7 +499,9 @@
       </div>
       <div id="fwDiffBar" class="row fwdiffbar hidden">
         <input id="fwDiffA" spellcheck="false" class="grow" placeholder="旧版本根文件系统目录（解包后的根目录）">
+        <button id="btnFwDiffBrowseA" class="ghost small" type="button" title="选择旧版本解包目录">…</button>
         <input id="fwDiffB" spellcheck="false" class="grow" placeholder="新版本根文件系统目录">
+        <button id="btnFwDiffBrowseB" class="ghost small" type="button" title="选择新版本解包目录">…</button>
         <button id="btnFwDiffRun" class="primary small">对比</button>
         <button id="btnFwDiffClose" class="ghost small">收起</button>
       </div>
@@ -592,10 +606,22 @@
           </div>
           <div id="hwPaneCross" class="pane">
             <div class="hwtools hwcrossform">
-              <input id="hwCrossHwmap" class="filter" spellcheck="false" placeholder="设备树 / SVD（.dtb/.dts/.svd，可空自动提取）">
-              <input id="hwCrossFw" class="filter" spellcheck="false" placeholder="固件文件（.bin/.img/.elf，可空）">
-              <input id="hwCrossRoot" class="filter" spellcheck="false" placeholder="解包根目录（rootfs，可空自动发现进程与模型）">
-              <input id="hwCrossModel" class="filter" spellcheck="false" placeholder="端侧模型（.rknn/.onnx/.pt/.pkl/.gguf，可空自动发现）">
+              <div class="hwcrossrow">
+                <input id="hwCrossHwmap" class="filter" spellcheck="false" placeholder="设备树 / SVD（.dtb/.dts/.svd，可空自动提取）">
+                <button id="btnHwCrossBrowseHwmap" class="ghost small" type="button" title="选择设备树或 SVD 文件">…</button>
+              </div>
+              <div class="hwcrossrow">
+                <input id="hwCrossFw" class="filter" spellcheck="false" placeholder="固件文件（.bin/.img/.elf，可空）">
+                <button id="btnHwCrossBrowseFw" class="ghost small" type="button" title="选择固件文件">…</button>
+              </div>
+              <div class="hwcrossrow">
+                <input id="hwCrossRoot" class="filter" spellcheck="false" placeholder="解包根目录（rootfs，可空自动发现进程与模型）">
+                <button id="btnHwCrossBrowseRoot" class="ghost small" type="button" title="选择解包根文件系统目录">…</button>
+              </div>
+              <div class="hwcrossrow">
+                <input id="hwCrossModel" class="filter" spellcheck="false" placeholder="端侧模型（.rknn/.onnx/.pt/.pkl/.gguf/.pdmodel，可空自动发现）">
+                <button id="btnHwCrossBrowseModel" class="ghost small" type="button" title="选择端侧模型文件">…</button>
+              </div>
             </div>
             <div class="row hwtools wraprow">
               <span id="hwCrossSummary" class="dim small grow"></span>
@@ -692,6 +718,7 @@
         <div class="tabs" id="mdlTabs">
           <button data-mtab="summary" class="active">概览</button>
           <button data-mtab="tensors">张量</button>
+          <button data-mtab="layers">层级</button>
           <button data-mtab="metadata">元数据</button>
           <button data-mtab="security">安全</button>
           <button data-mtab="strings">字符串</button>
@@ -701,7 +728,7 @@
           <div id="mdlPaneSummary" class="pane active">
             <div class="mdlscroll">
               <div id="mdlSummaryList" class="mdlkvlist"></div>
-              <div class="mdlsub">张量类型分布</div>
+              <div class="mdlsub">张量 / 算子类型分布</div>
               <div id="mdlTypes" class="list"></div>
             </div>
           </div>
@@ -709,6 +736,11 @@
             <input id="mdlTensorFilter" class="filter" spellcheck="false" placeholder="过滤张量名 / dtype…">
             <div id="mdlTensorList" class="list mdlscroll"></div>
             <div id="mdlTensorCount" class="listfoot"></div>
+          </div>
+          <div id="mdlPaneLayers" class="pane">
+            <input id="mdlLayerFilter" class="filter" spellcheck="false" placeholder="过滤层名 / 算子类型 / 输入输出…">
+            <div id="mdlLayerList" class="list mdlscroll"></div>
+            <div id="mdlLayerCount" class="listfoot"></div>
           </div>
           <div id="mdlPaneMetadata" class="pane">
             <input id="mdlMetaFilter" class="filter" spellcheck="false" placeholder="过滤键 / 值…">
@@ -839,6 +871,7 @@
             <span>MCP / REA</span>
             <span id="agMcpCount" class="dim small"></span>
             <span class="grow"></span>
+            <button id="btnMcpCallOpen" class="ghost small" title="查看已就绪 MCP 工具并直调受本地 allowlist 信任的只读工具">调用工具</button>
             <button id="btnMcpReload" class="ghost small" title="重新读取 data/mcp.json">重载</button>
           </div>
           <div id="agMcp" class="agmcp"></div>
@@ -1112,7 +1145,7 @@
     </div>
     <div class="modalbody mdlmodalbody">
       <div class="row">
-        <input id="nativePath" class="grow" spellcheck="false" placeholder="可执行文件或裸固件路径（ELF / PE / .bin，留空默认使用当前静态目标）">
+        <input id="nativePath" class="grow" spellcheck="false" placeholder="可执行文件或裸固件路径（ELF / PE / Mach-O / .bin，留空默认使用当前静态目标）">
         <button id="btnNativeBrowse" class="ghost small" type="button">浏览</button>
         <button id="btnNativeHeader" class="ghost small" type="button" title="仅读前 64KB 头部识别格式/架构/入口（零延迟，不启 Ghidra）">快读头部</button>
         <button id="btnNativeAnalyze" class="primary small" type="button" title="运行 TakeApart 自研原生加载器与有界 CFG 函数发现（不依赖 Ghidra）">原生分析</button>
@@ -1200,6 +1233,37 @@
       </div>
       <div id="skillsHint" class="dim small" style="margin:6px 0"></div>
       <div id="skillsList" class="browse-list"></div>
+    </div>
+  </div>
+</div>
+
+<div id="mcpCallModal" class="modal hidden">
+  <div class="modalbox wide">
+    <div class="modalhead">
+      <span>MCP 只读工具直调</span>
+      <span id="mcpCallChip" class="chip gray" style="margin-left:8px">未选择</span>
+      <span class="grow"></span>
+      <button id="btnMcpCallRefresh" class="ghost small" type="button">刷新列表</button>
+      <button class="ghost close" data-close="mcpCallModal">×</button>
+    </div>
+    <div class="modalbody">
+      <div class="panehint">仅受本地只读 allowlist 信任的工具允许直接调用；其余写操作或未信任工具仍须通过分析助手审批后执行。</div>
+      <div class="row" style="margin-top:8px">
+        <label class="small dim" style="min-width:170px">MCP 服务
+          <select id="mcpCallServer"></select>
+        </label>
+        <label class="small dim grow">工具
+          <select id="mcpCallTool"></select>
+        </label>
+      </div>
+      <div id="mcpCallDesc" class="dim small" style="margin:6px 0"></div>
+      <label class="small dim">JSON 参数对象</label>
+      <textarea id="mcpCallArgs" class="projarea mono" rows="4" spellcheck="false" placeholder="{}">{}</textarea>
+      <div class="modalfoot">
+        <span id="mcpCallStatus" class="dim small grow"></span>
+        <button id="btnMcpCallRun" class="primary small" type="button">执行只读调用</button>
+      </div>
+      <pre id="mcpCallOut" class="code mini mcpcallout"></pre>
     </div>
   </div>
 </div>

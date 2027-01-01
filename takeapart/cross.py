@@ -1294,8 +1294,12 @@ def _scan_firmware(path, mcu, flash):
             _add_ev(ev, "bootargs", embedded_dtb["bootargs"], "内嵌DTB bootargs", src_d, 8)
     # 裸机无符号固件：扫描 32 位 MMIO 外设常量池（即使零字符串也能定位 IWDG / USART / GPIO / RDP / 反调试）
     fam_hint = ""
-    base_hint = 0x08000000
+    # Leave the base unspecified when no board MCU profile is available.  The
+    # raw scanner can then use a Cortex-M vector table to infer RP2040's
+    # 0x10000000 flash window instead of inheriting the STM32 legacy default.
+    base_hint = None
     if mcu:
+        base_hint = 0x08000000
         pr0 = mcu[0].get("profile") or {}
         fam_hint = pr0.get("family") or pr0.get("proc") or ""
         try:
@@ -1359,22 +1363,40 @@ def _fit(fw_size, flash):
     cands = [c for c in flash if c.get("capacity_bytes")]
     if not cands or fw_size is None:
         return None
-    c = cands[0]
-    cap = int(c["capacity_bytes"])
-    fits = fw_size <= cap
-    spare = cap - fw_size
-    return {
-        "designator": c.get("designator") or "",
-        "model": c.get("comment") or c.get("matched") or "",
-        "capacity_bytes": cap,
-        "capacity_label": c.get("capacity_label") or chipdb._size_label(cap),
-        "firmware_bytes": int(fw_size),
-        "firmware_label": _fmt_size(fw_size),
-        "fits": bool(fits),
-        "ratio": round((fw_size / float(cap)) if cap else 0.0, 3),
-        "spare_bytes": int(spare),
-        "spare_label": _fmt_size(abs(spare)),
-    }
+    def candidate(c):
+        cap = int(c["capacity_bytes"])
+        fits = fw_size <= cap
+        spare = cap - fw_size
+        return {
+            "designator": c.get("designator") or "",
+            "model": c.get("comment") or c.get("matched") or "",
+            "capacity_bytes": cap,
+            "capacity_label": c.get("capacity_label") or chipdb._size_label(cap),
+            "firmware_bytes": int(fw_size),
+            "firmware_label": _fmt_size(fw_size),
+            "fits": bool(fits),
+            "ratio": round((fw_size / float(cap)) if cap else 0.0, 3),
+            "spare_bytes": int(spare),
+            "spare_label": _fmt_size(abs(spare)),
+        }
+
+    candidates = [candidate(c) for c in cands]
+    # Prefer the smallest device that can contain the image. If none can,
+    # retain the largest device so the overflow finding remains conservative.
+    fitting = [row for row in candidates if row["fits"]]
+    selected = min(fitting or candidates, key=lambda row: row["capacity_bytes"])
+    result = dict(selected)
+    result.update({
+        "candidates": candidates[:8],
+        "candidate_count": len(candidates),
+        "ambiguous": len(candidates) > 1,
+        "selection_confidence": "low" if len(candidates) > 1 else "high",
+        "selection_reason": (
+            "多个存储器候选，按可容纳固件的最小容量选择，需人工确认启动介质"
+            if len(candidates) > 1 else "唯一容量候选"
+        ),
+    })
+    return result
 
 
 def _build_mapping(surface, evidence, risks, fit, mcu, flash, has_creds=False):
@@ -1672,6 +1694,8 @@ def analyze_cross(model, firmware="", rootfs="", debug=None):
         matches = fw_info["matches"]
         hints = fw_info["hints"]
         fit = _fit(fw_info["size"], flash)
+        if fit and fit.get("ambiguous"):
+            notes.append("板上存在多个带容量的存储器候选；固件容量匹配仅按可容纳它的最小候选估算，需确认实际启动介质。")
         if fw_info["truncated"]:
             notes.append("固件较大（%s），仅扫描前 %s 的字符串。" % (
                 fw_info["size_label"], _fmt_size(fw_info["scanned"])))
@@ -2426,6 +2450,9 @@ def render_report(res):
             lines.append("- 剩余空间：%s" % fit["spare_label"])
         else:
             lines.append("- 超出：%s" % fit["spare_label"])
+        if fit.get("ambiguous"):
+            lines.append("- 候选：%s 个，当前按最小可容纳候选估算（%s）" % (
+                fit.get("candidate_count", 0), fit.get("selection_reason") or "需人工确认"))
         lines.append("")
 
     if rootfs:

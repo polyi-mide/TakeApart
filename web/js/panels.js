@@ -836,18 +836,168 @@
       });
     }
 
+    // 5. Controlled Read-Only MCP Tool Caller Modal (/api/mcp/call)
+    let mcpCallSeq = 0;
+    let mcpServersCache = [];
+
+    function renderMcpCallTools() {
+      const srvSel = $("#mcpCallServer");
+      const toolSel = $("#mcpCallTool");
+      const desc = $("#mcpCallDesc");
+      const runBtn = $("#btnMcpCallRun");
+      const chip = $("#mcpCallChip");
+      if (!srvSel || !toolSel) return;
+      const srv = mcpServersCache.find((s) => s.name === srvSel.value);
+      const tools = (srv && Array.isArray(srv.tools)) ? srv.tools : [];
+      toolSel.innerHTML = tools.length
+        ? tools.map((t) => {
+            const tag = t.trusted_read_only ? "[只读]" : "[需审批]";
+            return `<option value="${esc(t.name)}">${esc(tag + " " + t.name)}</option>`;
+          }).join("")
+        : `<option value="">（无可用工具）</option>`;
+      updateMcpCallToolInfo();
+      if (chip) {
+        if (!srv) { chip.className = "chip gray"; chip.textContent = "未就绪"; }
+        else { chip.className = "chip ok"; chip.textContent = `${srv.name} · ${tools.length} 工具`; }
+      }
+      if (!tools.length && desc) desc.textContent = "请先在 MCP / REA 卡片中启动服务，再刷新列表。";
+      if (!tools.length && runBtn) runBtn.disabled = true;
+    }
+
+    function updateMcpCallToolInfo() {
+      const srvSel = $("#mcpCallServer");
+      const toolSel = $("#mcpCallTool");
+      const desc = $("#mcpCallDesc");
+      const runBtn = $("#btnMcpCallRun");
+      if (!srvSel || !toolSel) return;
+      const srv = mcpServersCache.find((s) => s.name === srvSel.value);
+      const tool = ((srv && srv.tools) || []).find((t) => t.name === toolSel.value);
+      if (!tool) {
+        if (desc) desc.textContent = "请选择已启动的 MCP 服务与工具。";
+        if (runBtn) runBtn.disabled = true;
+        return;
+      }
+      const ro = !!tool.trusted_read_only;
+      if (runBtn) runBtn.disabled = !ro;
+      if (desc) {
+        const schema = tool.input_schema && tool.input_schema.properties
+          ? " · 参数: " + Object.keys(tool.input_schema.properties).join(", ")
+          : "";
+        desc.textContent = (ro ? "受信任只读工具：" : "非只读白名单工具（需经分析助手审批，禁止直调）：")
+          + (tool.description || tool.name) + schema;
+      }
+    }
+
+    async function refreshMcpCallModal() {
+      const reqSeq = ++mcpCallSeq;
+      const srvSel = $("#mcpCallServer");
+      const statusEl = $("#mcpCallStatus");
+      if (statusEl) statusEl.textContent = "读取 MCP 服务与工具列表…";
+      try {
+        const st = await api("/api/mcp/status");
+        if (reqSeq !== mcpCallSeq || ($("#mcpCallModal") && $("#mcpCallModal").classList.contains("hidden"))) return;
+        mcpServersCache = (st.servers || []).filter((s) => s.status === "ready");
+        if (srvSel) {
+          srvSel.innerHTML = mcpServersCache.length
+            ? mcpServersCache.map((s) => `<option value="${esc(s.name)}">${esc(s.name)}（${(s.tools || []).length} 工具）</option>`).join("")
+            : `<option value="">（当前没有已启动的 MCP 服务）</option>`;
+        }
+        renderMcpCallTools();
+        if (statusEl) {
+          statusEl.textContent = mcpServersCache.length
+            ? `已就绪 ${mcpServersCache.length} 个服务`
+            : "暂无已启动的 MCP 服务，请先在右侧启动服务";
+        }
+      } catch (e) {
+        if (reqSeq !== mcpCallSeq) return;
+        if (statusEl) statusEl.textContent = "读取失败：" + e.message;
+      }
+    }
+
+    async function runMcpCall() {
+      const srvSel = $("#mcpCallServer");
+      const toolSel = $("#mcpCallTool");
+      const argsEl = $("#mcpCallArgs");
+      const outEl = $("#mcpCallOut");
+      const statusEl = $("#mcpCallStatus");
+      const runBtn = $("#btnMcpCallRun");
+      const server = srvSel ? srvSel.value : "";
+      const tool = toolSel ? toolSel.value : "";
+      if (!server || !tool) { toast("请先选择已就绪的 MCP 服务和工具", "error"); return; }
+      let parsedArgs = {};
+      const rawArgs = (argsEl ? argsEl.value : "").trim();
+      if (rawArgs) {
+        try {
+          parsedArgs = JSON.parse(rawArgs);
+          if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) {
+            throw new Error("参数必须是 JSON 对象，例如 {}");
+          }
+        } catch (e) {
+          toast("JSON 参数格式错误：" + e.message, "error", 4500);
+          return;
+        }
+      }
+      const reqSeq = ++mcpCallSeq;
+      if (runBtn) runBtn.disabled = true;
+      if (statusEl) statusEl.textContent = `正在调用 ${server}.${tool}…`;
+      if (outEl) outEl.textContent = "";
+      try {
+        const res = await api("/api/mcp/call", {
+          method: "POST",
+          body: { server, tool, arguments: parsedArgs },
+        });
+        if (reqSeq !== mcpCallSeq || ($("#mcpCallModal") && $("#mcpCallModal").classList.contains("hidden"))) return;
+        if (outEl) outEl.textContent = typeof res === "string" ? res : JSON.stringify(res, null, 2);
+        if (statusEl) statusEl.textContent = `调用成功：${server}.${tool}`;
+      } catch (e) {
+        if (reqSeq !== mcpCallSeq) return;
+        if (outEl) outEl.textContent = e.message;
+        if (statusEl) statusEl.textContent = "调用失败";
+        toast(e.message, "error", 5000);
+      } finally {
+        if (reqSeq === mcpCallSeq) updateMcpCallToolInfo();
+      }
+    }
+
+    const btnMcpCallOpen = $("#btnMcpCallOpen");
+    if (btnMcpCallOpen) {
+      btnMcpCallOpen.addEventListener("click", () => {
+        if ($("#mcpCallOut")) $("#mcpCallOut").textContent = "";
+        openModal("mcpCallModal");
+        refreshMcpCallModal();
+      });
+    }
+    const btnMcpCallRefresh = $("#btnMcpCallRefresh");
+    if (btnMcpCallRefresh) btnMcpCallRefresh.addEventListener("click", refreshMcpCallModal);
+    const mcpCallServer = $("#mcpCallServer");
+    if (mcpCallServer) mcpCallServer.addEventListener("change", renderMcpCallTools);
+    const mcpCallTool = $("#mcpCallTool");
+    if (mcpCallTool) mcpCallTool.addEventListener("change", updateMcpCallToolInfo);
+    const btnMcpCallRun = $("#btnMcpCallRun");
+    if (btnMcpCallRun) btnMcpCallRun.addEventListener("click", runMcpCall);
+    const mcpCallModal = $("#mcpCallModal");
+    if (mcpCallModal) {
+      mcpCallModal.addEventListener("click", (e) => {
+        if (e.target.id === "mcpCallModal" || e.target.dataset.close) {
+          mcpCallSeq += 1;
+          closeModal("mcpCallModal");
+        }
+      });
+    }
+
     // Close any newly added modal cleanly with Escape.
     document.addEventListener("keydown", (e) => {
       // app.js closes the topmost modal first. Do not let this secondary
       // listener close a second stacked dialog from the same key event.
       if (e.key !== "Escape" || e.defaultPrevented) return;
-      for (const id of ["nativeModal", "taskModal", "pipeDiffModal", "skillsModal"]) {
+      for (const id of ["nativeModal", "taskModal", "pipeDiffModal", "skillsModal", "mcpCallModal"]) {
         const m = $("#" + id);
         if (m && !m.classList.contains("hidden")) {
           e.preventDefault();
           if (id === "taskModal") taskRequestSeq += 1;
           if (id === "skillsModal") skillsRequestSeq += 1;
           if (id === "pipeDiffModal") { pipeOptionsSeq += 1; pipeRunSeq += 1; }
+          if (id === "mcpCallModal") mcpCallSeq += 1;
           closeModal(id);
           return;
         }

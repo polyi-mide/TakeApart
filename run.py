@@ -30,6 +30,12 @@ def pick_port(preferred: int) -> int:
 
 
 def main():
+    # Support headless CLI commands (`python run.py pipeline ...` / `diff` / `verify` / `chipkb`)
+    # without launching Uvicorn or opening a browser window.
+    if len(sys.argv) >= 2 and sys.argv[1] in ("pipeline", "diff", "verify", "chipkb"):
+        from takeapart import headless
+        raise SystemExit(headless.main(sys.argv[1:]))
+
     ap = argparse.ArgumentParser(description="TakeApart · 逆向工作台")
     ap.add_argument("--port", type=int, default=8721)
     ap.add_argument("--no-browser", action="store_true")
@@ -39,12 +45,13 @@ def main():
         process_memory_limit=lifecycle.configured_job_memory_limit())
     lifecycle.cleanup_stale_temp()
     port = pick_port(args.port)
-    token = session_auth.get_token()
-    url = f"http://127.0.0.1:{port}/?token={token}"
+    session_auth.get_token()
+    boot_code = session_auth.issue_bootstrap_code(ttl_seconds=300.0)
+    url = f"http://127.0.0.1:{port}/?code={boot_code}"
     print("=" * 58)
     print("  TakeApart · 静态分析 + 动态调试")
     print(f"  打开浏览器访问: {url}")
-    print("  （token 每次启动随机生成，仅本次会话有效）")
+    print("  （一次性短时启动码，页面加载后自动换取本地会话令牌并从地址栏清除）")
     print("  按 Ctrl+C 退出")
     print("=" * 58)
 
@@ -56,7 +63,8 @@ def main():
 
     try:
         uvicorn.run("takeapart.server:app", host="127.0.0.1", port=port,
-                    log_level="warning", timeout_graceful_shutdown=6)
+                    log_level="warning", access_log=False,
+                    timeout_graceful_shutdown=6)
     finally:
         if timer is not None:
             timer.cancel()

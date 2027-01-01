@@ -37,5 +37,9 @@ assertMatch(/mdlStringsInfo[\s\S]*const stringsBtn = \$\("#btnMdlStrings"\)[\s\S
 
 assertMatch(/async function _mdlCloseImpl\(\)[\s\S]*\/api\/model\/stop[\s\S]*\/api\/model\/close/,
   "model close must stop a local runner before releasing model state");
+assertMatch(/for \(const id of \["#mdlTensorList", "#mdlLayerList", "#mdlMetaList"\]\)/,
+  "model close must cancel pending layer list render batches");
+assertMatch(/function mdlRenderLayers\(\)[\s\S]*#mdlLayerList[\s\S]*function mdlSelectLayer\(/,
+  "model workspace must render and inspect parsed operator/network layers");
 
 console.log("MODEL UI SMOKE: PASS");

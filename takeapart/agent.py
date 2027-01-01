@@ -4222,48 +4222,77 @@ class AgentManager:
                 "truncated": truncated,
                 "note": "仅列出已打开目标和当前目标目录的有限同级文件，不会递归读取整个磁盘"}
 
-    def quick_overview(self, scope="current_target"):
+    def quick_overview(self, scope="current_target", *, popup_task=None):
         with self.lock:
             if self.running:
                 raise RuntimeError("助手正在执行，请稍后再试")
-        context = self.context_preview(scope)
-        meta = self.static.meta
-        if not meta:
-            if self.hw is not None and getattr(self.hw, "path", ""):
-                result = self._hw_overview()
-                result["context"] = context
-                return result
-            if self._model_data:
-                result = self._model_overview()
-                result["context"] = context
-                return result
-            if self._firmware_context.get("path") or self._firmware_context.get("dir"):
-                result = self._firmware_overview()
-                result["context"] = context
-                return result
-            raise RuntimeError("尚未打开文件：请先在“静态分析”页打开目标（硬件文件用“硬件分析”页）")
-        data = self.tool_recon({})
-        previews = []
-        for cand in (data.get("candidate_functions") or [])[:2]:
-            try:
-                d = self.static.call("decompile", {"ea": cand["ea"]}) or {}
-                code = (d.get("text") or "").strip()
-                if code:
-                    previews.append((cand, code[:1800]))
-            except Exception:
-                pass
-        text = self._overview_markdown(meta, data, previews)
-        text += "\n\n## 助手上下文范围\n\n"
-        text += f"- 范围：`{context['scope']}`，纳入 {context['count']} 个已确认文件，约 {context['total_bytes']:,} 字节。\n"
-        for item in context["items"][:12]:
-            text += f"- {item['kind']}：`{item['path']}`（{item['size']:,} 字节）\n"
-        if context.get("truncated"):
-            text += "- 文件清单达到上限，未继续扩展。\n"
-        path = self._write_report(Path(str(meta.get("path") or "program")).stem + "_overview", text)
-        self._event("assistant", source="quick",
-                    text=text + f"\n\n---\n报告已保存：`{path}`")
-        return {"path": str(path), "size": path.stat().st_size, "text": text,
-                "context": context}
+            if not popup_tasks.claim(popup_task, kind="agent_quick"):
+                raise RuntimeError("小窗任务已取消、过期或重复启动")
+            self.running = True
+            self._popup_task = popup_task
+            self.steps = 0
+            self.abort.clear()
+
+        def _check_abort():
+            if self.abort.is_set() or (popup_task is not None and popup_tasks.is_cancelled(popup_task)):
+                raise InterruptedError("快速剖析已取消")
+
+        try:
+            _check_abort()
+            context = self.context_preview(scope)
+            meta = self.static.meta
+            if not meta:
+                if self.hw is not None and getattr(self.hw, "path", ""):
+                    _check_abort()
+                    result = self._hw_overview()
+                    _check_abort()
+                    result["context"] = context
+                    return result
+                if self._model_data:
+                    _check_abort()
+                    result = self._model_overview()
+                    _check_abort()
+                    result["context"] = context
+                    return result
+                if self._firmware_context.get("path") or self._firmware_context.get("dir"):
+                    _check_abort()
+                    result = self._firmware_overview()
+                    _check_abort()
+                    result["context"] = context
+                    return result
+                raise RuntimeError("尚未打开文件：请先在“静态分析”页打开目标（硬件文件用“硬件分析”页）")
+            _check_abort()
+            data = self.tool_recon({})
+            previews = []
+            for cand in (data.get("candidate_functions") or [])[:2]:
+                _check_abort()
+                try:
+                    d = self.static.call("decompile", {"ea": cand["ea"]}) or {}
+                    code = (d.get("text") or "").strip()
+                    if code:
+                        previews.append((cand, code[:1800]))
+                except Exception:
+                    pass
+            _check_abort()
+            text = self._overview_markdown(meta, data, previews)
+            text += "\n\n## 助手上下文范围\n\n"
+            text += f"- 范围：`{context['scope']}`，纳入 {context['count']} 个已确认文件，约 {context['total_bytes']:,} 字节。\n"
+            for item in context["items"][:12]:
+                text += f"- {item['kind']}：`{item['path']}`（{item['size']:,} 字节）\n"
+            if context.get("truncated"):
+                text += "- 文件清单达到上限，未继续扩展。\n"
+            _check_abort()
+            path = self._write_report(Path(str(meta.get("path") or "program")).stem + "_overview", text)
+            self._event("assistant", source="quick",
+                        text=text + f"\n\n---\n报告已保存：`{path}`")
+            return {"path": str(path), "size": path.stat().st_size, "text": text,
+                    "context": context}
+        finally:
+            with self.lock:
+                self.running = False
+                popup_tasks.release(self._popup_task)
+                self._popup_task = None
+                self.steps = 0
 
     def _model_overview(self):
         data = self._model_data or {}
