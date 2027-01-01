@@ -204,11 +204,11 @@ function Ensure-Python {
     } else {
         Say "已存在 vendor\python，跳过解压"
     }
-    # 嵌入式 Python 默认隔离 site-packages：打开 import site 并加入 Lib\site-packages（按实际文件名适配任意 3.x 版本）
+    # 嵌入式 Python 默认隔离 site-packages：打开 import site，并加入仓库根（..\..）与 Lib\site-packages
     $pth = Get-ChildItem -LiteralPath $pyDir -Filter "python*._pth" -File | Select-Object -First 1
     if (-not $pth) { Fail "嵌入式 Python 包中缺少 python*._pth" }
     $zipName = $pth.Name -replace '\._pth$', '.zip'
-    $lines = @($zipName, ".", "Lib\site-packages", "import site")
+    $lines = @($zipName, ".", "..\..", "Lib\site-packages", "import site")
     Write-TextNoBom $pth.FullName (($lines -join "`r`n") + "`r`n")
     $site = Join-Path $pyDir "Lib\site-packages"
     New-Item -ItemType Directory -Force -Path $site | Out-Null

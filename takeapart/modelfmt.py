@@ -152,10 +152,10 @@ _DANGEROUS_PREFIX = (
 )
 _SUSPICIOUS_EXACT = {
     "builtins.getattr", "builtins.setattr", "builtins.globals", "builtins.locals",
-    "builtins.vars", "builtins.open",
+    "builtins.vars", "builtins.open", "builtins.delattr",
     "__builtin__.getattr", "__builtin__.setattr", "__builtin__.globals", "__builtin__.locals",
     "__builtin__.vars", "__builtin__.open",
-    "io.open", "_io.open",
+    "sys.modules", "io.open", "_io.open",
     "os.unlink", "os.remove", "posix.unlink", "posix.remove", "nt.unlink", "nt.remove",
     "getattr", "setattr", "globals", "locals", "vars",
     "operator.methodcaller", "operator.attrgetter", "operator.itemgetter",
@@ -1345,8 +1345,11 @@ def _analyze_pickle(p: Path):
                ["持久化存储 ID", len(audit["pids"])],
                ["解析状态", "完成" if not audit["error"] and not audit["truncated"] else "不完整"]]
     if not dangerous and not warn:
-        findings.insert(0, {"level": "ok", "title": "未发现已知危险全局",
-                            "detail": "静态审计只覆盖常见危险调用；加载未知来源的 pickle 仍有风险。"})
+        findings.insert(0, {
+            "level": "ok",
+            "title": "未发现已知危险全局（仍可能存在未知 gadget）",
+            "detail": "静态字节码审计未命中已知高危黑名单，但仍可能存在未知 gadget 或动态构造；严禁在宿主解释器中反序列化不可信 Pickle，生产环境请优先使用 SafeTensors。",
+        })
     return {"summary": summary, "metadata": [], "tensors": [], "tensor_types": [],
             "findings": findings, "globals": audit["globals"], "events": audit["events"],
             "storages": audit["pids"], "notes": [], "counts": {"ops": audit["ops"]}}

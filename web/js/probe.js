@@ -52,10 +52,12 @@
     } catch (e) { message(e.message, true); }
     finally { el("Refresh").disabled = false; }
   }
+  let confirmedSideEffectAddr = "";
   function stopWatch() {
     clearInterval(watch);
     watch = null;
     previous = "";
+    confirmedSideEffectAddr = "";
     el("Read").textContent = "开始观察";
     el("Addr").disabled = false;
     el("Value").textContent = "";
@@ -65,7 +67,30 @@
     const id = watch;
     reading = true;
     try {
-      const {value} = await api("/api/debug/probe/register?addr=" + Number(el("Addr").value));
+      const addrStr = el("Addr").value.trim();
+      const addrNum = Number(addrStr);
+      const qs = confirmedSideEffectAddr === addrStr ? "&confirm_side_effect=true" : "";
+      let res;
+      try {
+        res = await api("/api/debug/probe/register?addr=" + addrNum + qs);
+      } catch (e) {
+        if (watch === id && e && e.status === 409 && e.payload && e.payload.requires_confirmation) {
+          const regs = (e.payload.read_sensitive_registers || [])
+            .map((x) => `${x.name} (${x.addr_hex}, ${x.read_action || "副作用"})`)
+            .join(", ");
+          if (confirm(`⚠️ 周期轮询读敏感硬件寄存器（${regs}）会持续触发副作用（如清空 RX FIFO / 标志位）。确定继续观察？`)) {
+            confirmedSideEffectAddr = addrStr;
+            res = await api("/api/debug/probe/register?addr=" + addrNum + "&confirm_side_effect=true");
+          } else {
+            stopWatch();
+            el("Value").textContent = "已取消观察读敏感寄存器";
+            return;
+          }
+        } else {
+          throw e;
+        }
+      }
+      const { value } = res || {};
       if (watch !== id) return;
       el("Value").classList.toggle("changed", !!previous && !!value && previous !== value);
       el("Value").textContent = value || "运行中，等待暂停";

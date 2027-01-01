@@ -49,6 +49,11 @@ from . import modelfmt
 from . import pipeline
 from . import session_auth, popup_tasks, errors, session_state
 from . import svd_dtb
+from . import chip_kb
+from . import mmio_index
+from . import evidence_graph
+from . import evidence_store
+from . import parse_worker
 from . import reverse_core
 from . import cfg_core
 from . import reverse_skills
@@ -419,7 +424,10 @@ def _hwmap_peer_summary(data: dict | None) -> dict | None:
 
 
 def _hwmap_load_and_apply(path: str, offset: int = 0, apply_static: bool = True) -> dict:
-    data = svd_dtb.load_hw_map(path, offset=offset)
+    if parse_worker.isolated_enabled():
+        data = parse_worker.run_isolated("hwmap_load", {"path": path, "offset": offset})
+    else:
+        data = svd_dtb.load_hw_map(path, offset=offset)
     with _hwmap_lock:
         kind = data.get("kind")
         if kind == "svd":
@@ -995,6 +1003,32 @@ class PipelineReq(BaseModel):
     firmware: str = ""
     rootfs: str = ""
     models: List[str] = []
+    address_space: Optional[dict] = None
+
+
+class EvidenceVerifyReq(BaseModel):
+    evidence_id: str
+    verification_status: str
+    note: str = ""
+    actor: str = "analyst"
+
+
+class AddressSpaceUpdateReq(BaseModel):
+    load_base: str = ""
+    runtime_base: str = ""
+    bus: str = "cpu-physical"
+    mapping_source: str = "analyst_confirmed"
+    verification_status: str = "analyst_verified"
+    assumptions: List[str] = []
+
+
+class EvidenceSqliteExportReq(BaseModel):
+    name: str = ""
+    label: str = ""
+
+
+class AuthExchangeReq(BaseModel):
+    code: str
 
 
 class PipelineResumeReq(BaseModel):
@@ -1023,6 +1057,7 @@ class BreakReq(BaseModel):
 class MemReadReq(BaseModel):
     addr: str
     len: int = 256
+    confirm_side_effect: bool = False
 
 
 class MemWriteReq(BaseModel):
@@ -1417,15 +1452,24 @@ async def _no_store(request: Request, call_next):
         if declared_length > body_limit:
             return JSONResponse({"detail": body_limit_detail}, status_code=413)
     if path.startswith("/api/"):
-        # 只认请求头：?token= 会留在地址栏/历史/日志里，接口一律不接受查询参数
-        supplied = request.headers.get("x-takeapart-token") or ""
-        if not session_auth.check_token(supplied):
+        if path == "/api/auth/exchange" and request.method.upper() == "POST":
+            pass
+        else:
+            # 只认请求头：?token= 会留在地址栏/历史/日志里，接口一律不接受查询参数
+            supplied = request.headers.get("x-takeapart-token") or ""
+            if not session_auth.check_token(supplied):
+                return JSONResponse(
+                    {"detail": "未授权的本地会话请求（缺少或错误的 X-TakeApart-Token 请求头）；请通过 TakeApart 窗口或 run.py 打印的地址访问"},
+                    status_code=403,
+                )
+    elif path == "/":
+        # 推荐通过一次性短时启动码 ?code= 换取令牌；兼容入口仍支持 ?token=，脚本读完立即清除
+        supplied_code = request.query_params.get("code")
+        if supplied_code is not None and not session_auth.peek_bootstrap_code(supplied_code):
             return JSONResponse(
-                {"detail": "未授权的本地会话请求（缺少或错误的 X-TakeApart-Token 请求头）；请通过 TakeApart 窗口或 run.py 打印的带 token 地址访问"},
+                {"detail": "一次性启动码无效或已过期，请重新启动 TakeApart 或使用 run.py 打印的新地址"},
                 status_code=403,
             )
-    elif path == "/":
-        # 仅页面入口允许 ?token=（窗口 URL 注入），页面脚本读完后立刻从地址栏抹掉
         supplied = request.query_params.get("token")
         if supplied is not None and not session_auth.check_token(supplied):
             return JSONResponse(
@@ -2127,7 +2171,10 @@ def model_open(req: ModelOpenReq):
             data = hit[1]
         else:
             try:
-                data = modelfmt.analyze(p, cancel=cancel)
+                if parse_worker.isolated_enabled():
+                    data = parse_worker.run_isolated("model_analyze", {"path": p})
+                else:
+                    data = modelfmt.analyze(p, cancel=cancel)
             except InterruptedError:
                 raise
             except Exception as e:
@@ -2692,6 +2739,24 @@ def model_run(req: ModelRunReq):
 def _model_run_impl(req: ModelRunReq, *, token=None, cancel=None):
     _model_runner_cancelled(cancel)
     src = _require_file(req.path)
+    # Hard-refuse executing Pickle / PyTorch checkpoints or non-GGUF weights on
+    # the local runner; untrusted pickle files must stay strictly on the static
+    # bytecode audit path (SafeTensors preferred).
+    try:
+        probe_info = modelfmt.probe(src)
+    except Exception:
+        probe_info = {}
+    probed_fmt = str((probe_info or {}).get("format") or "").lower()
+    if probed_fmt in ("pickle", "torch_zip"):
+        raise HTTPException(
+            status_code=403,
+            detail="已拒绝运行 Pickle / PyTorch 检查点：反序列化可执行任意代码，仅允许静态字节码审计，请优先使用 SafeTensors 或 GGUF",
+        )
+    if probed_fmt and probed_fmt not in ("gguf", "ggml", "unknown"):
+        raise HTTPException(
+            status_code=403,
+            detail=f"当前一次性本地试跑仅允许 GGUF/GGML 模型，已拒绝 {probed_fmt} 格式（不可信载荷请走静态审计）",
+        )
     cfg = _load_model_test()
     if not cfg.get("enabled"):
         raise HTTPException(status_code=409, detail="试跑功能未启用（默认关闭，请在模型分析 → 试跑中打开）")
@@ -3457,10 +3522,66 @@ def probe_info():
             "targets": probe.suggestions(mcus), "remote": bridge.remote}
 
 
+def _check_read_sensitive_guard(addr_raw, length: int, confirm_side_effect: bool):
+    """Detect reads overlapping SVD/ChipKB read-sensitive MMIO registers."""
+    parsed = None
+    if isinstance(addr_raw, int) and not isinstance(addr_raw, bool):
+        parsed = addr_raw
+    elif isinstance(addr_raw, str):
+        text = addr_raw.strip()
+        if re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|\d+)", text):
+            try:
+                parsed = int(text, 0)
+            except ValueError:
+                parsed = None
+    if parsed is None or parsed < 0:
+        return [], None
+    with _hwmap_lock:
+        hdata = _hwmap_state["data"]
+    family_hint = ""
+    if static.meta:
+        family_hint = str(static.meta.get("proc") or "")
+    hits = svd_dtb.find_read_sensitive_registers(hdata, parsed, length, family=family_hint)
+    if hits and not confirm_side_effect:
+        names = ", ".join(f"{h['name']}@{h['addr_hex']}({h.get('read_action') or 'side-effect'})" for h in hits[:4])
+        resp = JSONResponse(
+            status_code=409,
+            content={
+                "detail": f"目标地址命中具有读取副作用的硬件寄存器：{names}。读取可能清空 RX FIFO 或粘滞状态位；如确需读取请显式确认（confirm_side_effect=true）。",
+                "error_code": "TA_READ_SENSITIVE_REGISTER",
+                "requires_confirmation": True,
+                "read_sensitive_registers": hits,
+            },
+        )
+        return hits, resp
+    return hits, None
+
+
+@app.post("/api/auth/exchange")
+def auth_exchange(req: AuthExchangeReq):
+    tok = session_auth.redeem_bootstrap_code(req.code)
+    if not tok:
+        raise HTTPException(status_code=403, detail="一次性启动码无效、已使用或已过期")
+    return {"token": tok}
+
+
+@app.get("/api/chipkb")
+def api_chipkb_manifest():
+    return chip_kb.kb_manifest()
+
+
+@app.post("/api/chipkb/reload")
+def api_chipkb_reload():
+    return chip_kb.reload_kb()
+
+
 @app.get("/api/debug/probe/register")
-def probe_register(addr: int):
+def probe_register(addr: int, confirm_side_effect: bool = False):
     if not 0 <= addr <= 0xfffffffc or addr % 4:
         raise HTTPException(400, "请输入 4 字节对齐的 32 位地址")
+    rs_hits, blocked = _check_read_sensitive_guard(addr, 4, confirm_side_effect)
+    if blocked is not None:
+        return blocked
     with bridge.lock, gdb._lock:
         if not bridge.proc or bridge.proc.poll() is not None or gdb.remote != bridge.remote:
             raise HTTPException(409, "探针已断开")
@@ -3469,7 +3590,10 @@ def probe_register(addr: int):
         data = _guard(gdb.mem_read, hex(addr), 4)
         if data["size"] != 4:
             raise HTTPException(502, "未读到完整的 32 位寄存器")
-        return {"value": "0x" + bytes.fromhex(data["hex"])[::-1].hex().upper()}
+        out = {"value": "0x" + bytes.fromhex(data["hex"])[::-1].hex().upper()}
+        if rs_hits:
+            out["side_effect_warnings"] = rs_hits
+        return out
 
 
 @app.post("/api/debug/probe/cancel")
@@ -3671,7 +3795,14 @@ def debug_attach(req: AttachReq):
 
 @app.post("/api/debug/mem/read")
 def debug_mem_read(req: MemReadReq):
-    return _debug_guard(gdb.mem_read, req.addr, req.len)
+    rs_hits, blocked = _check_read_sensitive_guard(req.addr, req.len, req.confirm_side_effect)
+    if blocked is not None:
+        return blocked
+    res = _debug_guard(gdb.mem_read, req.addr, req.len)
+    if rs_hits and isinstance(res, dict):
+        res = dict(res)
+        res["side_effect_warnings"] = rs_hits
+    return res
 
 
 @app.post("/api/debug/mem/write")
@@ -3928,6 +4059,7 @@ def _execute_pipeline(req: PipelineReq, *, resumed_from="") -> dict:
             firmware_path=req.firmware,
             rootfs_path=req.rootfs,
             model_paths=list(req.models or []),
+            address_space_override=req.address_space,
         )
         session_id = ""
         try:
@@ -4308,6 +4440,181 @@ def pipeline_md_get(board: str = "", hwmap: str = "", firmware: str = "", rootfs
         media_type="text/markdown; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="takeapart-fullstack-audit.md"'},
     )
+
+
+@app.get("/api/evidence/schema")
+def evidence_schema_get():
+    return evidence_store.GRAPH_JSON_SCHEMA
+
+
+@app.get("/api/static/mmio-index")
+def static_mmio_index(family: str = ""):
+    """Return the bidirectional Function <-> Peripheral/Register access fingerprint index."""
+    with _pipeline_lock:
+        rep = _pipeline_state["report"]
+    if isinstance(rep, dict):
+        pidx = ((rep.get("stages") or {}).get("firmware") or {}).get("peripheral_index")
+        if isinstance(pidx, dict) and (pidx.get("accesses") or not static.meta):
+            return pidx
+    with _hwmap_lock:
+        hdata = _hwmap_state["data"]
+    board_pins = _collect_board_pins(hdata)
+    static_mmio_res = None
+    if static.meta and not static.busy():
+        try:
+            static_mmio_res = _guard(static.call, "mmio", {"family": family, "board_pins": board_pins})
+        except HTTPException:
+            static_mmio_res = None
+    aspace = pipeline._address_space_snapshot(
+        static.meta, source=(static.meta or {}).get("path") or ""
+    ) if static.meta else None
+    mmio_prof = None
+    if not hdata and (family or (static.meta or {}).get("proc")):
+        from . import mmio_db
+        mmio_prof = mmio_db.profile_for(family or (static.meta or {}).get("proc") or "")
+    return mmio_index.build_mmio_index(
+        hwmap=hdata,
+        mmio_profile=mmio_prof,
+        board_pins=board_pins,
+        static_mmio=static_mmio_res,
+        address_space=aspace,
+    )
+
+
+@app.post("/api/evidence/verify")
+def evidence_verify(req: EvidenceVerifyReq):
+    """Update analyst/runtime verification status on a node in the active evidence graph."""
+    allowed = {"unverified", "analyst_verified", "refuted", "confirmed_by_runtime"}
+    status = str(req.verification_status or "").strip()
+    if status not in allowed:
+        raise HTTPException(status_code=400, detail=f"无效的核验状态：{status}")
+    with _pipeline_lock:
+        rep = _pipeline_state["report"]
+        if not isinstance(rep, dict) or not isinstance(rep.get("evidence_graph"), dict):
+            raise HTTPException(status_code=404, detail="当前没有已生成的证据图，请先运行全链路分析")
+        res = evidence_graph.apply_verifications(
+            rep["evidence_graph"],
+            {req.evidence_id: {"status": status, "note": req.note, "actor": req.actor or "analyst"}},
+        )
+        if res["updated"] == 0:
+            raise HTTPException(status_code=404, detail=f"未找到证据节点 {req.evidence_id}")
+        node = next(
+            (n for n in rep["evidence_graph"].get("nodes", []) if n.get("evidence_id") == req.evidence_id),
+            None,
+        )
+    return {"ok": True, "updated": res["updated"], "node": node}
+
+
+@app.post("/api/pipeline/address-space")
+def pipeline_update_address_space(req: AddressSpaceUpdateReq):
+    """Confirm or refute the active address-space assumption and recompute join confidence caps."""
+    allowed = {"unverified", "analyst_verified", "refuted", "confirmed_by_runtime"}
+    if req.verification_status not in allowed:
+        raise HTTPException(status_code=400, detail=f"无效的地址空间状态：{req.verification_status}")
+    with _pipeline_lock:
+        rep = _pipeline_state["report"]
+        if not isinstance(rep, dict):
+            raise HTTPException(status_code=404, detail="当前没有全链路报告，请先运行全链路分析")
+        fw = (rep.get("stages") or {}).get("firmware")
+        if not isinstance(fw, dict):
+            raise HTTPException(status_code=400, detail="当前报告不包含固件地址空间")
+        cur_as = fw.get("address_space") if isinstance(fw.get("address_space"), dict) else {}
+        merged_meta = {
+            "path": cur_as.get("source") or fw.get("static_path") or fw.get("firmware_path") or "",
+            "endianness": cur_as.get("endianness") or "unknown",
+        }
+        for key, target in (("load_base", "base"), ("entry", "entry")):
+            raw_v = cur_as.get(key)
+            if isinstance(raw_v, str) and raw_v.strip():
+                try:
+                    merged_meta[target] = int(raw_v.strip(), 0)
+                except ValueError:
+                    pass
+        new_as = pipeline._address_space_snapshot(
+            merged_meta,
+            source=merged_meta["path"],
+            override={
+                "load_base": req.load_base or cur_as.get("load_base") or "",
+                "runtime_base": req.runtime_base or cur_as.get("runtime_base") or "",
+                "bus": req.bus or cur_as.get("bus") or "cpu-physical",
+                "mapping_source": req.mapping_source or "analyst_confirmed",
+                "verification_status": req.verification_status,
+                "assumptions": req.assumptions,
+            },
+        )
+        fw["address_space"] = new_as
+        # Re-apply confidence caps across peripheral_index accesses and rebuild evidence_graph.
+        pidx = fw.get("peripheral_index")
+        if isinstance(pidx, dict):
+            cap, cap_reason, as_status = mmio_index.address_space_confidence_cap(new_as)
+            pidx["address_space_status"] = as_status
+            pidx["confidence_cap"] = cap
+            pidx["confidence_cap_reason"] = cap_reason
+            for acc in (pidx.get("accesses") or ()):
+                if not isinstance(acc, dict):
+                    continue
+                raw_c = acc.get("raw_confidence", acc.get("confidence", 0.78))
+                eff_c, capped_c, r_c, _ = mmio_index.cap_confidence(raw_c, new_as)
+                acc["confidence"] = eff_c
+                acc["confidence_capped"] = capped_c
+                acc["confidence_cap_reason"] = r_c
+                acc["address_space_status"] = as_status
+            for periph in (pidx.get("by_peripheral") or ()):
+                for reg in (periph.get("registers") or ()):
+                    for fn in (reg.get("functions") or ()):
+                        eff_c, capped_c, _, _ = mmio_index.cap_confidence(fn.get("confidence", 0.78), new_as)
+                        fn["confidence"] = eff_c
+                        fn["confidence_capped"] = capped_c
+        if isinstance(rep.get("summary"), dict):
+            rep["summary"]["address_space_status"] = new_as["verification_status"]
+        evidence_graph.attach(rep)
+        snapshot = dict(rep)
+    return {
+        "ok": True,
+        "address_space": new_as,
+        "address_space_policy": (snapshot.get("evidence_graph") or {}).get("address_space_policy") or {},
+        "report": snapshot,
+    }
+
+
+@app.get("/api/pipeline/evidence.json")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件或全链路分析任务正在运行，请稍候")
+def pipeline_evidence_json_get(board: str = "", hwmap: str = "", firmware: str = "", rootfs: str = "", model: str = ""):
+    req = PipelineReq(board=board, hwmap=hwmap, firmware=firmware, rootfs=rootfs,
+                      models=[model] if model.strip() else [])
+    rep = _guard(_get_or_run_pipeline, req)
+    artifact = evidence_store.export_json(rep)
+    return Response(
+        content=json.dumps(artifact, ensure_ascii=False, indent=2),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="takeapart-evidence-graph.json"'},
+    )
+
+
+@app.post("/api/pipeline/evidence.json")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件或全链路分析任务正在运行，请稍候")
+def pipeline_evidence_json_post(req: PipelineReq):
+    rep = _guard(_get_or_run_pipeline, req)
+    artifact = evidence_store.export_json(rep)
+    return Response(
+        content=json.dumps(artifact, ensure_ascii=False, indent=2),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="takeapart-evidence-graph.json"'},
+    )
+
+
+@app.post("/api/pipeline/evidence.sqlite")
+@_heavy_gate(_FIRMWARE_HEAVY_GATE, "已有固件或全链路分析任务正在运行，请稍候")
+def pipeline_evidence_sqlite_post(req: EvidenceSqliteExportReq = EvidenceSqliteExportReq()):
+    rep = _guard(_get_or_run_pipeline, None)
+    stem = re.sub(r"[^0-9A-Za-z_.-]", "_", os.path.basename(req.name or "")).strip("._") or "takeapart-evidence"
+    if not stem.lower().endswith(".sqlite"):
+        stem += ".sqlite"
+    outdir = DATA / "exports"
+    outdir.mkdir(parents=True, exist_ok=True)
+    dest = outdir / stem
+    res = _guard(evidence_store.export_sqlite, rep, dest, run_label=req.label or "")
+    return res
 
 
 @app.post("/api/pipeline/report.md")

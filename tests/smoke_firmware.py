@@ -205,12 +205,13 @@ def main():
     if not PY.exists():
         raise SystemExit(f"missing python: {PY}")
     with tempfile.TemporaryDirectory(prefix="takeapart_fw_") as directory:
-        run_checks(Path(directory))
+        run_checks(Path(directory).resolve())
 
 
 def run_checks(tmp):
     # A per-process token avoids reading or overwriting another test's session.token.
-    data_root = tmp / "state"
+    tmp = Path(tmp).resolve()
+    data_root = (tmp / "state").resolve()
     env = dict(os.environ, TAKEAPART_TEST="0", TAKEAPART_TOKEN=TOKEN,
                TAKEAPART_DATA_DIR=str(data_root))
     port_file = tmp / "server.port"

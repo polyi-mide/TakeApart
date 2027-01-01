@@ -1,0 +1,40 @@
+name: Nightly Parser Fuzz
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      iters:
+        description: "Mutations per parser target"
+        required: false
+        default: "250"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install runtime deps
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+      - name: Run structure-aware parser fuzzer
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUTF8: "1"
+        run: |
+          ITERS="${{ github.event.inputs.iters || '250' }}"
+          python -B tests/fuzz_parsers.py --iters "$ITERS" --save-crashes fuzz-crashes
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parser-fuzz-crashes
+          path: fuzz-crashes
+          if-no-files-found: ignore
