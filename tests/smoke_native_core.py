@@ -290,6 +290,43 @@ def main():
     assert fres["image"]["universal"] is True and len(fres["functions"]) >= 2, fres
     assert fres["evidence_source"].startswith("sha256:"), fres
 
+    # F-18 & F-19: Large (>64 KiB) universal Mach-O with slices starting past
+    # the 64 KiB header window must validate cleanly via native_header_path and
+    # select slices deterministically for Ghidra without misclassifying Java .class.
+    import tempfile
+    from takeapart.ghidra_worker import Worker
+    arm64_macho = bytearray(macho)
+    struct.pack_into("<I", arm64_macho, 4, 0x0100000C)  # CPU_TYPE_ARM64
+    with tempfile.TemporaryDirectory(prefix="ta_macho_fat_") as td:
+        big_fat_path = Path(td) / "big_universal.macho"
+        off_x64 = 0x12000   # > 64 KiB
+        off_arm = 0x20000
+        big_fat = bytearray(off_arm + len(arm64_macho))
+        struct.pack_into(">II", big_fat, 0, 0xCAFEBABE, 2)
+        struct.pack_into(">IIIII", big_fat, 8, 0x01000007, 3, off_x64, len(macho), 12)
+        struct.pack_into(">IIIII", big_fat, 28, 0x0100000C, 0, off_arm, len(arm64_macho), 12)
+        big_fat[off_x64:off_x64 + len(macho)] = macho
+        big_fat[off_arm:off_arm + len(arm64_macho)] = arm64_macho
+        big_fat_path.write_bytes(big_fat)
+
+        nhp = native_core.native_header_path(str(big_fat_path), max_bytes=64 * 1024)
+        assert nhp["valid"] is True and nhp["universal"] is True, nhp
+        assert nhp["arch"] == "x86-64" and nhp["entry"] == 0x100000000 + code_off, nhp
+        assert [s["arch"] for s in nhp["slices"]] == ["x86-64", "arm64"], nhp
+
+        sel_def = native_core.select_macho_fat_slice(str(big_fat_path))
+        assert sel_def and sel_def["arch"] == "x86-64" and sel_def["offset"] == off_x64, sel_def
+        sel_arm = native_core.select_macho_fat_slice(str(big_fat_path), proc="ARM64")
+        assert sel_arm and sel_arm["arch"] == "arm64" and sel_arm["offset"] == off_arm and sel_arm["matched_proc"], sel_arm
+        assert Worker._is_raw(str(big_fat_path)) is False
+
+        # Java .class shares 0xCAFEBABE with major version >= 45 (nfat > 32) and
+        # must NOT be mistaken for a Universal Mach-O container.
+        java_cls = Path(td) / "Hello.class"
+        java_cls.write_bytes(b"\xca\xfe\xba\xbe\x00\x00\x00\x3d" + b"\x00" * 32)
+        assert native_core.select_macho_fat_slice(str(java_cls)) is None
+        assert Worker._is_raw(str(java_cls)) is True
+
     # Hostile address-overflow Mach-O entry must not crash or overflow 64-bit bounds.
     bad_macho = bytearray(macho)
     struct.pack_into("<Q", bad_macho, 32 + 24, (1 << 64) - 16)

@@ -1629,21 +1629,19 @@ def static_native_header(req: OpenReq):
 
     This is the self-owned reverse-engineering root path. It gives the UI an
     architecture and entry-point fact before a heavyweight provider is ready.
-    Only fixed ELF/PE fields in a bounded prefix are inspected.
+    Only fixed ELF/PE/Mach-O fields in a bounded prefix are inspected.
     """
     target = _require_file(req.path)
-    try:
-        with open(target, "rb") as fh:
-            raw = fh.read(64 * 1024 + 1)
-    except OSError as exc:
-        raise HTTPException(status_code=400, detail=f"无法读取静态分析文件: {exc}") from exc
     try:
         base = _parse_addr(req.base) if req.base.strip() else 0
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    result = native_core.native_header(raw, base=base, max_bytes=64 * 1024)
+    try:
+        result = native_core.native_header_path(target, base=base, max_bytes=64 * 1024)
+        result["size"] = min(os.path.getsize(target), 64 * 1024 * 1024 * 1024)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"无法读取静态分析文件: {exc}") from exc
     result["path"] = target
-    result["size"] = min(os.path.getsize(target), 64 * 1024 * 1024 * 1024)
     return result
 
 

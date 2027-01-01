@@ -623,11 +623,29 @@ def test_fragment_pair(tmp):
 
     # Missing vendor paths must expose the concrete candidates that were
     # searched, rather than silently reducing the map to zero peripherals.
-    missing = tmp / "missing.dtsi"
+    # Basename fallback must also NEVER climb into ancestor directories (F-20),
+    # even if an unrelated file with the same basename sits in a parent dir.
+    (tmp / "armv6-m.dtsi").write_text(
+        "/ { soc { decoy@40009000 { reg = <0x40009000 0x400>; }; }; };\n",
+        encoding="utf-8",
+    )
+    isolated = tmp / "isolated_bundle"
+    isolated.mkdir()
+    missing = isolated / "missing.dtsi"
     missing.write_text("#include <vendor/missing/armv6-m.dtsi>\n", encoding="utf-8")
     missing_map = svd_dtb.load_hw_map(str(missing))
-    assert any("尝试路径" in note and "armv6-m.dtsi" in note for note in missing_map["notes"]), missing_map["notes"]
-
+    notes = missing_map["notes"]
+    assert not any("自动展开" in note and "armv6-m.dtsi" in note for note in notes), notes
+    assert any("尝试路径" in note and "armv6-m.dtsi" in note for note in notes), notes
+    assert not missing_map["peripherals"], missing_map["peripherals"]
+    # Same-directory basename fallback still works when the sibling is present.
+    (isolated / "armv6-m.dtsi").write_text(
+        "/ { soc { real@4000a000 { reg = <0x4000a000 0x400>; }; }; };\n",
+        encoding="utf-8",
+    )
+    sibling_map = svd_dtb.load_hw_map(str(missing))
+    assert any("自动展开" in note and "armv6-m.dtsi" in note for note in sibling_map["notes"]), sibling_map["notes"]
+    assert [p["base"] for p in sibling_map["peripherals"]] == [0x4000A000], sibling_map["peripherals"]
 
 def main():
     print("=== SMOKE HWMAP (DTB / DTS / SVD / Board / Ghidra) ===")

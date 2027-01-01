@@ -682,9 +682,10 @@ def _include_candidates(cur_file: Path, rel: str, root_dirs: list[Path]) -> list
     Zephyr SDK bundles are often flattened for sharing a small DTS fixture.  In
     that layout ``#include <vendor/family/chip.dtsi>`` still refers to the
     sibling ``chip.dtsi``.  Keep the exact include paths first, then try the
-    basename in the including directory and each known root.  The helper is
-    shared by the resolver and diagnostics so a missing include reports the
-    paths that were actually considered.
+    basename only in the including file's directory and the entry bundle
+    directory (never climbing ancestor directories like ``%TEMP%`` or ``$HOME``).
+    The helper is shared by the resolver and diagnostics so a missing include
+    reports the paths that were actually considered.
     """
     rel_clean = rel.replace("\\", "/")
     if not rel_clean or rel_clean.startswith("/") or ":" in rel_clean:
@@ -695,12 +696,13 @@ def _include_candidates(cur_file: Path, rel: str, root_dirs: list[Path]) -> list
         cands.append(rd / "include" / rel_clean)
     # Flattened bundles may omit one or more vendor include directories.  The
     # basename fallback is deliberately after exact paths, so a real SDK file
-    # always wins over a same-name fixture copy.
+    # always wins over a same-name fixture copy, and stays strictly within the
+    # including/entry directory instead of climbing ancestor directories.
     basename = Path(rel_clean).name
-    if basename and basename != rel_clean:
+    if basename and basename not in (".", "..") and basename != rel_clean:
         cands.append(cur_file.parent / basename)
-        for rd in root_dirs:
-            cands.append(rd / basename)
+        if root_dirs:
+            cands.append(root_dirs[0] / basename)
     unique: list[Path] = []
     seen: set[str] = set()
     for c in cands:

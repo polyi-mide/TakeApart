@@ -194,7 +194,30 @@ def _macho_peek_entry(raw, need, ncmds, sizeofcmds, order, bits, arch):
     return 0
 
 
-def _parse_macho_header(raw, base=0):
+def _macho_preferred_slice_key(item):
+    return (0 if item["cpu"] in (0x01000007, 0x0100000C) else 1, item["offset"])
+
+
+def _normalize_macho_proc_hint(proc):
+    key = str(proc or "").strip().lower()
+    if not key:
+        return ""
+    if key in ("arm64", "aarch64", "arm:armv8-a", "arm:armv8a") or key.startswith("aarch64:"):
+        return "arm64"
+    if key in ("x86-64", "x86_64", "x64", "amd64") or "x86:le:64" in key:
+        return "x86-64"
+    if key in ("x86", "i386", "i686") or "x86:le:32" in key:
+        return "x86"
+    if key in ("arm", "armv7", "thumb") or key.startswith("arm:"):
+        return "arm"
+    if key in ("ppc64", "powerpc64") or "powerpc:be:64" in key or "powerpc:le:64" in key:
+        return "ppc64"
+    if key in ("ppc", "powerpc") or key.startswith("powerpc:"):
+        return "ppc"
+    return ""
+
+
+def _parse_macho_header(raw, base=0, total_size=None):
     if len(raw) < 8:
         return None
     magic = bytes(raw[:4])
@@ -207,8 +230,12 @@ def _parse_macho_header(raw, base=0):
         if table_size > 4096 or len(raw) < table_size:
             return {"format": "Mach-O universal", "valid": False,
                     "reason": "fat 架构记录表不完整"}
+        limit = (int(total_size) if isinstance(total_size, int) and total_size >= len(raw)
+                 else len(raw))
+        slices = []
         for index in range(nfat):
             off = 8 + index * record_size
+            cpu = _u(raw, off, 4, endian) or 0
             payload_off = _u(raw, off + 8, width, endian)
             payload_size = _u(raw, off + 8 + width, width, endian)
             if payload_off is None or payload_size is None or payload_size <= 0:
@@ -220,14 +247,32 @@ def _parse_macho_header(raw, base=0):
             # A fat header is not valid merely because its table fits.  A
             # truncated upload could otherwise be reported as a usable native
             # container while every advertised slice lies past EOF.
-            if payload_off + payload_size > len(raw):
+            if payload_off + payload_size > limit:
                 return {"format": "Mach-O universal", "valid": False,
                         "reason": "fat 架构载荷不完整或超出文件范围"}
-        return {"format": "Mach-O universal", "valid": True, "reason": "",
-                "arch": "universal", "bits": 0,
-                "endianness": endian,
-                "machine": None, "nfat_arch": nfat, "fat64": record_size == 32, "entry": 0,
-                "runtime_entry": _safe_int(base)}
+            slices.append({
+                "arch": _MACHO_CPU.get(cpu, f"cpu-{cpu:#x}"),
+                "cpu": cpu,
+                "offset": payload_off,
+                "size": payload_size,
+            })
+        preferred = sorted(slices, key=_macho_preferred_slice_key)[0]
+        out = {"format": "Mach-O universal", "valid": True, "reason": "",
+               "universal": True, "arch": "universal", "bits": 0,
+               "endianness": endian,
+               "machine": None, "nfat_arch": nfat, "fat64": record_size == 32,
+               "slices": slices, "selected_slice": preferred,
+               "entry": 0, "runtime_entry": _safe_int(base)}
+        if preferred["offset"] + 28 <= len(raw):
+            slice_end = min(len(raw), preferred["offset"] + preferred["size"])
+            sub = _parse_macho_header(raw[preferred["offset"]:slice_end], base=base,
+                                      total_size=preferred["size"])
+            if sub and sub.get("valid") and sub.get("format") in ("Mach-O32", "Mach-O64"):
+                out.update(
+                    arch=sub["arch"], bits=sub["bits"], machine=sub["machine"],
+                    entry=sub["entry"], runtime_entry=sub["runtime_entry"],
+                )
+        return out
     spec = _MACHO_MAGIC.get(magic)
     if spec is None:
         return None
@@ -882,14 +927,14 @@ def _parse_pe(raw, name, load_base, *, header_only=False):
     return image
 
 
-def native_header(raw, *, base=0, max_bytes=65536):
-    """Read only fixed ELF/PE fields within the supplied prefix budget."""
+def native_header(raw, *, base=0, max_bytes=65536, total_size=None):
+    """Read only fixed ELF/PE/Mach-O fields within the supplied prefix budget."""
     cap = _safe_int(max_bytes, 65536, 0, MAX_IMAGE_BYTES)
     result = cfg_core.discover_entry_points(raw, base=base, max_bytes=cap)
     if isinstance(raw, (bytes, bytearray, memoryview)):
         prefix = bytes(memoryview(raw)[:cap])
         zboot = _parse_zboot_header(prefix, base=base)
-        macho = _parse_macho_header(prefix, base=base)
+        macho = _parse_macho_header(prefix, base=base, total_size=total_size)
         if zboot:
             result.update(zboot)
         elif macho:
@@ -903,6 +948,93 @@ def native_header(raw, *, base=0, max_bytes=65536):
             result.update(_parse_pe(prefix, "", base, header_only=True)
                           or {"format": "PE", "valid": False, "reason": "PE 头部不完整"})
     return result
+
+
+def native_header_path(path, *, base=0, max_bytes=65536):
+    """Read bounded header metadata from a local file without full-file reads.
+
+    Passes the actual file length to universal Mach-O bounds checks and seeks
+    at most once (bounded by ``max_bytes``) to inspect the preferred thin slice
+    header when it starts past the initial prefix window.
+    """
+    cap = _safe_int(max_bytes, 65536, 64, MAX_IMAGE_BYTES)
+    file_size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        raw = fh.read(cap + 1)
+        result = native_header(raw, base=base, max_bytes=cap, total_size=file_size)
+        if result.get("format") == "Mach-O universal" and result.get("valid"):
+            sel = result.get("selected_slice")
+            if isinstance(sel, dict) and result.get("arch") == "universal":
+                s_off = sel.get("offset", 0)
+                s_size = sel.get("size", 0)
+                if 0 <= s_off < file_size and s_size >= 28:
+                    fh.seek(s_off)
+                    slice_head = fh.read(min(s_size, cap))
+                    sub = _parse_macho_header(slice_head, base=base, total_size=s_size)
+                    if sub and sub.get("valid") and sub.get("format") in ("Mach-O32", "Mach-O64"):
+                        result.update(
+                            arch=sub["arch"], bits=sub["bits"], machine=sub["machine"],
+                            entry=sub["entry"], runtime_entry=sub["runtime_entry"],
+                        )
+    return result
+
+
+def select_macho_fat_slice(path, proc=""):
+    """Inspect a local file and select a bounded thin slice if it is a Universal Mach-O.
+
+    Returns ``None`` for non-fat files (including Java ``.class`` files that
+    share the ``0xCAFEBABE`` magic with ``nfat > 32``).  Raises ``RuntimeError``
+    if a Universal Mach-O header has truncated or invalid slice entries.
+    """
+    try:
+        file_size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return None
+    if len(head) < 8 or bytes(head[:4]) not in _MACHO_FAT_SPECS:
+        return None
+    endian, _record_size, _width = _MACHO_FAT_SPECS[bytes(head[:4])]
+    nfat = _u(head, 4, 4, endian) or 0
+    if not 0 < nfat <= 32:
+        # Java class files begin with 0xCAFEBABE followed by minor/major versions
+        # (typically >= 45), so nfat > 32 is not a Fat Mach-O container.
+        return None
+    hdr = _parse_macho_header(head, base=0, total_size=file_size)
+    if not hdr or not hdr.get("valid"):
+        raise RuntimeError((hdr or {}).get("reason") or "Mach-O universal 头无效")
+    valid_slices = []
+    try:
+        with open(path, "rb") as fh:
+            for item in hdr.get("slices") or ():
+                off, size = item["offset"], item["size"]
+                if size < 28 or off + size > file_size:
+                    continue
+                fh.seek(off)
+                smagic = fh.read(4)
+                if smagic in _MACHO_MAGIC:
+                    valid_slices.append(dict(item))
+    except OSError as exc:
+        raise RuntimeError(f"读取 Mach-O universal 切片失败: {exc}") from exc
+    if not valid_slices:
+        raise RuntimeError("Mach-O universal 未找到有效的薄切片（thin Mach-O）")
+    want_arch = _normalize_macho_proc_hint(proc)
+    matched = [s for s in valid_slices if want_arch and s["arch"] == want_arch]
+    if matched:
+        chosen = sorted(matched, key=_macho_preferred_slice_key)[0]
+        matched_proc = True
+    else:
+        chosen = sorted(valid_slices, key=_macho_preferred_slice_key)[0]
+        matched_proc = False
+    return {
+        "offset": chosen["offset"],
+        "size": chosen["size"],
+        "arch": chosen["arch"],
+        "cpu": chosen["cpu"],
+        "nfat_arch": hdr["nfat_arch"],
+        "slices": valid_slices,
+        "matched_proc": matched_proc,
+    }
 
 
 def load_image(data, *, name="blob", arch="", base=0, entry=None):
