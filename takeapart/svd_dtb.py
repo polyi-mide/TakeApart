@@ -26,6 +26,8 @@ import xml.etree.ElementTree as ET
 from xml.parsers import expat
 from pathlib import Path
 
+from . import chip_kb
+
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_FDT_SCAN_BYTES = 128 * 1024 * 1024
 MAX_FDT_BLOB_BYTES = 8 * 1024 * 1024
@@ -349,9 +351,26 @@ def _pick_reg_template(compat_list: list[str], node_name: str, periph_size: int)
         key = "dw_mmc"
     if not key:
         return []
-    rows = _REG_TEMPLATES.get(key) or []
+    kb_rows = chip_kb.ip_template_registers(key)
     limit = periph_size if periph_size > 0 else 0x10000
+    if kb_rows:
+        return [
+            (r["offset"], r["name"], r["size"], r["desc"])
+            for r in kb_rows if r["offset"] + r["size"] <= limit
+        ]
+    rows = _REG_TEMPLATES.get(key) or []
     return [(off, rname, rsz, desc) for (off, rname, rsz, desc) in rows if off + rsz <= limit]
+
+
+def _reg_side_effect_meta(reg_name: str, category: str, *, svd_read_action: str = "",
+                          svd_modified_write: str = "", desc: str = "") -> dict:
+    return chip_kb.classify_read_sensitive(
+        reg_name,
+        category=category,
+        svd_read_action=svd_read_action,
+        svd_modified_write=svd_modified_write,
+        desc=desc,
+    )
 
 
 def _classify_node(node_name: str, compat_list: list[str]) -> str:
@@ -726,12 +745,23 @@ def _find_include(cur_file: Path, rel: str, root_dirs: list[Path]) -> Path | Non
 def _load_dts_bundle(entry_path: Path) -> tuple[str, dict[str, int], list[str], list[str]]:
     """递归展开 .dts/.dtsi 的本地 #include，收集简单常量 #define，返回合并后的无注释源码。"""
     entry_path = entry_path.resolve()
+    # Includes are resolved inside the selected source bundle by default.
+    # Walking arbitrary ancestors can silently import a same-named SDK file
+    # from a parent workspace and contaminate the MMIO map.  Callers that use a
+    # deliberately shared SDK may opt in with absolute directories through the
+    # environment, keeping the trust boundary explicit.
     root_dirs = [entry_path.parent]
-    p = entry_path.parent
-    for _ in range(6):
-        if p.parent and p.parent != p:
-            p = p.parent
-            root_dirs.append(p)
+    configured_roots = os.environ.get("TAKEAPART_DTS_INCLUDE_DIRS", "")
+    for raw_root in configured_roots.split(os.pathsep):
+        text = raw_root.strip().strip('"')
+        if not text:
+            continue
+        try:
+            candidate = Path(text).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if candidate.is_dir() and candidate not in root_dirs:
+            root_dirs.append(candidate)
     visited: set[Path] = set()
     macros = dict(_BUILTIN_MACROS)
     included_names: list[str] = []
@@ -1495,6 +1525,7 @@ def _extract_dt_hwmap(root: _DTNode, aliases: dict[str, str], phandle_map: dict[
                         if total_regs[0] >= MAX_TOTAL_REGS:
                             break
                         total_regs[0] += 1
+                        se = _reg_side_effect_meta(rname, cat, desc=rdesc)
                         regs_out.append({
                             "offset": roff,
                             "addr": phys_base + roff,
@@ -1504,6 +1535,10 @@ def _extract_dt_hwmap(root: _DTNode, aliases: dict[str, str], phandle_map: dict[
                             "size": rsz,
                             "access": "RW",
                             "desc": rdesc,
+                            "read_sensitive": se["read_sensitive"],
+                            "read_action": se["read_action"],
+                            "read_side_effect": se["read_side_effect"],
+                            "side_effect_source": se["side_effect_source"],
                             "fields": [],
                         })
 
@@ -1653,6 +1688,7 @@ def _extract_dt_hwmap(root: _DTNode, aliases: dict[str, str], phandle_map: dict[
                         if total_regs[0] >= MAX_TOTAL_REGS:
                             break
                         total_regs[0] += 1
+                        se = _reg_side_effect_meta(rname, p.get("category") or "", desc=rdesc)
                         p["regs"].append({
                             "offset": roff,
                             "addr": p["base"] + roff,
@@ -1662,6 +1698,10 @@ def _extract_dt_hwmap(root: _DTNode, aliases: dict[str, str], phandle_map: dict[
                             "size": rsz,
                             "access": "RW",
                             "desc": rdesc,
+                            "read_sensitive": se["read_sensitive"],
+                            "read_action": se["read_action"],
+                            "read_side_effect": se["read_side_effect"],
+                            "side_effect_source": se["side_effect_source"],
                             "fields": [],
                         })
             resolved_baud = fiq_info.get("baud") or bootargs_baud or stdout_baud
@@ -1855,7 +1895,11 @@ def _parse_svd(path: Path) -> dict:
                     boff = _svd_int(_svd_child_text(fe, "bitOffset"))
                     bwid = max(1, _svd_int(_svd_child_text(fe, "bitWidth"), 1))
                     lsb, msb = boff, boff + bwid - 1
-                fields.append({"name": fnm, "lsb": lsb, "msb": msb, "desc": fdesc})
+                fields.append({
+                    "name": fnm, "lsb": lsb, "msb": msb, "desc": fdesc,
+                    "read_action": _svd_child_text(fe, "readAction"),
+                    "modified_write": _svd_child_text(fe, "modifiedWriteValues"),
+                })
         fields.sort(key=lambda x: x["lsb"])
         return fields
 
@@ -1881,6 +1925,12 @@ def _parse_svd(path: Path) -> dict:
                 acc_short = {"read-only": "RO", "write-only": "WO", "read-write": "RW"}.get(racc, "RW")
                 rdesc = re.sub(r"\s+", " ", _svd_child_text(ch, "description")).strip()[:160]
                 fields = _parse_fields(ch)
+                r_read_action = _svd_child_text(ch, "readAction")
+                if not r_read_action:
+                    r_read_action = next((f["read_action"] for f in fields if f.get("read_action")), "")
+                r_mod_write = _svd_child_text(ch, "modifiedWriteValues")
+                if not r_mod_write:
+                    r_mod_write = next((f["modified_write"] for f in fields if f.get("modified_write")), "")
                 for exp_r, exp_off in _expand_svd_dim(ch, rname, base_off + roff):
                     if len(out) >= MAX_REGS_PER_PERIPH:
                         break
@@ -1890,11 +1940,14 @@ def _parse_svd(path: Path) -> dict:
                         "size": rsize,
                         "access": acc_short,
                         "desc": rdesc,
+                        "svd_read_action": r_read_action,
+                        "modified_write": r_mod_write,
                         "fields": fields,
                     })
 
     peripherals = []
     total_regs = 0
+    read_sensitive_count = 0
     def_dev_bits = _svd_int(_svd_child_text(root, "size"), 32) or 32
 
     for pe in raw_periphs[:MAX_PERIPHERALS]:
@@ -1944,6 +1997,15 @@ def _parse_svd(path: Path) -> dict:
                     break
                 total_regs += 1
                 raddr = exp_pbase + rt["offset"]
+                se = _reg_side_effect_meta(
+                    rt["field_name"],
+                    cat,
+                    svd_read_action=rt.get("svd_read_action") or "",
+                    svd_modified_write=rt.get("modified_write") or "",
+                    desc=rt["desc"],
+                )
+                if se["read_sensitive"]:
+                    read_sensitive_count += 1
                 regs_inst.append({
                     "offset": rt["offset"],
                     "addr": raddr,
@@ -1953,6 +2015,11 @@ def _parse_svd(path: Path) -> dict:
                     "size": rt["size"],
                     "access": rt["access"],
                     "desc": rt["desc"],
+                    "read_sensitive": se["read_sensitive"],
+                    "read_action": se["read_action"],
+                    "modified_write": rt.get("modified_write") or "",
+                    "read_side_effect": se["read_side_effect"],
+                    "side_effect_source": se["side_effect_source"],
                     "fields": rt["fields"],
                 })
             peripherals.append({
@@ -1994,6 +2061,7 @@ def _parse_svd(path: Path) -> dict:
             "peripherals_enabled": len(peripherals),
             "peripherals_disabled": 0,
             "registers": total_regs,
+            "read_sensitive_registers": read_sensitive_count,
             "subdevices": 0,
             "partitions": 0,
             "memory_regions": 0,
@@ -2295,12 +2363,128 @@ def correlate_svd_dt(first, second):
                 "base_hex": f"0x{base:08x}",
             })
 
+    # Apply pluggable Chip KB DTS-alias -> SVD-instance rules for DT peripherals
+    # that did not match directly by physical base address (e.g. serial0 -> USART1
+    # or an incomplete DTS lacking base ranges). Never fabricate alias matches when
+    # chips explicitly mismatch.
+    alias_matches = []
+    if chip_status != "mismatch":
+        svd_names = [str(p.get("name") or "") for p in svd_periphs if isinstance(p, dict) and p.get("name")]
+        svd_by_name = {str(p.get("name") or "").upper(): p for p in svd_periphs if isinstance(p, dict) and p.get("name")}
+        matched_dt_names = {str(it.get("dt") or "").lower() for it in items}
+        chip_toks = list(dict.fromkeys(svd_tokens + dt_tokens))
+        for node in dt_periphs:
+            if not isinstance(node, dict):
+                continue
+            dname = str(node.get("name") or "")
+            if not dname or dname.lower() in matched_dt_names:
+                continue
+            cands = chip_kb.match_dts_alias_to_svd(dname, svd_names, chip_toks)
+            if not cands:
+                label = str(node.get("label") or "")
+                if label and label != dname:
+                    cands = chip_kb.match_dts_alias_to_svd(label, svd_names, chip_toks)
+            if not cands:
+                continue
+            svd_hits = [c["svd_name"] for c in cands[:4]]
+            primary_svd = svd_by_name.get(svd_hits[0].upper()) or {}
+            alias_matches.append({
+                "dt": dname,
+                "dt_base_hex": node.get("base_hex") or "",
+                "svd": svd_hits,
+                "svd_base_hex": primary_svd.get("base_hex") or "",
+                "status": node.get("status"),
+                "match_kind": "dts_alias_rule",
+                "rule_pack": cands[0].get("rule_pack") or "",
+                "confidence": 0.62,
+                "provenance": "inferred",
+            })
+            if len(alias_matches) >= 32:
+                break
+
     return {"svd": svd.get("name"), "dt": dt.get("name"), "items": items,
+            "alias_matches": alias_matches,
             "unmatched_dt": unmatched_dt, "unmatched_svd": unmatched_svd,
-            "matched": len(items), "dt_total": len(dt_periphs),
+            "matched": len(items), "alias_matched": len(alias_matches),
+            "dt_total": len(dt_periphs),
             "svd_total": len(svd_periphs), "chip_status": chip_status,
             "chip_message": chip_message, "svd_tokens": svd_tokens,
             "dt_tokens": dt_tokens, "notes": list(dt.get("notes") or [])}
+
+
+def find_read_sensitive_registers(hwmap: dict | None, addr: int, length: int = 4, *, family: str = "") -> list[dict]:
+    """Return any read-sensitive registers overlapped by ``[addr, addr + length)``.
+
+    Checks the active SVD/device-tree hwmap first, then supplements with Chip KB
+    MMIO profiles so dynamic debug reads can warn or require confirmation before
+    popping RX FIFOs or clearing sticky status bits.
+    """
+    if not isinstance(addr, int) or addr < 0:
+        return []
+    span = max(1, min(int(length or 4), 65536))
+    end = addr + span
+    hits: list[dict] = []
+    seen: set[tuple[int, str]] = set()
+    if isinstance(hwmap, dict):
+        for periph in (hwmap.get("peripherals") or ()):
+            if not isinstance(periph, dict):
+                continue
+            pbase = periph.get("base")
+            psize = int(periph.get("size") or 0x400)
+            if isinstance(pbase, int) and (pbase >= end or pbase + psize <= addr):
+                continue
+            pname = str(periph.get("name") or "")
+            cat = str(periph.get("category") or "")
+            for reg in (periph.get("regs") or ()):
+                if not isinstance(reg, dict):
+                    continue
+                raddr = reg.get("addr")
+                if not isinstance(raddr, int):
+                    continue
+                rsize = max(1, int(reg.get("size") or 4))
+                if not (raddr < end and (raddr + rsize) > addr):
+                    continue
+                rsens = bool(reg.get("read_sensitive"))
+                ract = str(reg.get("read_action") or "")
+                rse = str(reg.get("read_side_effect") or "")
+                src = str(reg.get("side_effect_source") or hwmap.get("kind") or "hwmap")
+                if not rsens:
+                    se = chip_kb.classify_read_sensitive(
+                        reg.get("field_name") or reg.get("name") or "",
+                        category=cat,
+                        svd_read_action=ract,
+                        desc=reg.get("desc") or "",
+                    )
+                    rsens = se["read_sensitive"]
+                    ract = se["read_action"]
+                    rse = se["read_side_effect"]
+                    src = se["side_effect_source"] or src
+                if rsens:
+                    key = (raddr, str(reg.get("name") or ""))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    hits.append({
+                        "addr": raddr,
+                        "addr_hex": f"0x{raddr:08x}",
+                        "name": str(reg.get("name") or ""),
+                        "field_name": str(reg.get("field_name") or ""),
+                        "peripheral": pname,
+                        "category": cat,
+                        "size": rsize,
+                        "read_sensitive": True,
+                        "read_action": ract or "clear",
+                        "read_side_effect": rse or "读取该寄存器可能产生硬件副作用",
+                        "source": src,
+                    })
+    from . import mmio_db
+    for kb_hit in mmio_db.find_read_sensitive_in_profile(addr, span, family_or_proc=family):
+        key = (kb_hit["addr"], kb_hit["name"])
+        if key not in seen:
+            seen.add(key)
+            hits.append(kb_hit)
+    hits.sort(key=lambda x: x["addr"])
+    return hits[:32]
 
 
 def correlate_with_board(hwmap: dict | None, hw_model: dict | None, hw_debug: dict | None = None) -> dict:

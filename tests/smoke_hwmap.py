@@ -638,6 +638,26 @@ def test_fragment_pair(tmp):
     assert not any("自动展开" in note and "armv6-m.dtsi" in note for note in notes), notes
     assert any("尝试路径" in note and "armv6-m.dtsi" in note for note in notes), notes
     assert not missing_map["peripherals"], missing_map["peripherals"]
+    # An exact include with the same relative path in an ancestor workspace
+    # must not be imported implicitly. Shared SDK roots require explicit opt-in.
+    ancestor = tmp / "vendor" / "missing"
+    ancestor.mkdir(parents=True)
+    (ancestor / "armv6-m.dtsi").write_text(
+        "/ { soc { ancestor@4000b000 { reg = <0x4000b000 0x400>; }; }; };\n",
+        encoding="utf-8",
+    )
+    isolated_map = svd_dtb.load_hw_map(str(missing))
+    assert not any("ANCESTOR" in str(p.get("name")) for p in isolated_map["peripherals"]), isolated_map
+    old_include_dirs = os.environ.get("TAKEAPART_DTS_INCLUDE_DIRS")
+    os.environ["TAKEAPART_DTS_INCLUDE_DIRS"] = str(tmp)
+    try:
+        opted_map = svd_dtb.load_hw_map(str(missing))
+        assert any("ANCESTOR" in str(p.get("name")) for p in opted_map["peripherals"]), opted_map
+    finally:
+        if old_include_dirs is None:
+            os.environ.pop("TAKEAPART_DTS_INCLUDE_DIRS", None)
+        else:
+            os.environ["TAKEAPART_DTS_INCLUDE_DIRS"] = old_include_dirs
     # Same-directory basename fallback still works when the sibling is present.
     (isolated / "armv6-m.dtsi").write_text(
         "/ { soc { real@4000a000 { reg = <0x4000a000 0x400>; }; }; };\n",
