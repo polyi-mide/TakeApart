@@ -339,6 +339,61 @@ class Images(unittest.TestCase):
             server.static_open(server.OpenReq(path=str(src)))
         self.assertEqual(ctx.exception.status_code, 422)
         self.assertIn("Linux EFI zImage", str(ctx.exception.detail))
+        with patch.object(server, "_guard", return_value={"accepted": True}):
+            explicit = server.static_open(server.OpenReq(path=str(src), proc="ARM64"))
+        self.assertEqual(explicit, {"accepted": True})
+
+    def test_dtb_validation_exact_size_and_false_positive_filters(self):
+        # Build a valid minimal 72-byte FDT preceded by bogus FDT/sparse/boot/trx magic noise
+        # and followed by trailing padding; extraction must keep exact FDT totalsize (72 B).
+        fdt = pack(">10I", 0xD00DFEED, 72, 56, 72, 40, 17, 16, 0, 0, 16) + bytes(16) + pack(">4I", 1, 0, 2, 9)
+        noise = bytearray(512)
+        noise[0:4] = b"\xd0\x0d\xfe\xed"
+        put(">I", noise, 4, 273355701)  # bogus 273 MB totalsize
+        noise[64:76] = b"\x3a\xff\x26\xed\xb5\xc2\x15\xc0\xfd\xc1\x15\xc0"  # false android_sparse
+        noise[128:164] = b"ANDROID!\x00hdr or boot_img_size ca" + b"0000"  # false android_boot text
+        noise[200:216] = b"HDR0" + pack("<IIHH", 0xFFFFFFFF, 0, 0, 99)  # false trx
+        blob = bytes(noise) + fdt + b"\xaa" * 4096
+        src = self.folder / "mixed-dtb.bin"
+        src.write_bytes(blob)
+        hits = firmware.scan_firmware(str(src))["hits"]
+        dtbs = [h for h in hits if h["kind"] == "dtb"]
+        self.assertEqual(len(dtbs), 1, hits)
+        self.assertEqual(dtbs[0]["offset"], len(noise))
+        self.assertEqual(dtbs[0]["size"], 72)
+        self.assertFalse(any(h["kind"] in ("android_sparse", "android_boot", "trx") for h in hits), hits)
+        ext = firmware.extract_firmware(str(src), len(noise), "dtb")
+        self.assertEqual(ext["size"], 72)
+        self.assertEqual(Path(ext["path"]).read_bytes(), fdt)
+
+    def test_uimage_arch_table_matches_uboot_spec(self):
+        body = b"echo ok\n"
+        dcrc = zlib.crc32(body) & 0xFFFFFFFF
+        for arch_id, expected in ((9, "SuperH"), (14, "MicroBlaze"), (22, "ARM64"), (26, "RISC-V"), (27, "LoongArch")):
+            hdr = bytearray(pack(">IIIIIIIBBBB32s", 0x27051956, 0, 1700000000, len(body),
+                                 0, 0, dcrc, 5, arch_id, 6, 0, b"test"))
+            put(">I", hdr, 4, zlib.crc32(hdr) & 0xFFFFFFFF)
+            p = self.folder / f"uimage_{arch_id}.bin"
+            p.write_bytes(bytes(hdr) + body)
+            info = firmware.uimage_info(str(p), 0)
+            self.assertEqual(info["arch"], expected, (arch_id, info))
+            self.assertTrue(info["hcrc_ok"] and info["dcrc_ok"])
+
+    def test_cpio_dirs_and_device_only_reports_note(self):
+        def cpio_rec(name, mode):
+            raw_name = name.encode("ascii") + b"\0"
+            hdr = (b"070701"
+                   + f"{1:08x}{mode:08x}{0:08x}{0:08x}{1:08x}{0:08x}{0:08x}"
+                     f"{0:08x}{0:08x}{0:08x}{0:08x}{len(raw_name):08x}{0:08x}".encode("ascii"))
+            rec = hdr + raw_name
+            return rec + bytes(-len(rec) % 4)
+        blob = cpio_rec("dev", 0o040755) + cpio_rec("dev/console", 0o020600) + cpio_rec("TRAILER!!!", 0)
+        p = self.folder / "initramfs.cpio"
+        p.write_bytes(blob)
+        res = firmware.extract_firmware(str(p), 0, "cpio")
+        self.assertEqual(res["files"], 0)
+        self.assertIn("1 个目录", res["note"])
+        self.assertIn("1 个设备/特殊节点", res["note"])
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

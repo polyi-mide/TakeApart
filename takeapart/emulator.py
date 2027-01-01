@@ -27,13 +27,14 @@ QEMU_NAMES = (
     "qemu-i386", "qemu-x86_64", "qemu-riscv32", "qemu-riscv64",
     "qemu-ppc", "qemu-ppc64", "qemu-ppc64le", "qemu-sparc", "qemu-sparc64",
     "qemu-mipsn32", "qemu-mipsn32el", "qemu-loongarch64",
+    "qemu-sh4", "qemu-sh4eb",
 )
 _QEMU_NAME_RE = re.compile(r"^qemu-[A-Za-z0-9_.-]+(?:\.exe)?$", re.I)
 MAX_OUTPUT_LINES = 300
 
 _MACHINE_NAMES = {
     2: "SPARC", 3: "x86", 8: "MIPS", 20: "PowerPC", 21: "PowerPC64",
-    22: "S390", 40: "ARM", 43: "SPARC64", 62: "x86-64", 94: "Xtensa",
+    22: "S390", 40: "ARM", 42: "SuperH", 43: "SPARC64", 62: "x86-64", 94: "Xtensa",
     183: "AArch64", 243: "RISC-V", 258: "LoongArch",
 }
 # machine -> bits -> endian(1=LE,2=BE) -> qemu 名字
@@ -41,6 +42,7 @@ _EMU_BY_MACHINE = {
     3: {32: {1: "qemu-i386"}},
     62: {64: {1: "qemu-x86_64"}},
     40: {32: {1: "qemu-arm", 2: "qemu-armeb"}},
+    42: {32: {1: "qemu-sh4", 2: "qemu-sh4eb"}},
     183: {64: {1: "qemu-aarch64", 2: "qemu-aarch64_be"}},
     8: {32: {1: "qemu-mipsel", 2: "qemu-mips"},
         64: {1: "qemu-mips64el", 2: "qemu-mips64"}},

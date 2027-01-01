@@ -326,8 +326,9 @@ _MACHO_CPU = {
     0x01000007: "x86-64",
     12: "arm",
     0x0100000C: "arm64",
-    0x100000: "ppc",
+    18: "ppc",
     0x01000012: "arm64_32",
+    0x0200000C: "arm64_32",
 }
 
 
@@ -542,11 +543,80 @@ class _ImageWindow:
         return result - self.start if result >= 0 else -1
 
 
+def _fdt_header_ok(buf, off, read_abs=None):
+    """Validate a 40-byte Devicetree (FDT) header to suppress 4-byte magic noise."""
+    head = buf[off:off + 40]
+    if len(head) < 40 and read_abs is not None:
+        head = read_abs(off, 40)
+    if len(head) < 40 or head[:4] != b"\xd0\x0d\xfe\xed":
+        return False
+    (_magic, totalsize, off_struct, off_strings, off_rsv,
+     version, last_comp, _boot_cpu, size_strings, size_struct) = struct.unpack_from(">10I", head, 0)
+    if not (40 <= totalsize <= 8 * 1024 * 1024):
+        return False
+    if not (16 <= version <= 17) or last_comp > version:
+        return False
+    if not (40 <= off_rsv < totalsize) or (off_rsv & 7):
+        return False
+    if not (40 <= off_struct < totalsize) or (off_struct & 3):
+        return False
+    if not (40 <= off_strings <= totalsize):
+        return False
+    if off_strings + size_strings > totalsize:
+        return False
+    if version >= 17 and (size_struct < 4 or off_struct + size_struct > totalsize):
+        return False
+    tok_off = off + off_struct
+    tok = b""
+    if tok_off + 4 <= len(buf):
+        tok = buf[tok_off:tok_off + 4]
+    elif read_abs is not None:
+        tok = read_abs(tok_off, 4)
+    if len(tok) == 4 and tok not in (b"\x00\x00\x00\x01", b"\x00\x00\x00\x04"):
+        return False
+    return True
+
+
 def _candidate_ok(kind, buf, off, read_abs=None):
     """Validate short signatures before applying the per-format hit quota."""
     left = len(buf) - off
     if off < 0:
         return False
+    if kind in ("dtb", "fit"):
+        return _fdt_header_ok(buf, off, read_abs)
+    if kind == "android_sparse":
+        head = buf[off:off + 28]
+        if len(head) < 28 and read_abs is not None:
+            head = read_abs(off, 28)
+        if len(head) < 28:
+            return False
+        magic, major, minor, fhdr, chdr, blksz, tblks, tchunks = struct.unpack_from("<I4H3I", head, 0)
+        return (magic == 0xED26FF3A and major == 1 and minor <= 1
+                and 28 <= fhdr <= 256 and 12 <= chdr <= 256
+                and 512 <= blksz <= 16 * 1024 * 1024 and (blksz & 3) == 0
+                and tblks > 0 and tchunks > 0)
+    if kind == "android_boot":
+        head = buf[off:off + 44]
+        if len(head) < 44 and read_abs is not None:
+            head = read_abs(off, 44)
+        if len(head) < 44 or head[:8] != b"ANDROID!":
+            return False
+        vals = struct.unpack_from("<9I", head, 8)
+        kernel_size, page_size, header_ver = vals[0], vals[7], vals[8]
+        if kernel_size <= 0:
+            return False
+        if header_ver in (3, 4):
+            return vals[3] >= 1580
+        return (header_ver <= 2 and 512 <= page_size <= 65536
+                and (page_size & (page_size - 1)) == 0)
+    if kind == "trx":
+        head = buf[off:off + 28]
+        if len(head) < 28 and read_abs is not None:
+            head = read_abs(off, 28)
+        if len(head) < 28 or head[:4] != b"HDR0":
+            return False
+        length, _crc, _flags, version = struct.unpack_from("<IIHH", head, 4)
+        return version in (1, 2) and 28 <= length <= MAX_UNPACK
     if kind == "ar":
         return fwmagic.ar_header_ok(buf, off, read_abs)
     if kind == "pdf":
@@ -1472,6 +1542,8 @@ def _unpack_cpio(blob, base):
     note = ""
     truncated = False
     stop_reason = ""
+    dirs = 0
+    special = 0
     saw_trailer = False
     deadline = time.monotonic() + MAX_ARCHIVE_SECONDS
     pos = 0
@@ -1524,6 +1596,7 @@ def _unpack_cpio(blob, base):
         ftype = mode & 0o170000
         if ftype == 0o040000 and dst:
             dst.mkdir(parents=True, exist_ok=True)
+            dirs += 1
         elif ftype == 0o100000 and dst:
             if files >= MAX_FILES or total >= MAX_UNPACK:
                 note = "达到解包上限"
@@ -1541,6 +1614,8 @@ def _unpack_cpio(blob, base):
                 truncated, stop_reason = True, "deadline"
                 break
             files += 1
+        elif ftype:
+            special += 1
         pos = data_start + ((fsize + 3) & ~3)
     if not saw_trailer and not truncated:
         truncated, stop_reason = True, "archive_eof"
@@ -1549,6 +1624,13 @@ def _unpack_cpio(blob, base):
         truncated = True
         stop_reason = stop_reason or "skipped_entries"
         note = _note_add(note, f"跳过 {skipped} 个不安全条目")
+    if files == 0 and (dirs or special):
+        parts = []
+        if dirs:
+            parts.append(f"{dirs} 个目录")
+        if special:
+            parts.append(f"跳过 {special} 个设备/特殊节点")
+        note = _note_add(note, "仅包含 " + "、".join(parts))
     return files, total, note, truncated, stop_reason
 
 
@@ -1696,6 +1778,14 @@ def _declared_size(head, kind, off=0):
             return int(blocks) * (1024 << min(int(log_bs), 6))
         if kind == "romfs" and off + 16 <= len(head) and head[off:off + 8] == b"-rom1fs-":
             return int(struct.unpack_from(">I", head, off + 8)[0])
+        if kind == "dtb" and _fdt_header_ok(head, off):
+            return int(struct.unpack_from(">I", head, off + 4)[0])
+        if kind == "cramfs" and off + 76 <= len(head) and head[off:off + 4] == b"\x45\x3d\xcd\x28" and head[off + 16:off + 32] == b"Compressed ROMFS":
+            sz = int(struct.unpack_from("<I", head, off + 4)[0])
+            return sz if sz >= 76 else 0
+        if kind == "trx" and off + 28 <= len(head) and head[off:off + 4] == b"HDR0":
+            sz = int(struct.unpack_from("<I", head, off + 4)[0])
+            return sz if sz >= 28 else 0
     except Exception:
         pass
     return 0
@@ -2192,9 +2282,11 @@ _UIMAGE_OS = {
 }
 _UIMAGE_ARCH = {
     0: "Invalid", 1: "Alpha", 2: "ARM", 3: "Intel x86", 4: "IA64", 5: "MIPS",
-    6: "MIPS64", 7: "PowerPC", 8: "PPC64", 9: "Sandbox", 10: "NDS32",
-    11: "MicroBlaze", 12: "NIOS2", 13: "OpenRISC", 14: "ARM64", 15: "ARC",
-    16: "x86_64", 17: "Xtensa", 18: "RISC-V", 19: "LoongArch",
+    6: "MIPS64", 7: "PowerPC", 8: "IBM S390", 9: "SuperH", 10: "SPARC",
+    11: "SPARC64", 12: "M68K", 13: "Nios-32", 14: "MicroBlaze", 15: "Nios-II",
+    16: "Blackfin", 17: "AVR32", 18: "ST200", 19: "Sandbox", 20: "NDS32",
+    21: "OpenRISC", 22: "ARM64", 23: "ARC", 24: "x86_64", 25: "Xtensa",
+    26: "RISC-V", 27: "LoongArch",
 }
 _UIMAGE_TYPE = {
     0: "Invalid", 1: "独立程序", 2: "内核镜像", 3: "内存盘", 4: "多文件镜像",

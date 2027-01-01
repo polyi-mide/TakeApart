@@ -247,6 +247,63 @@ def main():
         {"functions": [{"address": index} for index in range(10)]},
         [{"ea": index} for index in range(10)], max_items=4)
     assert capped["truncated"] is True and capped["complete"] is False
+
+    # Minimal Mach-O64 thin executable with __TEXT segment, __text section,
+    # LC_MAIN entry, and LC_SYMTAB symbol — plus a fat wrapper and overflow check.
+    code_off = 0x200
+    code = bytes.fromhex("554889e5e8020000005dc390c3")  # main -> call +2 -> helper(ret)
+    sym_off = 0x280
+    str_off = 0x2C0
+    strtab = b"\x00_main\x00_helper\x00"
+    seg_cmd = bytearray(72 + 80)
+    struct.pack_into("<II16sQQQQIIII", seg_cmd, 0,
+                     0x19, len(seg_cmd), b"__TEXT", 0x100000000, 0x1000,
+                     0, 0x300, 7, 5, 1, 0)
+    struct.pack_into("<16s16sQQIIIIIIII", seg_cmd, 72,
+                     b"__text", b"__TEXT", 0x100000000 + code_off, len(code),
+                     code_off, 2, 0, 0, 0x80000400, 0, 0, 0)
+    main_cmd = struct.pack("<IIQQ", 0x80000028, 24, code_off, 0)
+    sym_cmd = struct.pack("<IIIIII", 0x2, 24, sym_off, 2, str_off, len(strtab))
+    cmds = bytes(seg_cmd) + main_cmd + sym_cmd
+    macho = bytearray(0x300)
+    struct.pack_into("<IIIIIIII", macho, 0,
+                     0xFEEDFACF, 0x01000007, 3, 2, 3, len(cmds), 0, 0)
+    macho[32:32 + len(cmds)] = cmds
+    macho[code_off:code_off + len(code)] = code
+    struct.pack_into("<IBBHQ", macho, sym_off, 1, 0x0F, 1, 0, 0x100000000 + code_off)
+    struct.pack_into("<IBBHQ", macho, sym_off + 16, 7, 0x0F, 1, 0, 0x100000000 + code_off + 12)
+    macho[str_off:str_off + len(strtab)] = strtab
+
+    mh = native_core.native_header(macho)
+    assert mh["valid"] and mh["entry"] == 0x100000000 + code_off, mh
+    mres = native_core.analyze_image(macho, name="tiny.macho")
+    assert mres["evidence_source"].startswith("sha256:"), mres["evidence_source"]
+    assert len(mres["segments"]) == 1 and len(mres["symbols"]) == 2, mres
+    assert {fn["name"] for fn in mres["functions"]} >= {"_main", "_helper"}, mres["functions"]
+
+    # Universal/fat wrapper selects the valid thin slice and retains outer sha256.
+    fat = bytearray(0x400)
+    struct.pack_into(">II", fat, 0, 0xCAFEBABE, 1)
+    struct.pack_into(">IIIII", fat, 8, 0x01000007, 3, 0x100, len(macho), 12)
+    fat[0x100:0x100 + len(macho)] = macho
+    fres = native_core.analyze_image(fat, name="universal.macho")
+    assert fres["image"]["universal"] is True and len(fres["functions"]) >= 2, fres
+    assert fres["evidence_source"].startswith("sha256:"), fres
+
+    # Hostile address-overflow Mach-O entry must not crash or overflow 64-bit bounds.
+    bad_macho = bytearray(macho)
+    struct.pack_into("<Q", bad_macho, 32 + 24, (1 << 64) - 16)
+    bm = native_core.load_image(bad_macho, name="overflow.macho")
+    assert bm["entry"] is None, bm
+
+    # LoongArch zboot image keeps non-empty sha256 evidence_source and diagnostic hint.
+    zboot = bytearray(128)
+    zboot[:8] = b"MZ\x00\x00zimg"
+    zboot[0x40:0x44] = b"PE\0\0"
+    struct.pack_into("<H", zboot, 0x44, 0x6264)
+    zres = native_core.analyze_image(zboot, name="loong.bin")
+    assert zres["evidence_source"].startswith("sha256:"), zres
+    assert zres["image"]["arch"] == "loongarch64", zres["image"]
     print("NATIVE CORE SMOKE: PASS")
 
 

@@ -44,6 +44,8 @@ with tempfile.TemporaryDirectory() as td:
         ("x64.elf", 62, 64, 1, "qemu-x86_64", "x86-64", "x86-64"),
         ("riscv64.elf", 243, 64, 1, "qemu-riscv64", "RISC-V", ""),
         ("ppc.elf", 20, 32, 2, "qemu-ppc", "PowerPC", ""),
+        ("sh4le.elf", 42, 32, 1, "qemu-sh4", "SuperH", ""),
+        ("sh4be.elf", 42, 32, 2, "qemu-sh4eb", "SuperH", ""),
     ]
     for name, machine, bits, endian, qemu, arch, gdb_arch in cases:
         p = td / name

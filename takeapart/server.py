@@ -1574,14 +1574,20 @@ def static_open(req: OpenReq):
         # identified by native_core as a Linux Image with ``efi_stub``.  Keep
         # it out of the Ghidra PE route as well, otherwise a real kernel can
         # spend minutes in the wrong loader before timing out.
-        if zboot_header.get("zboot") or (
-                zboot_header.get("format") == "Linux Image"
-                and zboot_header.get("efi_stub")):
+        if zboot_header.get("zboot"):
             arch = zboot_header.get("arch") or "unknown"
             raise HTTPException(
                 status_code=422,
                 detail=(f"检测到 Linux EFI zImage（{arch}），已避免误按 PE 交给 Ghidra；"
                         "请使用原生分析查看内核入口，当前 Ghidra 不提供该架构的加载器"),
+            )
+        if (zboot_header.get("format") == "Linux Image"
+                and zboot_header.get("efi_stub") and not req.proc.strip()):
+            arch = zboot_header.get("arch") or "unknown"
+            raise HTTPException(
+                status_code=422,
+                detail=(f"检测到 Linux EFI zImage（{arch}），已避免误按 PE 交给 Ghidra；"
+                        "请使用原生分析查看内核入口，或显式指定处理器（如 ARM64）按裸镜像载入"),
             )
         # Container formats carry their own architecture.  A raw .bin/.img
         # does not, so accepting the UI's default processor would silently load
