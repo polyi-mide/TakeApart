@@ -26,6 +26,14 @@ class FakeStatic:
 
 
 def main():
+    space = pipeline._address_space_snapshot({
+        "path": r"C:\firmware\uart.bin", "base": 0x08000000,
+        "entry": 0x08000101, "proc": "ARM",
+    })
+    assert space["load_base"] == "0x8000000", space
+    assert space["runtime_base"] == "", space
+    assert space["verification_status"] == "unverified", space
+
     mmio = {"items": [{
         "register": "UART2_LSR",
         "mmio_hex": "0xfeb50014",
@@ -38,6 +46,9 @@ def main():
     assert anchors[0]["blocks"] and (
         anchors[0]["edges"] or anchors[0]["dataflow"]["links"]
     ), anchors[0]
+    coverage = pipeline._cfg_coverage(mmio, anchors, static_available=True)
+    assert coverage["scope"] == "mmio_functions_only", coverage
+    assert coverage["function_total"] == 1 and coverage["decoder_available"] == 1, coverage
 
     report = {"stages": {
         "hardware": {"present": True, "path": r"C:\board\board.kicad_sch",
@@ -60,6 +71,8 @@ def main():
     assert any(edge["relation"] == "cfg_contains" for edge in graph["edges"]), graph
     assert any(edge["relation"].startswith("cfg_") for edge in graph["edges"]), graph
     assert any(edge["relation"].startswith("cfg_dataflow_") for edge in graph["edges"]), graph
+    assert all(edge["provenance"] == ("unknown" if edge["relation"].endswith("unknown") else "inferred")
+               for edge in graph["edges"] if edge["relation"].startswith("cfg_")), graph
     assert any(str(node.get("source_evidence_id") or "").startswith("ir-")
                for node in graph["nodes"]), graph
     json.dumps(report, ensure_ascii=False)

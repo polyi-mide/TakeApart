@@ -14,6 +14,8 @@ import ntpath
 import os
 import posixpath
 import re
+import time
+from . import mmio_index
 from .safe_text import (safe_text as _bounded_safe_text,
                         safe_int as _safe_int_value, safe_float as _safe_float_value)
 
@@ -201,17 +203,29 @@ def _edge_provenance(relation, explicit=None, confidence=None) -> str:
     rel = _safe_text(relation, 120).strip().casefold()
     if rel.endswith("unknown") or rel in {"cfg_dataflow_unknown", "cfg_unknown"}:
         return "unknown"
-    if rel.startswith("cfg_") or rel in {"contains", "contains_partition", "routes", "declares"}:
+    # CFG edges come from the bounded decoder and reaching-definition pass.
+    # They are reviewable derived evidence, not a direct runtime observation.
+    # Marking every ``cfg_*`` relation as observed made the UI overstate an
+    # inferred control-flow result as if it had been measured from the target.
+    if rel.startswith("cfg_"):
+        return "inferred"
+    if rel in {"contains", "contains_partition", "routes", "declares", "declares_register"}:
         return "observed"
     if rel in {"mmio_xref", "references", "contains_function"}:
         return "provider"
+    if rel.startswith("mmio_"):
+        return "inferred"
     return "inferred"
 
 
 def build(report: dict) -> dict:
     """从 pipeline report 生成 bounded graph，并回填 hops/locations 的 evidence_id。"""
     if not isinstance(report, dict):
-        return {"version": 1, "id_scheme": "sha256(layer|normalized_full_source|label)[:16]",
+        return {"version": 1, "schema_version": "1.1",
+                "id_scheme": "sha256(layer|normalized_full_source|label)[:16]",
+                "provenance_schema": ["observed", "provider", "inferred", "unknown"],
+                "verification_schema": ["unverified", "analyst_verified", "refuted", "confirmed_by_runtime"],
+                "address_space": {}, "coverage": {},
                 "nodes": [], "edges": [], "truncated": False}
     nodes: dict[str, dict] = {}
     edges: dict[tuple[str, str, str], dict] = {}
@@ -255,6 +269,10 @@ def build(report: dict) -> dict:
                 confidence=confidence,
                 default="inferred",
             )
+            raw_verification = _safe_text(extra_map.get("verification_status"), 48).strip()
+            verification = raw_verification if raw_verification in {
+                "unverified", "analyst_verified", "refuted", "confirmed_by_runtime",
+            } else "unverified"
             nodes[eid] = {
                 "evidence_id": eid,
                 "layer": layer,
@@ -265,6 +283,7 @@ def build(report: dict) -> dict:
                 "confidence": _safe_confidence(confidence),
                 "confidence_basis": "direct locator" if _safe_confidence(confidence) >= 0.8 else "derived link",
                 "provenance": node_provenance,
+                "verification_status": verification,
             }
             identity_token = _identity_token(identity)
             if identity_token:
@@ -281,7 +300,11 @@ def build(report: dict) -> dict:
                     "address", "base", "peripheral", "register", "format",
                     "size", "stage", "status", "source_evidence_id",
                     "validation_status", "source_offset", "source_size",
-                    "next_scan_offset", "next_scan_size",
+                    "next_scan_offset", "next_scan_size", "verification_status",
+                    "confidence_capped", "confidence_cap_reason",
+                    "read_sensitive", "read_action", "access_type",
+                    "insn_ea", "svd_defined", "unknown_reason",
+                    "verified_by", "verified_at", "verification_note",
                 ):
                     if key not in extra or extra[key] in (None, ""):
                         continue
@@ -304,7 +327,8 @@ def build(report: dict) -> dict:
                     nodes[eid][key] = value
         return eid if eid in nodes else ""
 
-    def add_edge(source, target, relation, *, confidence=None, chain_id="", provenance=None):
+    def add_edge(source, target, relation, *, confidence=None, chain_id="", provenance=None,
+                 confidence_capped=False, confidence_cap_reason=""):
         nonlocal edge_budget_hit
         if not source or not target or source == target:
             return
@@ -326,6 +350,10 @@ def build(report: dict) -> dict:
             "confidence": _safe_confidence(confidence),
             "provenance": _edge_provenance(relation, provenance, confidence),
         }
+        if confidence_capped:
+            edges[key]["confidence_capped"] = True
+            if confidence_cap_reason:
+                edges[key]["confidence_cap_reason"] = _safe_text(confidence_cap_reason, 240)
         if chain_id:
             edges[key]["chain_id"] = _safe_text(chain_id, 120)
 
@@ -525,6 +553,9 @@ def build(report: dict) -> dict:
     fw = stages.get("firmware") if isinstance(stages.get("firmware"), dict) else {}
     fw_id = stage_nodes.get("firmware", "")
     static_path = fw.get("static_path") or fw.get("firmware_path") or ""
+    address_space = _mapping(fw.get("address_space"))
+    as_cap, as_cap_reason, as_status = mmio_index.address_space_confidence_cap(address_space)
+    mmio_ver_default = "refuted" if as_status == "refuted" else "unverified"
     partition_ids = {}
     for part in _bounded_rows(fw.get("partitions"), 32):
         if not isinstance(part, dict):
@@ -568,9 +599,21 @@ def build(report: dict) -> dict:
             continue
         reg = _safe_text(mmio.get("register") or "MMIO", 160).strip()
         addr = _safe_text(mmio.get("mmio_hex"), 80).strip()
+        pname = _safe_text(mmio.get("peripheral"), 120).strip() or reg.split("_", 1)[0]
+        reg_conf, reg_capped, reg_reason, _ = mmio_index.cap_confidence(0.88, address_space)
         rid = add_node("firmware", static_path, f"{reg} {addr}".strip(),
-                       confidence=0.88, extra={"address": addr, "register": reg})
-        add_edge(fw_id, rid, "references")
+                       confidence=reg_conf,
+                       extra={"address": addr, "register": reg, "peripheral": pname,
+                              "confidence_capped": reg_capped,
+                              "confidence_cap_reason": reg_reason,
+                              "verification_status": mmio_ver_default})
+        add_edge(fw_id, rid, "references", confidence=reg_conf,
+                 confidence_capped=reg_capped, confidence_cap_reason=reg_reason)
+        pid_hw = periph_ids.get(pname.casefold())
+        if pid_hw and rid:
+            add_edge(pid_hw, rid, "declares_register", confidence=reg_conf,
+                     provenance="provider", confidence_capped=reg_capped,
+                     confidence_cap_reason=reg_reason)
         for fn in _bounded_rows(mmio.get("functions"), 8):
             if not isinstance(fn, dict):
                 continue
@@ -578,9 +621,70 @@ def build(report: dict) -> dict:
             ea = fn.get("ea")
             parsed_ea = _safe_int_value(ea, None, minimum=0)
             ea_text = f"0x{parsed_ea:x}" if parsed_ea is not None else _safe_text(ea, 80)
+            fn_conf, fn_capped, fn_reason, _ = mmio_index.cap_confidence(0.92, address_space)
+            xref_conf, xref_capped, xref_reason, _ = mmio_index.cap_confidence(0.86, address_space)
             fid = add_node("firmware", static_path, f"函数 {name} {ea_text}".strip(),
-                           confidence=0.92, extra={"address": ea_text})
-            add_edge(rid, fid, "mmio_xref", confidence=0.86)
+                           confidence=fn_conf,
+                           extra={"address": ea_text, "confidence_capped": fn_capped,
+                                  "confidence_cap_reason": fn_reason,
+                                  "verification_status": mmio_ver_default})
+            add_edge(rid, fid, "mmio_xref", confidence=xref_conf,
+                     confidence_capped=xref_capped, confidence_cap_reason=xref_reason)
+            add_edge(_partition_for_path(static_path), fid, "contains_function", confidence=0.82)
+
+    # Bidirectional peripheral access fingerprint index (Function <-> Peripheral/Register)
+    pindex = _mapping(fw.get("peripheral_index"))
+    for acc in _bounded_rows(pindex.get("accesses"), 240):
+        if not isinstance(acc, dict):
+            continue
+        pname = _safe_text(acc.get("peripheral"), 120).strip()
+        reg_lbl = _safe_text(acc.get("register") or acc.get("register_symbol") or "MMIO", 160).strip()
+        mmio_hex = _safe_text(acc.get("mmio_hex"), 80).strip()
+        atype = _safe_text(acc.get("access_type") or "xref", 32).strip().lower()
+        raw_c = acc.get("raw_confidence") if isinstance(acc.get("raw_confidence"), (int, float)) else acc.get("confidence", 0.78)
+        eff_c, capped_c, reason_c, _ = mmio_index.cap_confidence(raw_c, address_space)
+        acc_prov = _provenance(acc.get("provenance"), confidence=eff_c, default="inferred")
+        rid = add_node(
+            "firmware", static_path, f"{reg_lbl} {mmio_hex}".strip(),
+            confidence=eff_c,
+            extra={
+                "address": mmio_hex, "register": reg_lbl, "peripheral": pname,
+                "stage": "mmio_index", "access_type": atype,
+                "read_sensitive": bool(acc.get("read_sensitive")),
+                "read_action": _safe_text(acc.get("read_action"), 48),
+                "svd_defined": bool(acc.get("svd_defined")),
+                "confidence_capped": capped_c, "confidence_cap_reason": reason_c,
+                "verification_status": mmio_ver_default,
+            },
+            provenance=acc_prov,
+        )
+        add_edge(fw_id, rid, "references", confidence=eff_c,
+                 confidence_capped=capped_c, confidence_cap_reason=reason_c)
+        pid_hw = periph_ids.get(pname.casefold())
+        if pid_hw and rid:
+            add_edge(pid_hw, rid, "declares_register", confidence=eff_c,
+                     provenance="provider", confidence_capped=capped_c,
+                     confidence_cap_reason=reason_c)
+        fn_name = _safe_text(acc.get("function_name") or "subroutine", 160).strip()
+        fn_ea_hex = _safe_text(acc.get("function_ea_hex"), 64).strip()
+        if not fn_ea_hex:
+            fea_int = _safe_int_value(acc.get("function_ea"), None, minimum=0)
+            fn_ea_hex = f"0x{fea_int:x}" if fea_int is not None else ""
+        insn_ea_hex = _safe_text(acc.get("insn_ea_hex"), 64).strip()
+        fid = add_node(
+            "firmware", static_path, f"函数 {fn_name} {fn_ea_hex}".strip(),
+            confidence=eff_c,
+            extra={
+                "address": fn_ea_hex, "insn_ea": insn_ea_hex, "stage": "function",
+                "confidence_capped": capped_c, "confidence_cap_reason": reason_c,
+                "verification_status": mmio_ver_default,
+            },
+            provenance=acc_prov,
+        )
+        if fid and rid:
+            rel = f"mmio_{atype}" if atype in {"read", "write", "address_ref", "xref"} else "mmio_xref"
+            add_edge(fid, rid, rel, confidence=eff_c, provenance=acc_prov,
+                     confidence_capped=capped_c, confidence_cap_reason=reason_c)
             add_edge(_partition_for_path(static_path), fid, "contains_function", confidence=0.82)
 
     # The function index is intentionally separate from MMIO xrefs.  A
@@ -738,9 +842,22 @@ def build(report: dict) -> dict:
 
     graph = {
         "version": 1,
+        "schema_version": "1.1",
         "id_scheme": "sha256(layer|source_identity_or_normalized_full_source|label)[:16]",
         "legacy_id_scheme": "sha256(layer|normalized_full_source|label)[:16]",
         "provenance_schema": ["observed", "provider", "inferred", "unknown"],
+        "verification_schema": ["unverified", "analyst_verified", "refuted", "confirmed_by_runtime"],
+        # These are deliberately copied as bounded stage-level metadata.  They
+        # make the address assumption and limited CFG scope visible to API
+        # consumers without duplicating the full pipeline report in the graph.
+        "address_space": address_space,
+        "address_space_policy": {
+            "status": as_status,
+            "confidence_cap": as_cap,
+            "confidence_cap_reason": as_cap_reason,
+        },
+        "coverage": _mapping(fw.get("cfg_coverage")) if isinstance(fw, dict) else {},
+        "peripheral_index_summary": _mapping(pindex.get("summary")) if isinstance(pindex, dict) else {},
         "nodes": list(nodes.values()),
         "edges": list(edges.values()),
         "truncated": bool(chains_truncated or findings_truncated
@@ -771,14 +888,63 @@ def attach(report: dict) -> dict:
     return report
 
 
+_VALID_VERIFICATIONS = frozenset({
+    "unverified", "analyst_verified", "refuted", "confirmed_by_runtime",
+})
+
+
+def apply_verifications(graph: dict, overrides: dict) -> dict:
+    """Apply bounded analyst/runtime verification status overrides to graph nodes.
+
+    Returns a summary of applied updates without mutating unrecognized statuses.
+    """
+    if not isinstance(graph, dict) or not isinstance(overrides, dict):
+        return {"updated": 0, "skipped": 0}
+    updated = 0
+    skipped = 0
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    by_id = {
+        str(n.get("evidence_id") or ""): n
+        for n in (graph.get("nodes") or ()) if isinstance(n, dict) and n.get("evidence_id")
+    }
+    for eid, spec in list(overrides.items())[:MAX_NODES]:
+        node = by_id.get(str(eid or ""))
+        if node is None:
+            skipped += 1
+            continue
+        if isinstance(spec, str):
+            status, note, actor = spec, "", "analyst"
+        elif isinstance(spec, dict):
+            status = _safe_text(spec.get("verification_status") or spec.get("status"), 48).strip()
+            note = _safe_text(spec.get("note") or spec.get("verification_note"), 240).strip()
+            actor = _safe_text(spec.get("actor") or spec.get("verified_by") or "analyst", 64).strip()
+        else:
+            skipped += 1
+            continue
+        if status not in _VALID_VERIFICATIONS:
+            skipped += 1
+            continue
+        node["verification_status"] = status
+        node["verified_by"] = actor
+        node["verified_at"] = now
+        if note:
+            node["verification_note"] = note
+        if status == "refuted":
+            node["confidence"] = min(_safe_confidence(node.get("confidence")), 0.2)
+            node["confidence_capped"] = True
+        updated += 1
+    return {"updated": updated, "skipped": skipped}
+
+
 _DIFF_NODE_FIELDS = (
     "evidence_id", "layer", "source_path", "source_name", "label", "address",
-    "confidence", "confidence_basis", "provenance", "offset", "partition",
+    "confidence", "confidence_basis", "confidence_capped", "provenance", "offset", "partition",
     "designator", "net", "node", "base", "peripheral", "register", "format",
     "size", "stage", "status", "source_evidence_id", "validation_status",
     "source_offset", "source_size", "next_scan_offset", "next_scan_size",
+    "verification_status", "read_sensitive", "access_type",
 )
-_DIFF_EDGE_FIELDS = ("source", "target", "relation", "confidence", "provenance", "chain_id")
+_DIFF_EDGE_FIELDS = ("source", "target", "relation", "confidence", "confidence_capped", "provenance", "chain_id")
 
 
 def _diff_scalar(value, *, limit=1024):

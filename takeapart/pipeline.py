@@ -26,6 +26,9 @@ from . import svd_dtb
 from . import evidence_graph
 from . import cfg_core
 from . import fwcontainers
+from . import mmio_db
+from . import mmio_index
+from . import native_core
 from .safe_text import safe_text as _safe_text, safe_int as _safe_int_value
 
 MAX_AUTO_MODELS = 12
@@ -370,7 +373,171 @@ def _cfg_arch(meta):
     return proc or ("x86-64" if bits >= 64 else "x86")
 
 
-def _collect_cfg_anchors(static_engine, static_meta, static_mmio):
+def _address_space_snapshot(meta, *, source="", override=None):
+    """Return an explicit, reviewable address-space assumption.
+
+    A Ghidra image base is useful evidence for navigation, but it does not by
+    itself prove the runtime address after XIP/RAM relocation or a bus-range
+    translation.  Keep the distinction in the report so downstream consumers
+    cannot silently present a static base as a measured runtime fact.
+    """
+    meta = meta if isinstance(meta, dict) else {}
+    ov = override if isinstance(override, dict) else {}
+    base = _safe_int_value(ov.get("load_base") if ov.get("load_base") not in (None, "") else meta.get("base"),
+                           None, minimum=0, maximum=(1 << 64) - 1)
+    if base is None and isinstance(ov.get("load_base"), str):
+        try:
+            base = int(ov["load_base"].strip(), 0)
+        except ValueError:
+            base = None
+    rt_base = _safe_int_value(ov.get("runtime_base"), None, minimum=0, maximum=(1 << 64) - 1)
+    if rt_base is None and isinstance(ov.get("runtime_base"), str) and ov["runtime_base"].strip():
+        try:
+            rt_base = int(ov["runtime_base"].strip(), 0)
+        except ValueError:
+            rt_base = None
+    entry = _safe_int_value(meta.get("entry"), None, minimum=0, maximum=(1 << 64) - 1)
+    raw_source = _safe_text(ov.get("mapping_source") or meta.get("base_source"), 80).strip()
+    valid_statuses = {"unverified", "analyst_verified", "refuted", "confirmed_by_runtime"}
+    raw_status = _safe_text(ov.get("verification_status"), 48).strip()
+    if raw_status in valid_statuses:
+        status = raw_status
+    else:
+        status = "unverified"
+    if base is None:
+        mapping_source = raw_source or "unspecified"
+        assumptions = ["未提供静态加载基址，不能确认文件地址与运行地址一致"]
+    elif status == "confirmed_by_runtime":
+        mapping_source = raw_source or "runtime_debugger"
+        assumptions = ["加载基址已由运行时调试器或真机采样核验"]
+    elif status == "analyst_verified":
+        mapping_source = raw_source or "analyst_confirmed"
+        assumptions = ["加载基址已由分析师显式核验"]
+    elif status == "refuted":
+        mapping_source = raw_source or "static_load_configuration"
+        assumptions = ["当前加载基址假设已被反驳，相关 MMIO 归属仅供参考"]
+    else:
+        mapping_source = raw_source or "static_load_configuration"
+        assumptions = ["静态加载基址来自当前分析配置，尚未由真机或调试器核验"]
+    extra_assumptions = _bounded_text_list(ov.get("assumptions"), 6)
+    for item in extra_assumptions:
+        if item not in assumptions:
+            assumptions.append(item)
+    return {
+        "file_offset": _safe_int_value(ov.get("file_offset"), 0, minimum=0, maximum=(1 << 63) - 1) or 0,
+        "link_address": (f"0x{base:x}" if base is not None else ""),
+        "load_base": (f"0x{base:x}" if base is not None else ""),
+        "runtime_base": (f"0x{rt_base:x}" if rt_base is not None else ""),
+        "entry": (f"0x{entry:x}" if entry is not None else ""),
+        "bus": _safe_text(ov.get("bus"), 48).strip() or "unknown",
+        "endianness": _safe_text(ov.get("endianness") or meta.get("endianness"), 16).strip() or "unknown",
+        "mapping_source": mapping_source,
+        "verification_status": status,
+        "assumptions": assumptions,
+        "source": _safe_text(source or meta.get("path"), 1024),
+    }
+
+
+def _cfg_coverage(static_mmio, cfg_anchors, *, static_available=False):
+    """Summarize bounded CFG coverage without implying whole-image analysis."""
+    addresses = set()
+    for item in _bounded_rows((static_mmio or {}).get("items"), 120):
+        if not isinstance(item, dict):
+            continue
+        for fn in _bounded_rows(item.get("functions"), 8):
+            if not isinstance(fn, dict):
+                continue
+            ea = _cfg_address(fn.get("ea"))
+            if ea is not None:
+                addresses.add(ea)
+    anchors = [row for row in _bounded_rows(cfg_anchors, MAX_CFG_ANCHORS)
+               if isinstance(row, dict)]
+    ready = sum(1 for row in anchors if row.get("decoder_available"))
+    truncated = sum(1 for row in anchors if row.get("truncated"))
+    if not static_available:
+        reason = "没有可用的静态分析目标"
+    elif not addresses:
+        reason = "没有观测到可定位的 MMIO 函数"
+    elif len(anchors) < len(addresses):
+        reason = "受 CFG 锚点上限或字节读取失败影响，未覆盖全部 MMIO 函数"
+    else:
+        reason = "已对 MMIO 函数执行有界 CFG 解码"
+    return {
+        "scope": "mmio_functions_only",
+        "function_total": len(addresses),
+        "anchors_returned": len(anchors),
+        "decoder_available": ready,
+        "decoder_unavailable": max(0, len(anchors) - ready),
+        "truncated_anchors": truncated,
+        "uncovered_functions": max(0, len(addresses) - len(anchors)),
+        "reason": reason,
+    }
+
+
+def _anchor_record_from_cfg(graph, *, register="", mmio_hex="", function_name="subroutine", function_ea=0):
+    dataflow = graph.get("dataflow") if isinstance(graph.get("dataflow"), dict) else {}
+    return {
+        "register": register,
+        "mmio_hex": mmio_hex,
+        "function_name": _safe_text(function_name, 160) or "subroutine",
+        "function_ea": function_ea,
+        "decoder_available": bool(graph.get("decoder_available")),
+        "reason": _safe_text(graph.get("reason"), 240),
+        "truncated": bool(graph.get("truncated")),
+        "stats": dict(graph.get("stats") or {}),
+        "blocks": [
+            {
+                "evidence_id": _safe_text(block.get("evidence_id"), 80),
+                "start": block.get("start"),
+                "end": block.get("end"),
+                "instruction_count": block.get("instruction_count", 0),
+                "confidence": block.get("confidence", 0),
+                "instructions": [_safe_text(item, 80)
+                                 for item in _bounded_rows(block.get("instructions"), 128)],
+            }
+            for block in _bounded_rows(graph.get("blocks"), MAX_CFG_BLOCKS)
+            if isinstance(block, dict)
+        ],
+        "edges": [
+            {
+                "evidence_id": _safe_text(edge.get("evidence_id"), 80),
+                "source": _safe_text(edge.get("source"), 80),
+                "target": _safe_text(edge.get("target"), 80),
+                "kind": _safe_text(edge.get("kind"), 40),
+                "confidence": edge.get("confidence", 0),
+            }
+            for edge in _bounded_rows(graph.get("edges"), MAX_CFG_EDGES)
+            if isinstance(edge, dict)
+        ],
+        "unknown": [
+            {key: row.get(key) for key in ("address", "target", "kind", "confidence") if key in row}
+            for row in _bounded_rows(graph.get("unknown"), 32)
+            if isinstance(row, dict)
+        ],
+        "dataflow": {
+            "links": [
+                {key: row.get(key) for key in (
+                    "evidence_id", "source", "target", "definition_address",
+                    "use_address", "register", "kind", "confidence",
+                ) if key in row}
+                for row in _bounded_rows(dataflow.get("links"), MAX_CFG_DATAFLOW_LINKS)
+                if isinstance(row, dict)
+            ],
+            "unknown": [
+                {key: row.get(key) for key in ("evidence_id", "use", "address", "register", "kind", "confidence") if key in row}
+                for row in _bounded_rows(dataflow.get("unknown"), 32)
+                if isinstance(row, dict)
+            ],
+            "registers": _bounded_text_list(dataflow.get("registers"), 128),
+            "iterations": _safe_int_value(dataflow.get("iterations"), 0,
+                                           minimum=0, maximum=1_000_000) or 0,
+            "truncated": bool(dataflow.get("truncated")),
+            "method": _safe_text(dataflow.get("method"), 80),
+        },
+    }
+
+
+def _collect_cfg_anchors(static_engine, static_meta, static_mmio, *, out_cfg_functions=None):
     """Attach small, deterministic CFG summaries to MMIO function anchors.
 
     The pipeline only asks for bytes at functions already observed by the
@@ -416,67 +583,198 @@ def _collect_cfg_anchors(static_engine, static_meta, static_mmio):
                 max_bytes=MAX_CFG_BYTES, max_instructions=MAX_CFG_INSTRUCTIONS,
                 max_blocks=MAX_CFG_BLOCKS, max_edges=MAX_CFG_EDGES,
             )
-            dataflow = graph.get("dataflow") if isinstance(graph.get("dataflow"), dict) else {}
-            rows.append({
-                "register": register,
-                "mmio_hex": mmio_hex,
-                "function_name": _safe_text(fn.get("name"), 160) or "subroutine",
-                "function_ea": ea,
-                "decoder_available": bool(graph.get("decoder_available")),
-                "reason": _safe_text(graph.get("reason"), 240),
-                "truncated": bool(graph.get("truncated")),
-                "stats": dict(graph.get("stats") or {}),
-                "blocks": [
-                    {
-                        "evidence_id": _safe_text(block.get("evidence_id"), 80),
-                        "start": block.get("start"),
-                        "end": block.get("end"),
-                        "instruction_count": block.get("instruction_count", 0),
-                        "confidence": block.get("confidence", 0),
-                        "instructions": [_safe_text(item, 80)
-                                         for item in _bounded_rows(block.get("instructions"), 128)],
-                    }
-                    for block in _bounded_rows(graph.get("blocks"), MAX_CFG_BLOCKS)
-                    if isinstance(block, dict)
-                ],
-                "edges": [
-                    {
-                        "evidence_id": _safe_text(edge.get("evidence_id"), 80),
-                        "source": _safe_text(edge.get("source"), 80),
-                        "target": _safe_text(edge.get("target"), 80),
-                        "kind": _safe_text(edge.get("kind"), 40),
-                        "confidence": edge.get("confidence", 0),
-                    }
-                        for edge in _bounded_rows(graph.get("edges"), MAX_CFG_EDGES)
-                    if isinstance(edge, dict)
-                ],
-                "unknown": [
-                    {key: row.get(key) for key in ("address", "target", "kind", "confidence") if key in row}
-                    for row in _bounded_rows(graph.get("unknown"), 32)
-                    if isinstance(row, dict)
-                ],
-                "dataflow": {
-                    "links": [
-                        {key: row.get(key) for key in (
-                            "evidence_id", "source", "target", "definition_address",
-                            "use_address", "register", "kind", "confidence",
-                        ) if key in row}
-                        for row in _bounded_rows(dataflow.get("links"), MAX_CFG_DATAFLOW_LINKS)
-                        if isinstance(row, dict)
-                    ],
-                    "unknown": [
-                        {key: row.get(key) for key in ("evidence_id", "use", "address", "register", "kind", "confidence") if key in row}
-                        for row in _bounded_rows(dataflow.get("unknown"), 32)
-                        if isinstance(row, dict)
-                    ],
-                    "registers": _bounded_text_list(dataflow.get("registers"), 128),
-                    "iterations": _safe_int_value(dataflow.get("iterations"), 0,
-                                                   minimum=0, maximum=1_000_000) or 0,
-                    "truncated": bool(dataflow.get("truncated")),
-                    "method": _safe_text(dataflow.get("method"), 80),
-                },
-            })
+            fn_name = _safe_text(fn.get("name"), 160) or "subroutine"
+            if isinstance(out_cfg_functions, list):
+                out_cfg_functions.append({
+                    "function_name": fn_name,
+                    "function_ea": ea,
+                    "graph": graph,
+                    "raw_bytes": raw,
+                    "raw_base": ea,
+                    "endian": _safe_text(static_meta.get("endianness"), 16) or "little",
+                })
+            rows.append(_anchor_record_from_cfg(
+                graph, register=register, mmio_hex=mmio_hex,
+                function_name=fn_name, function_ea=ea,
+            ))
     return rows
+
+
+def _collect_native_firmware_cfg(fw_p: Path | None, *, hwmap_data=None, family_hint="",
+                                 address_space_override=None):
+    """Pure-Python headless fallback: recover CFG & MMIO accesses without Ghidra.
+
+    Handles both bounded ELF binaries (via ``native_core``) and Cortex-M raw
+    firmware images (via vector-table discovery + Thumb decoding). Never loads
+    more than 8 MiB into memory.
+    """
+    if fw_p is None or not fw_p.is_file():
+        return None, [], [], []
+    try:
+        size = fw_p.stat().st_size
+    except OSError:
+        return None, [], [], []
+    if size < 16 or size > 8 * 1024 * 1024:
+        return None, [], [], []
+    try:
+        with fw_p.open("rb") as fh:
+            head = fh.read(min(size, 64))
+    except OSError:
+        return None, [], [], []
+
+    cfg_anchors: list[dict] = []
+    cfg_functions: list[dict] = []
+    fn_index: list[dict] = []
+
+    # Case 1: ELF binary (native_core symbol + code-section recovery)
+    if head[:4] == b"\x7fELF":
+        try:
+            nat = native_core.native_analyze(str(fw_p))
+        except Exception:
+            return None, [], [], []
+        if not isinstance(nat, dict):
+            return None, [], [], []
+        hdr = nat.get("header") if isinstance(nat.get("header"), dict) else {}
+        arch = _safe_text(hdr.get("arch"), 48)
+        endian = _safe_text(hdr.get("endianness"), 16) or "little"
+        entry = _cfg_address(hdr.get("entry"))
+        segments = nat.get("segments") if isinstance(nat.get("segments"), list) else []
+        exec_segs = [s for s in segments if isinstance(s, dict) and s.get("vaddr") is not None and s.get("filesz")]
+        base_vaddr = min((s["vaddr"] for s in exec_segs), default=entry)
+        meta = {
+            "path": str(fw_p),
+            "proc": arch,
+            "bits": hdr.get("bits") or 32,
+            "endianness": endian,
+            "base": base_vaddr,
+            "base_source": "elf_header" if base_vaddr is not None else "unspecified",
+            "entry": entry,
+        }
+        try:
+            raw_file = fw_p.read_bytes()
+        except OSError:
+            return meta, [], [], []
+
+        def _slice_for_va(va: int, want: int = MAX_CFG_BYTES) -> tuple[bytes, int]:
+            for seg in exec_segs:
+                sva = int(seg.get("vaddr") or 0)
+                sfsz = int(seg.get("filesz") or 0)
+                soff = int(seg.get("offset") or 0)
+                if sva <= va < sva + sfsz:
+                    rel = va - sva
+                    take = min(want, sfsz - rel)
+                    return raw_file[soff + rel: soff + rel + take], va
+            return b"", va
+
+        funcs_raw = [f for f in (nat.get("functions") or ()) if isinstance(f, dict)]
+        for fn in funcs_raw[:MAX_STATIC_FUNCTIONS]:
+            fea = _cfg_address(fn.get("ea"))
+            if fea is None:
+                continue
+            fn_index.append({
+                "name": _safe_text(fn.get("name"), 160) or f"sub_{fea:x}",
+                "ea": fea,
+                "end": _cfg_address(fn.get("end")),
+                "size": _safe_int_value(fn.get("size"), 0, minimum=0, maximum=1 << 24) or 0,
+                "lib": False,
+                "thunk": False,
+            })
+        if not fn_index and entry is not None:
+            fn_index.append({"name": "_start", "ea": entry, "end": None, "size": 0, "lib": False, "thunk": False})
+
+        for fn in fn_index[:MAX_CFG_ANCHORS]:
+            fea = fn["ea"]
+            code_ea = (fea & ~1) if arch in ("arm", "thumb") else fea
+            raw_win, win_base = _slice_for_va(code_ea, MAX_CFG_BYTES)
+            if not raw_win:
+                continue
+            decode_arch = "thumb" if (arch == "arm" and (fea & 1)) else arch
+            graph = cfg_core.analyze_bytes(
+                raw_win, arch=decode_arch, base=win_base, entry=code_ea,
+                source=str(fw_p), max_bytes=MAX_CFG_BYTES,
+                max_instructions=MAX_CFG_INSTRUCTIONS,
+                max_blocks=MAX_CFG_BLOCKS, max_edges=MAX_CFG_EDGES,
+            )
+            cfg_functions.append({
+                "function_name": fn["name"],
+                "function_ea": code_ea,
+                "graph": graph,
+                "raw_bytes": raw_win,
+                "raw_base": win_base,
+                "endian": endian,
+            })
+            cfg_anchors.append(_anchor_record_from_cfg(
+                graph, function_name=fn["name"], function_ea=code_ea,
+            ))
+        return meta, cfg_anchors, cfg_functions, fn_index
+
+    # Case 2: Raw Cortex-M firmware image (vector table -> Thumb-2 CFG + literal pool)
+    try:
+        raw_bin = fw_p.read_bytes()
+    except OSError:
+        return None, [], [], []
+    override_base = None
+    if isinstance(address_space_override, dict) and address_space_override.get("load_base") not in (None, ""):
+        try:
+            override_base = int(str(address_space_override["load_base"]).strip(), 0)
+        except ValueError:
+            override_base = None
+    raw_scan = mmio_db.scan_raw_mmio(raw_bin, family_or_proc=family_hint, base=override_base)
+    if not isinstance(raw_scan, dict) or not raw_scan.get("vector_table"):
+        return None, [], [], []
+    vt = raw_scan["vector_table"]
+    try:
+        load_base = int(raw_scan.get("base") or "0", 0)
+        reset_ea = int(vt.get("reset_handler") or "0", 0) & ~1
+    except ValueError:
+        return None, [], [], []
+    meta = {
+        "path": str(fw_p),
+        "proc": "ARM:ARMv7-M",
+        "bits": 32,
+        "endianness": "little",
+        "base": load_base,
+        "base_source": raw_scan.get("base_source") or "vector_inferred",
+        "entry": reset_ea,
+    }
+    if not (load_base <= reset_ea < load_base + len(raw_bin)):
+        return meta, [], [], []
+
+    # Discover Reset_Handler plus direct call targets inside the bounded image window.
+    targets: list[tuple[str, int]] = [("Reset_Handler", reset_ea)]
+    seen_ea = {reset_ea}
+    idx = 0
+    while idx < len(targets) and len(cfg_anchors) < MAX_CFG_ANCHORS:
+        fn_name, fea = targets[idx]
+        idx += 1
+        off = fea - load_base
+        if off < 0 or off >= len(raw_bin):
+            continue
+        win = raw_bin[off: off + MAX_CFG_BYTES]
+        graph = cfg_core.analyze_bytes(
+            win, arch="thumb", base=fea, entry=fea, source=str(fw_p),
+            max_bytes=MAX_CFG_BYTES, max_instructions=MAX_CFG_INSTRUCTIONS,
+            max_blocks=MAX_CFG_BLOCKS, max_edges=MAX_CFG_EDGES,
+        )
+        fn_index.append({"name": fn_name, "ea": fea, "end": None, "size": len(win), "lib": False, "thunk": False})
+        cfg_functions.append({
+            "function_name": fn_name,
+            "function_ea": fea,
+            "graph": graph,
+            "raw_bytes": raw_bin,
+            "raw_base": load_base,
+            "endian": "little",
+        })
+        cfg_anchors.append(_anchor_record_from_cfg(graph, function_name=fn_name, function_ea=fea))
+        for call in (graph.get("calls") or ())[:16]:
+            tgt = _cfg_address(call.get("target"))
+            if tgt is None:
+                continue
+            tgt &= ~1
+            if tgt not in seen_ea and load_base <= tgt < load_base + len(raw_bin) and len(targets) < MAX_CFG_ANCHORS:
+                seen_ea.add(tgt)
+                targets.append((f"sub_{tgt:08x}", tgt))
+    return meta, cfg_anchors, cfg_functions, fn_index
 
 
 def _collect_firmware_partitions(path):
@@ -833,6 +1131,7 @@ def run_full_pipeline(
     firmware_path: str = "",
     rootfs_path: str = "",
     model_paths: list[str] | None = None,
+    address_space_override: dict | None = None,
 ) -> dict:
     """执行四层全链路因果分析：物理硬件 → 设备树/BSP → 固件/二进制 → 端侧模型。"""
     t0 = time.monotonic()
@@ -957,7 +1256,11 @@ def run_full_pipeline(
         # Collect CFG bytes before the optional full function index. A worker
         # that cannot answer the larger index request must not erase already
         # available MMIO-to-CFG evidence.
-        cfg_anchors = _collect_cfg_anchors(static_engine, static_meta, static_mmio)
+        cfg_functions_for_index: list[dict] = []
+        cfg_anchors = _collect_cfg_anchors(
+            static_engine, static_meta, static_mmio,
+            out_cfg_functions=cfg_functions_for_index,
+        )
         if (static_meta and static_engine is not None and not static_engine.busy()
                 and getattr(static_engine, "alive", lambda: True)()):
             try:
@@ -980,6 +1283,25 @@ def run_full_pipeline(
                         })
             except Exception:
                 static_functions = []
+        elif not static_meta and fw_p is not None:
+            # Headless / no-Ghidra path: recover bounded CFG and MMIO base+offset
+            # fingerprints directly from ELF or Cortex-M raw firmware images.
+            nat_hint = _detect_soc_tag([
+                (hwmap_data or {}).get("title") or "",
+                (hwmap_data or {}).get("model") or "",
+                fw_p.name,
+            ])
+            nat_meta, nat_anchors, nat_cfg_fns, nat_fn_idx = _collect_native_firmware_cfg(
+                fw_p,
+                hwmap_data=hwmap_data,
+                family_hint=nat_hint,
+                address_space_override=address_space_override,
+            )
+            if nat_meta:
+                static_meta = nat_meta
+                cfg_anchors = nat_anchors
+                cfg_functions_for_index = nat_cfg_fns
+                static_functions = nat_fn_idx
 
         # ---------------- Layer 4: 端侧 AI 模型静态解析与安全审计 ----------------
         analyzed_models: list[dict] = []
@@ -1442,6 +1764,34 @@ def run_full_pipeline(
         chains.sort(key=lambda c: (_SEV_RANK.get(c["severity"], 9), -c["layers_spanned"]))
         findings.sort(key=lambda f: (0 if f["cross_layer"] else 1, _SEV_RANK.get(f["severity"], 9)))
 
+        address_space = _address_space_snapshot(
+            static_meta,
+            source=(static_meta or {}).get("path") if isinstance(static_meta, dict) else "",
+            override=address_space_override,
+        ) if (static_meta or address_space_override) else None
+        mmio_prof = None
+        if not hwmap_data and (effective_soc or (static_meta or {}).get("proc")):
+            mmio_prof = mmio_db.profile_for(
+                effective_soc or (static_meta or {}).get("proc") or "",
+                "",
+                _safe_int_value((static_meta or {}).get("base"), 0, minimum=0) or 0,
+            )
+        peripheral_index = mmio_index.build_mmio_index(
+            hwmap=hwmap_data,
+            mmio_profile=mmio_prof,
+            board_pins=bpins,
+            static_mmio=static_mmio,
+            cfg_functions=cfg_functions_for_index,
+            address_space=address_space,
+        )
+        cfg_coverage = _cfg_coverage(
+            static_mmio,
+            cfg_anchors,
+            static_available=bool(static_meta),
+        )
+        cfg_coverage["total_provider_functions"] = len(static_functions)
+        cfg_coverage["mmio_indexed_functions"] = (peripheral_index.get("summary") or {}).get("functions_total", 0)
+        cfg_coverage["mmio_indexed_peripherals"] = (peripheral_index.get("summary") or {}).get("peripherals_total", 0)
         stages = {
             "hardware": {
                 "present": bool(hw_model),
@@ -1533,6 +1883,9 @@ def run_full_pipeline(
                 "function_index": static_functions,
                 "function_index_truncated": static_functions_truncated,
                 "cfg_anchors": cfg_anchors,
+                "cfg_coverage": cfg_coverage,
+                "address_space": address_space,
+                "peripheral_index": peripheral_index,
                 "container_format": firmware_partitions.get("format") or "",
                 "partitions": [
                     _firmware_partition_record(part)
@@ -1560,6 +1913,8 @@ def run_full_pipeline(
             "high": sum(1 for f in findings if f["severity"] == "high"),
             "medium": sum(1 for f in findings if f["severity"] == "medium"),
             "low": sum(1 for f in findings if f["severity"] == "low"),
+            "peripheral_index": peripheral_index.get("summary") or {},
+            "address_space_status": (address_space or {}).get("verification_status") or "unspecified",
             "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
         }
         identity_paths = []
@@ -1705,4 +2060,42 @@ def to_markdown(report: dict) -> str:
             lines.append(f"  - 证据链：{loc_s}")
         if f.get("remediation"):
             lines.append(f"  - 修复建议：{f['remediation']}")
+
+    pidx = fw_stage.get("peripheral_index") or {}
+    cov = fw_stage.get("cfg_coverage") or {}
+    aspace = fw_stage.get("address_space") or {}
+    if aspace or cov or (pidx.get("by_peripheral") or []):
+        lines += ["", "## 四、地址空间假设、覆盖矩阵与外设访问指纹", ""]
+        if aspace:
+            lines.append(
+                f"- **地址空间假设**：`load_base={aspace.get('load_base') or '未指定'}` · "
+                f"`runtime_base={aspace.get('runtime_base') or '未确认'}` · "
+                f"来源 `{aspace.get('mapping_source') or 'unknown'}` · "
+                f"核验状态 **`{aspace.get('verification_status') or 'unverified'}`**"
+            )
+            if pidx.get("confidence_cap_reason"):
+                lines.append(f"  - 置信度封顶说明：{pidx['confidence_cap_reason']}")
+        if cov:
+            lines += [
+                "",
+                "| 覆盖项 | 数量 | 说明 |",
+                "|---|---:|---|",
+                f"| Provider 函数总数 | {cov.get('total_provider_functions', 0)} | 静态/原生引擎返回的函数索引总量 |",
+                f"| MMIO 相关函数 | {cov.get('mmio_indexed_functions', cov.get('function_total', 0))} | 命中直接或数据流外设寄存器访问的函数 |",
+                f"| 已生成 CFG 锚点 | {cov.get('decoder_available', 0)} / {cov.get('anchors_returned', 0)} | {cov.get('reason') or ''} |",
+                f"| 截断锚点 | {cov.get('truncated_anchors', 0)} | 触及有界指令/块/时间预算的锚点 |",
+            ]
+        by_p = pidx.get("by_peripheral") or []
+        if by_p:
+            lines += ["", "### 外设访问指纹双向索引（外设 → 寄存器 → 访问函数）", ""]
+            for pitem in by_p[:20]:
+                nets_s = f" · 板图网络 `{', '.join(pitem['board_nets'][:3])}`" if pitem.get("board_nets") else ""
+                lines.append(f"- **{pitem['peripheral']}** @ `{pitem.get('base_hex') or '?'}`（函数 {pitem.get('function_count', 0)} 个{nets_s}）")
+                for reg in (pitem.get("registers") or [])[:8]:
+                    rs_tag = f" ⚠read-sensitive({reg.get('read_action') or 'side-effect'})" if reg.get("read_sensitive") else ""
+                    fn_tags = ", ".join(
+                        f"`{fn['function_name']}@{fn.get('insn_ea_hex') or fn.get('function_ea_hex')}`[{fn.get('access_type')}, conf={fn.get('confidence')}]"
+                        for fn in (reg.get("functions") or [])[:4]
+                    )
+                    lines.append(f"  - `{reg['register']}` (`{reg['mmio_hex']}`{rs_tag}) ← {fn_tags}")
     return "\n".join(lines) + "\n"
