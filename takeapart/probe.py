@@ -15,8 +15,13 @@ from .safe_text import safe_text
 from .emulator import _port_free, elf_info
 
 
-def _listener_pids(port):
-    """Return local TCP listener PIDs for a port when the platform exposes them."""
+def _listener_pids_checked(port):
+    """Return ``(pids, supported)`` for local TCP listeners without binding the port.
+
+    Polling a newly spawned GDB server with ``socket.bind()`` races with the
+    server's own ``bind()`` on Windows and can make OpenOCD/pyOCD/J-Link fail
+    with ``WinError 10048``. Querying the OS socket table is strictly passive.
+    """
     try:
         import psutil
         out = set()
@@ -24,24 +29,31 @@ def _listener_pids(port):
             if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == int(port):
                 if conn.pid:
                     out.add(int(conn.pid))
-        return out
+        return out, True
     except Exception:
         pass
     try:
         if os.name == "nt":
-            raw = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True,
-                                 text=True, encoding="ascii", errors="ignore", timeout=2).stdout
-            wanted = {f"127.0.0.1:{int(port)}", f"0.0.0.0:{int(port)}", f"[::]:{int(port)}"}
-            out = set()
-            for line in raw.splitlines():
-                cols = line.split()
-                if len(cols) >= 5 and cols[0].upper() == "TCP" and cols[3].upper() == "LISTENING":
-                    if cols[1] in wanted and cols[-1].isdigit():
-                        out.add(int(cols[-1]))
-            return out
+            res = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True,
+                                 text=True, encoding="ascii", errors="ignore", timeout=2)
+            if res.returncode == 0:
+                wanted = {f"127.0.0.1:{int(port)}", f"0.0.0.0:{int(port)}", f"[::]:{int(port)}"}
+                out = set()
+                for line in res.stdout.splitlines():
+                    cols = line.split()
+                    if len(cols) >= 5 and cols[0].upper() == "TCP" and cols[3].upper() == "LISTENING":
+                        if cols[1] in wanted and cols[-1].isdigit():
+                            out.add(int(cols[-1]))
+                return out, True
     except Exception:
         pass
-    return set()
+    return set(), False
+
+
+def _listener_pids(port):
+    """Return local TCP listener PIDs for a port when the platform exposes them."""
+    pids, _ = _listener_pids_checked(port)
+    return pids
 
 
 def detect():
@@ -251,16 +263,33 @@ class Probe:
                 reader.start()
                 threading.Thread(target=self._watch, args=(done, cancel, self.proc, gdb),
                                  name="probe-watch", daemon=True).start()
-                # Do not consume a single-client server's connection with a test handshake.
+                # Wait passively for the probe server to listen: never connect()
+                # (would consume single-client GDB servers) and avoid bind()
+                # polling when passive socket inspection is available so we
+                # never steal the port out from under the child on Windows.
                 deadline = time.monotonic() + 15
-                while _port_free(req.port):
+                owners = set()
+                while True:
                     if self.proc.poll() is not None:
                         raise RuntimeError("探针服务提前退出，请检查 USB 驱动、板卡供电、SWD 接线和目标名称")
+                    owners, passive_ok = _listener_pids_checked(req.port)
+                    if passive_ok:
+                        if owners:
+                            break
+                    else:
+                        if not _port_free(req.port):
+                            break
                     if time.monotonic() >= deadline:
                         raise RuntimeError("探针服务启动超时，请检查接线、供电和目标型号")
                     if cancel.wait(0.1):
                         raise RuntimeError("连接已取消")
-                owners = _listener_pids(req.port)
+                try:
+                    import psutil
+                    owned_pids.update(int(p.pid) for p in psutil.Process(self.proc.pid).children(recursive=True))
+                except Exception:
+                    pass
+                if not owners:
+                    owners = _listener_pids(req.port)
                 if owners and not (owners & owned_pids):
                     raise RuntimeError("GDB 端口被其他进程抢占，已拒绝连接以避免接入错误服务")
                 if self.proc.poll() is not None:
