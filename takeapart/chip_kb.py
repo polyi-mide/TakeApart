@@ -11,6 +11,8 @@ pack cannot break built-in chip support or exhaust memory.
 
 from __future__ import annotations
 
+import csv
+import hashlib
 import json
 import os
 import re
@@ -429,6 +431,7 @@ def kb_manifest() -> dict:
     kb = _kb()
     return {
         "schema_version": kb["schema_version"],
+        "digest": kb_digest(),
         "packs_count": len(kb["packs"]),
         "packs": [dict(p) for p in kb["packs"]],
         "mcu_rules_count": len(kb["mcu_rules"]),
@@ -437,6 +440,82 @@ def kb_manifest() -> dict:
         "read_sensitive_rules_count": len(kb["read_sensitive_rules"]),
         "ip_templates_count": len(kb["ip_templates"]),
         "errors": [dict(e) for e in kb["errors"]],
+    }
+
+
+def kb_digest() -> str:
+    """Return a deterministic SHA-256 digest of all loaded ChipKB packs & rules."""
+    kb = _kb()
+    payload = {
+        "schema_version": kb["schema_version"],
+        "packs": [(p["pack_id"], p["pack_version"], p["origin"]) for p in kb["packs"]],
+        "mcu_rules": [(r["token"], r["priority"], r["pack_id"]) for r in kb["mcu_rules"]],
+        "profiles": [(p["id"], p["pack_id"], len(p["registers"])) for p in kb["mmio_profiles"]],
+        "ip_templates": sorted((k, len(v)) for k, v in kb["ip_templates"].items()),
+    }
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "sha256:" + hashlib.sha256(blob).hexdigest()
+
+
+def all_ip_templates() -> dict[str, list[dict]]:
+    return {k: [dict(r) for r in v] for k, v in _kb()["ip_templates"].items()}
+
+
+def load_user_reg_table(path_or_rows) -> dict | None:
+    """Load a user-supplied JSON or CSV custom register table into a bounded MMIO profile.
+
+    Useful for domestic RISC-V or proprietary MCUs without CMSIS-SVD or DTS.
+    Every entry is explicitly stamped with ``catalog_source="user_reg_table"``.
+    """
+    rows_raw = []
+    source_label = "user_reg_table"
+    if isinstance(path_or_rows, (str, Path)):
+        p = Path(path_or_rows).expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"自定义寄存器表不存在: {p}")
+        if p.stat().st_size > MAX_PACK_BYTES:
+            raise ValueError("自定义寄存器表超过 2 MiB 上限")
+        source_label = p.name
+        if p.suffix.lower() == ".csv":
+            with p.open("r", encoding="utf-8-sig", newline="") as fh:
+                reader = csv.DictReader(fh)
+                for idx, r in enumerate(reader):
+                    if idx >= MAX_REGS_PER_PROFILE:
+                        break
+                    rows_raw.append(dict(r))
+        else:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                rows_raw = list(doc.get("registers") or doc.get("regs") or [])[:MAX_REGS_PER_PROFILE]
+            elif isinstance(doc, list):
+                rows_raw = doc[:MAX_REGS_PER_PROFILE]
+            else:
+                raise ValueError("自定义寄存器表 JSON 必须是对象或数组")
+    elif isinstance(path_or_rows, (list, tuple)):
+        rows_raw = list(path_or_rows)[:MAX_REGS_PER_PROFILE]
+    else:
+        return None
+
+    reg_details = []
+    for raw in rows_raw:
+        norm = _normalize_reg_entry(raw)
+        if norm is not None:
+            norm["catalog_source"] = "user_reg_table"
+            reg_details.append(norm)
+    if not reg_details:
+        return None
+    return {
+        "id": "user_reg_table",
+        "family": f"user-reg-table ({source_label})",
+        "pack_id": "user-reg-table",
+        "pack_version": "1.0",
+        "catalog_source": "user_reg_table",
+        "regions": tuple(),
+        "regs": tuple(
+            (r["addr"], r["name"], r["peripheral"], r["category"], r["desc"])
+            for r in reg_details
+        ),
+        "reg_details": reg_details,
     }
 
 

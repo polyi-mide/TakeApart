@@ -293,6 +293,71 @@ class Images(unittest.TestCase):
         src.write_bytes(fat)
         self.assertTrue(any(h["kind"] == "macho" for h in firmware.scan_firmware(str(src))["hits"]))
 
+    def test_modern_boot_layout_and_selected_range(self):
+        src = self.folder / "modern.img"
+        for version in (3, 4):
+            blob = bytearray(12288 + (3 if version == 4 else 0))
+            put("<8s9I", blob, 0, b"ANDROID!", 2, 3, 0, 1580 if version == 3 else 1584,
+                0, 0, 0, 0, version)
+            blob[4096:4098], blob[8192:8195] = b"ab", b"xyz"
+            if version == 4:
+                put("<I", blob, 1580, 3)
+                blob[-3:] = b"sig"
+            src.write_bytes(b"prefix" + blob)
+            self.assertTrue(any(h["kind"] == "android_boot" and h["offset"] == 6
+                                for h in firmware.scan_firmware(str(src))["hits"]))
+            result = firmware.extract_firmware(str(src), 6, "android_boot")
+            root = Path(result["path"])
+            self.assertEqual(result["header_version"], version)
+            self.assertEqual((root / "kernel").read_bytes(), b"ab")
+            self.assertEqual((root / "ramdisk").read_bytes(), b"xyz")
+            if version == 4:
+                self.assertEqual((root / "boot_signature").read_bytes(), b"sig")
+            with self.assertRaisesRegex(RuntimeError, "越界"):
+                firmware.extract_firmware(str(src), 6, "android_boot", 8194)
+            put("<I", blob, 20, 0)
+            with self.assertRaisesRegex(RuntimeError, "header_size"):
+                firmware._android_boot_layout(blob, len(blob))
+
+    def test_png_ends_before_next_payload(self):
+        def chunk(tag, body):
+            return pack(">I", len(body)) + tag + body + pack(">I", zlib.crc32(tag + body))
+
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(b"\0\0")) + chunk(b"IEND", b""))
+        src = self.folder / "icons.bin"
+        src.write_bytes(b"xx" + png * 2 + b"end")
+        result = firmware.extract_firmware(str(src), 2, "png")
+        self.assertEqual(Path(result["path"]).read_bytes(), png)
+        self.assertFalse(result.get("truncated"))
+        # Oversized declared range past EOF must not mark a CRC-valid PNG truncated.
+        over = firmware.extract_firmware(str(src), 2, "png", len(png) * 10)
+        self.assertEqual(Path(over["path"]).read_bytes(), png)
+        self.assertFalse(over.get("truncated"))
+        with self.assertRaises(RuntimeError):
+            firmware.extract_firmware(str(src), 2, "png", len(png) - 1)
+        src.write_bytes(png[:-1] + bytes([png[-1] ^ 1]))
+        with self.assertRaisesRegex(RuntimeError, "CRC"):
+            firmware.extract_firmware(str(src), 0, "png")
+
+    def test_archive_hints(self):
+        src = self.folder / "old.bin"
+        src.write_bytes(b"sqsh" + pack(">I", 3) + bytes(20) + pack(">HH", 2, 0) + bytes(96))
+        for scan in (firmware.scan_firmware, firmware.deep_scan_firmware):
+            info = scan(str(src))
+            self.assertIn("SquashFS 2.0", info["notice"])
+            self.assertFalse(info["suspected_encrypted"])
+        # Embedded legacy SquashFS (non-zero offset) should also surface a notice.
+        emb = self.folder / "emb_old.bin"
+        emb.write_bytes(b"\x00" * 64 + b"hsqs" + pack("<I", 5) + bytes(20) + pack("<HH", 3, 1) + bytes(96))
+        for scan in (firmware.scan_firmware, firmware.deep_scan_firmware):
+            info = scan(str(emb))
+            self.assertIn("SquashFS 3.1", info["notice"])
+        # Bogus ZIP local header with unknown compression method must be rejected.
+        src.write_bytes(b"Rar!\x1a\x07\x00PK\x03\x04\x14\x00\x00\x00\x99\x99" + b"\x00" * 16 + b"\x04\x00\x00\x00test" + b"x" * 20)
+        self.assertEqual([h["kind"] for h in firmware.scan_firmware(str(src))["hits"]], ["rar"])
+        self.assertIn("未解码", firmware.extract_firmware(str(src), 0, "rar")["note"])
+
     def test_android_boot_v0_is_split_into_payloads(self):
         page = 4096
         kernel = b"KERNEL-PAYLOAD"

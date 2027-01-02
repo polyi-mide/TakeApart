@@ -22,15 +22,24 @@ def main():
 
         source = Path(td) / "firmware.bin"
         source.write_bytes(b"TAKEAPART-RESUME" * 64)
+        reg_table = Path(td) / "regs.json"
+        reg_table.write_text('{"registers":[]}', encoding="utf-8")
         identity = pipeline._source_identity(str(source))
         assert identity.get("digest")
         doc = {
             "session_id": "0123456789abcdef",
-            "request": {"firmware": str(source), "models": []},
+            "request": {
+                "firmware": str(source),
+                "reg_table": str(reg_table),
+                "address_space": {"load_base": "0x08000000", "verification_status": "analyst_verified"},
+                "models": [],
+            },
             "inputs": [{"path": str(source), **identity}],
         }
         request, changed = server._pipeline_resume_request(doc)
         assert request.firmware == str(source.resolve())
+        assert request.reg_table == str(reg_table.resolve())
+        assert request.address_space == {"load_base": "0x08000000", "verification_status": "analyst_verified"}
         assert changed == []
 
         sampled_doc = {
@@ -42,6 +51,8 @@ def main():
         except server.HTTPException as exc:
             assert exc.status_code == 409
             assert str(exc.detail.get("sampled_inputs", [""])[0]).endswith("firmware.bin")
+            assert not exc.detail["changed_inputs"] and "抽样" in exc.detail["message"]
+            assert "已变化" not in exc.detail["message"]
         else:
             raise AssertionError("sampled identity was resumed without explicit approval")
         request, changed = server._pipeline_resume_request(

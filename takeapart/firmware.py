@@ -595,6 +595,31 @@ def _candidate_ok(kind, buf, off, read_abs=None):
                 and 28 <= fhdr <= 256 and 12 <= chdr <= 256
                 and 512 <= blksz <= 16 * 1024 * 1024 and (blksz & 3) == 0
                 and tblks > 0 and tchunks > 0)
+    if kind == "zip":
+        # Local records can occur inside other files. Reject reserved flags,
+        # unknown compression methods, invalid version/name bounds, and NUL
+        # bytes inside filenames without requiring the central directory here.
+        h = buf[off:off + 94]
+        if len(h) < 30 and read_abs:
+            h = read_abs(off, 94)
+        if len(h) < 30 or h[:4] != b"PK\x03\x04":
+            return False
+        ver_needed, flags, method = struct.unpack_from("<HHH", h, 4)
+        name_len = struct.unpack_from("<H", h, 26)[0]
+        if not (1 <= (ver_needed & 0xFF) <= 100):
+            return False
+        if flags & 0xC000:
+            return False
+        if method not in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 19, 20, 93, 95, 96, 97, 98, 99):
+            return False
+        if not (1 <= name_len <= 4096):
+            return False
+        name_sample = h[30:30 + min(name_len, 64)]
+        if len(name_sample) < min(name_len, 64) and read_abs:
+            name_sample = read_abs(off + 30, min(name_len, 64))
+        if len(name_sample) < min(name_len, 64) or b"\x00" in name_sample:
+            return False
+        return True
     if kind == "android_boot":
         head = buf[off:off + 44]
         if len(head) < 44 and read_abs is not None:
@@ -606,7 +631,7 @@ def _candidate_ok(kind, buf, off, read_abs=None):
         if kernel_size <= 0:
             return False
         if header_ver in (3, 4):
-            return vals[3] >= 1580
+            return vals[3] == (1580 if header_ver == 3 else 1584)
         return (header_ver <= 2 and 512 <= page_size <= 65536
                 and (page_size & (page_size - 1)) == 0)
     if kind == "trx":
@@ -755,7 +780,36 @@ def _candidate_ok(kind, buf, off, read_abs=None):
     return True
 
 
-def _scan_notice(result, length, offset):
+def _legacy_squashfs_version(buf, off=0):
+    if off < 0 or off + 32 > len(buf):
+        return None
+    magic = buf[off:off + 4]
+    if magic not in (b"sqsh", b"hsqs"):
+        return None
+    order = ">" if magic == b"sqsh" else "<"
+    inodes = struct.unpack_from(order + "I", buf, off + 4)[0]
+    major, minor = struct.unpack_from(order + "HH", buf, off + 28)
+    if inodes > 0 and major in (1, 2, 3) and minor < 100:
+        return (major, minor)
+    return None
+
+
+def _scan_notice(result, length, offset, prefix=b"", legacy_squashfs=None):
+    ver = _legacy_squashfs_version(prefix, 0)
+    if ver is not None:
+        result["notice"] = f"检测到 SquashFS {ver[0]}.{ver[1]}，当前仅支持解包 4.0。"
+        result["suspected_encrypted"] = False
+        return
+    if legacy_squashfs is not None:
+        sq_off, major, minor = legacy_squashfs
+        if sq_off == offset:
+            result["notice"] = f"检测到 SquashFS {major}.{minor}，当前仅支持解包 4.0。"
+            result["suspected_encrypted"] = False
+            return
+        if not result.get("hits"):
+            result["notice"] = f"在 0x{sq_off:x} 检测到 SquashFS {major}.{minor}，当前仅支持解包 4.0。"
+            result["suspected_encrypted"] = False
+            return
     # An embedded stream or a magic-only match cannot explain the whole
     # window. Only trust a checked header/decoder at the window start.
     checked = {"fip", "mbr", "gpt", "gzip", "bzip2", "uimage", "elf", "ext", "lz4", "macho"}
@@ -925,6 +979,8 @@ def scan_firmware(path: str, offset: int = 0):
     found_counts = {}
     capped = False
     counts = Counter()
+    prefix = b""
+    legacy_squashfs = None
     ubi_ranges = _UbiRanges(offset + window)
     sample_step = max(1, window // (32 * 1024 * 1024))
     if window:
@@ -940,6 +996,8 @@ def scan_firmware(path: str, offset: int = 0):
                 buf = f.read(read_end - read_start)
                 if not buf:
                     break
+                if cstart == 0:
+                    prefix = buf[:32]
                 pos_lo = cstart - read_start
                 pos_hi = cend - read_start
                 counts.update(memoryview(buf)[pos_lo:pos_hi:sample_step])
@@ -985,6 +1043,10 @@ def scan_firmware(path: str, offset: int = 0):
                         if off < 0 or gpos - anchor >= window:
                             continue
                         if not _candidate_ok(kind, buf, off, read_abs):
+                            if kind == "squashfs" and legacy_squashfs is None:
+                                ver = _legacy_squashfs_version(buf, off)
+                                if ver is not None:
+                                    legacy_squashfs = (offset + gpos - anchor, ver[0], ver[1])
                             continue
                         if kind == "pe" and not _pe_ok(buf, pos, read_abs=read_abs):
                             continue
@@ -1041,7 +1103,10 @@ def scan_firmware(path: str, offset: int = 0):
         "hit_count": raw_hit_count,
         "hit_truncated": capped or raw_hit_count > MAX_HITS,
     }
-    _scan_notice(result, window, offset)
+    _scan_notice(result, window, offset, prefix, legacy_squashfs=legacy_squashfs)
+    if legacy_squashfs is not None and not result.get("notice"):
+        sq_off, major, minor = legacy_squashfs
+        result["notice"] = f"在 0x{sq_off:x} 检测到 SquashFS {major}.{minor}，当前仅支持解包 4.0。"
     _SCAN_CACHE.store(epoch, key, copy.deepcopy(result))
     return result
 
@@ -1117,7 +1182,21 @@ def deep_scan_firmware(path: str, offset: int = 0, size: int = DEFAULT_DEEP,
         "elapsed": elapsed,
         "cached": False,
     }
-    _scan_notice(result, len(data), offset)
+    legacy_squashfs = None
+    for magic in (b"sqsh", b"hsqs"):
+        pos = data.find(magic)
+        while pos >= 0:
+            ver = _legacy_squashfs_version(data, pos)
+            if ver is not None:
+                legacy_squashfs = (offset + pos, ver[0], ver[1])
+                break
+            pos = data.find(magic, pos + 1)
+        if legacy_squashfs is not None:
+            break
+    _scan_notice(result, len(data), offset, data[:32], legacy_squashfs=legacy_squashfs)
+    if legacy_squashfs is not None and not result.get("notice"):
+        sq_off, major, minor = legacy_squashfs
+        result["notice"] = f"在 0x{sq_off:x} 检测到 SquashFS {major}.{minor}，当前仅支持解包 4.0。"
     _DEEP_CACHE.store(epoch, key, copy.deepcopy(result))
     return result
 
@@ -1948,6 +2027,10 @@ def extract_firmware(path: str, offset: int, kind: str = "", size: int = 0, *, f
     # Writers share the same output budget and naming namespace, including keyed imports.
     with _EXTRACT_LOCK:
         result = _extract(path, offset, kind, size, fscrypt_key=fscrypt_key)
+        if result.get("kind") == "rar":
+            result.update(validation_status="unchecked", extraction_mode="carve")
+        if result.get("kind") == "png" and not result.get("truncated"):
+            result.update(validation_status="structural", extraction_mode="carve")
         if result.get("kind") == "gzip" and not result.get("truncated"):
             with open(result["path"], "rb") as stream:
                 header = stream.read(512)
@@ -2028,22 +2111,32 @@ def _android_align(value, page_size):
 
 
 def _android_boot_layout(head, available):
-    """Return bounded AOSP boot image payload ranges for header v0-v2."""
+    """Return bounded AOSP boot image payload ranges for header v0-v4."""
     if len(head) < 44 or head[:8] != b"ANDROID!":
         raise RuntimeError("Android boot.img 头部无效")
-    (kernel_size, _kernel_addr, ramdisk_size, _ramdisk_addr,
-     second_size, _second_addr, _tags_addr, page_size, _unused) = struct.unpack_from(
-        "<9I", head, 8)
+    fields = struct.unpack_from("<9I", head, 8)
+    kernel_size, header_version = fields[0], fields[8]
+    modern = header_version in (3, 4)
+    signature_size = 0
+    if modern:
+        header_size = 1580 if header_version == 3 else 1584
+        if fields[3] != header_size or len(head) < header_size:
+            raise RuntimeError("Android boot.img v3/v4 header_size 无效或头部截断")
+        page_size, ramdisk_size, second_size = 4096, fields[1], 0
+        if header_version == 4:
+            signature_size = struct.unpack_from("<I", head, 1580)[0]
+    else:
+        page_size, ramdisk_size, second_size = fields[7], fields[2], fields[4]
     if page_size < 512 or page_size > 65536 or page_size & (page_size - 1):
         raise RuntimeError("Android boot.img page_size 无效")
     if kernel_size <= 0:
         raise RuntimeError("Android boot.img kernel_size 为空")
-    version = 0
+    version = header_version if modern else 0
     recovery_size = recovery_offset = dtb_size = 0
     # v1/v2 append fields after the 1632-byte v0 header. A v0 kernel starts
     # at page_size, so random payload bytes at these offsets must not be
     # accepted unless header_size is a plausible structural value.
-    if len(head) >= 1648:
+    if not modern and len(head) >= 1648:
         header_size = struct.unpack_from("<I", head, 1644)[0]
         if 1632 <= header_size <= 4096:
             version = 1
@@ -2068,6 +2161,7 @@ def _android_boot_layout(head, available):
     add("ramdisk", ramdisk_start, ramdisk_size)
     second_start = _android_align(ramdisk_start + ramdisk_size, page_size)
     add("second", second_start, second_size)
+    add("boot_signature", second_start, signature_size)
     if version >= 2 and dtb_size:
         dtb_start = _android_align(second_start + second_size, page_size)
         add("dtb", dtb_start, dtb_size)
@@ -2104,6 +2198,44 @@ def _unpack_android_boot(path, p, offset, available, head, base):
     return result
 
 
+def _png_span(path, offset, limit, deadline):
+    """Validate framing and CRC without expanding pixel data or reading beyond the selection."""
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        if limit < 8 or stream.read(8) != b"\x89PNG\r\n\x1a\n":
+            raise RuntimeError("PNG 签名无效")
+        pos, has_data = 8, False
+        for index in range(65536):
+            if pos + 12 > limit:
+                raise RuntimeError("PNG 数据截断或缺少 IEND")
+            header = stream.read(8)
+            if len(header) != 8:
+                raise RuntimeError("PNG 块头截断")
+            size, tag = struct.unpack(">I4s", header)
+            if size > limit - pos - 12 or not tag.isalpha():
+                raise RuntimeError("PNG 块长度或类型无效")
+            if (index == 0) != (tag == b"IHDR") or (index == 0 and size != 13):
+                raise RuntimeError("PNG IHDR 无效")
+            crc, remaining = zlib.crc32(tag), size
+            while remaining:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("PNG 校验超时")
+                chunk = stream.read(min(remaining, 65536))
+                if not chunk:
+                    raise RuntimeError("PNG 块数据截断")
+                crc = zlib.crc32(chunk, crc)
+                remaining -= len(chunk)
+            if stream.read(4) != struct.pack(">I", crc):
+                raise RuntimeError("PNG 块 CRC 校验失败")
+            pos += 12 + size
+            has_data |= tag == b"IDAT" and size > 0
+            if tag == b"IEND":
+                if size or not has_data:
+                    raise RuntimeError("PNG 缺少 IDAT 或 IEND 无效")
+                return pos
+    raise RuntimeError("PNG 块数量超过上限")
+
+
 def _extract_selected(path, p, offset, kind, declared, available, limit, head, fscrypt_key):
     if kind in ("tar", "zip", "cpio", "ar"):
         want = min(limit, available)
@@ -2129,7 +2261,7 @@ def _extract_selected(path, p, offset, kind, declared, available, limit, head, f
     if kind == "android_boot":
         base = _unique_dir(out_dir, stem, offset, kind)
         try:
-            result = _unpack_android_boot(path, p, offset, available, head, base)
+            result = _unpack_android_boot(path, p, offset, min(available, declared or available), head, base)
             result["source"] = str(path)
             result["offset"] = offset
             return result
@@ -2233,7 +2365,12 @@ def _extract_selected(path, p, offset, kind, declared, available, limit, head, f
                 _STREAM_CACHE.store(epoch, key, (dst, _digest_window(dst, 0, out_len), note))
         else:
             start = offset
-            if kind == "uimage":
+            if kind == "png":
+                need = _png_span(p, offset, min(limit, available), deadline)
+                # _png_span validated the full IHDR..IEND frame and all CRCs, so
+                # an oversized declared selection range does not mean truncation.
+                truncated = False
+            elif kind == "uimage":
                 if len(head) < 64 or head[:4] != b"\x27\x05\x19\x56":
                     raise RuntimeError("uImage 文件头无效，请检查偏移")
                 if not _candidate_ok(kind, head, 0):
@@ -2249,6 +2386,10 @@ def _extract_selected(path, p, offset, kind, declared, available, limit, head, f
                     note = _note_add(note, "根文件系统解包暂不支持该格式，已切出镜像文件")
                 need = min(image_need or limit, limit, available)
                 truncated |= need < (image_need or declared or available)
+                if kind == "rar":
+                    if not head.startswith((b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00")):
+                        raise RuntimeError("RAR 签名无效")
+                    note = _note_add(note, "仅切出 RAR 原始范围，未解码成员或校验压缩表，可能包含尾随数据")
                 if not kind or kind == "raw":
                     note = _note_add(note, "仅复制原始字节，未解包或解密")
             if need > MAX_FW_OUTPUT_TOTAL - used_bytes:

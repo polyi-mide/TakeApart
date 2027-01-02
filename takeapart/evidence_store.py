@@ -20,13 +20,41 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import evidence_graph
+from . import chip_kb, evidence_graph
 from .safe_text import safe_text, safe_int, safe_float
 
 ARTIFACT_KIND = "takeapart.evidence_graph"
 GRAPH_SCHEMA_VERSION = "1.1"
-STORE_SCHEMA_VERSION = 1
+SUPPORTED_SCHEMA_VERSIONS = ("1.1",)
+MIN_COMPATIBLE_SCHEMA_VERSION = "1.1"
+STORE_SCHEMA_VERSION = 3
 MAX_EXPORT_JSON_BYTES = 16 * 1024 * 1024
+
+
+def schema_negotiation() -> dict:
+    """Advertise schema compatibility & forensic features for headless/CI consumers."""
+    has_ed25519 = False
+    try:
+        from cryptography.hazmat.primitives.asymmetric import ed25519 as _ed  # noqa: F401
+        has_ed25519 = True
+    except Exception:
+        has_ed25519 = False
+    return {
+        "artifact_kind": ARTIFACT_KIND,
+        "schema_version": GRAPH_SCHEMA_VERSION,
+        "min_compatible_version": MIN_COMPATIBLE_SCHEMA_VERSION,
+        "supported_schema_versions": list(SUPPORTED_SCHEMA_VERSIONS),
+        "store_schema_version": STORE_SCHEMA_VERSION,
+        "chip_kb_digest": chip_kb.kb_digest(),
+        "capabilities": {
+            "semantic_diff": True,
+            "sha256_audit_chain": True,
+            "forensic_manifest": True,
+            "ed25519_signing": has_ed25519,
+            "user_reg_table": True,
+            "ip_template_fallback": True,
+        },
+    }
 
 _VALID_PROVENANCE = frozenset({"observed", "provider", "inferred", "unknown"})
 _VALID_VERIFICATION = frozenset({
@@ -52,7 +80,7 @@ GRAPH_JSON_SCHEMA = {
             "required": ["version", "schema_version", "nodes", "edges", "truncated"],
             "properties": {
                 "version": {"type": "integer", "minimum": 1},
-                "schema_version": {"type": "string"},
+                "schema_version": {"const": GRAPH_SCHEMA_VERSION},
                 "provenance_schema": {"type": "array", "items": {"type": "string"}},
                 "verification_schema": {"type": "array", "items": {"type": "string"}},
                 "address_space": {"type": "object"},
@@ -108,10 +136,16 @@ def _extract_parts(report_or_graph: dict) -> tuple[dict, dict, dict, dict, dict]
 def build_json_artifact(report_or_graph: dict) -> dict:
     """Wrap a report or graph in the versioned TakeApart evidence graph artifact envelope."""
     graph, summary, aspace, cov, pidx = _extract_parts(report_or_graph)
+    src_ids = report_or_graph.get("source_identities")
+    if not isinstance(src_ids, dict):
+        src_ids = {}
     return {
         "artifact_kind": ARTIFACT_KIND,
         "schema_version": GRAPH_SCHEMA_VERSION,
+        "schema_negotiation": schema_negotiation(),
         "generated_at": safe_text(report_or_graph.get("generated_at"), 64) or time.strftime("%Y-%m-%d %H:%M:%S"),
+        "chip_kb_digest": chip_kb.kb_digest(),
+        "source_identities": src_ids,
         "summary": summary,
         "address_space": aspace,
         "coverage": cov,
@@ -128,13 +162,19 @@ def validate_graph_artifact(payload: dict) -> tuple[bool, list[str]]:
     if payload.get("artifact_kind") != ARTIFACT_KIND:
         errors.append(f"artifact_kind 必须为 {ARTIFACT_KIND!r}")
     sv = safe_text(payload.get("schema_version"), 32)
-    if sv not in {"1.1", "1.2"}:
+    # The JSON schema advertises one concrete contract.  Accepting 1.2 here
+    # while emitting 1.1 made a supposedly valid artifact depend on which
+    # validation path consumed it.
+    if sv != GRAPH_SCHEMA_VERSION:
         errors.append(f"不支持的 schema_version: {sv!r}")
     graph = payload.get("evidence_graph")
     if not isinstance(graph, dict):
         return False, errors + ["缺少 evidence_graph 对象"]
     if not isinstance(graph.get("nodes"), list) or not isinstance(graph.get("edges"), list):
         return False, errors + ["evidence_graph.nodes 和 edges 必须是数组"]
+    inner_sv = safe_text(graph.get("schema_version"), 32)
+    if inner_sv != GRAPH_SCHEMA_VERSION:
+        errors.append(f"evidence_graph.schema_version 必须为 {GRAPH_SCHEMA_VERSION!r}")
     if not isinstance(graph.get("truncated"), bool):
         errors.append("evidence_graph.truncated 必须是布尔值")
 
@@ -272,7 +312,9 @@ CREATE TABLE IF NOT EXISTS verification_audit (
     new_status TEXT NOT NULL,
     actor TEXT NOT NULL,
     note TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    prev_hash TEXT NOT NULL DEFAULT '',
+    entry_hash TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_nodes_layer_ver ON nodes (run_id, layer, verification_status);
 CREATE INDEX IF NOT EXISTS idx_pa_periph ON peripheral_accesses (run_id, peripheral, register);
@@ -300,7 +342,19 @@ def _ensure_sqlite_schema(conn: sqlite3.Connection):
         if cur_ver > STORE_SCHEMA_VERSION:
             raise ValueError(f"SQLite 证据库版本 {cur_ver} 高于当前支持版本 {STORE_SCHEMA_VERSION}")
         if cur_ver < STORE_SCHEMA_VERSION:
-            # Future migrations run sequentially here while preserving existing audit rows.
+            # Migration 2 adds an append-only hash chain to audit rows.  Old
+            # rows receive empty hashes and remain explicitly marked as legacy
+            # by verify_audit_chain instead of being silently trusted.
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(verification_audit)")}
+            if "prev_hash" not in cols:
+                conn.execute("ALTER TABLE verification_audit ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''")
+            if "entry_hash" not in cols:
+                conn.execute("ALTER TABLE verification_audit ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''")
+            run_cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+            if "source_identities_json" not in run_cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN source_identities_json TEXT NOT NULL DEFAULT '{}'")
+            if "chip_kb_digest" not in run_cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN chip_kb_digest TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('store_schema_version', ?)",
                 (str(STORE_SCHEMA_VERSION),),
@@ -309,6 +363,12 @@ def _ensure_sqlite_schema(conn: sqlite3.Connection):
                 "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('migrated_at', ?)",
                 (now,),
             )
+    # Also ensure new v3 columns exist on fresh v3 databases created from _SQLITE_SCHEMA_V1.
+    run_cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+    if "source_identities_json" not in run_cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN source_identities_json TEXT NOT NULL DEFAULT '{}'")
+    if "chip_kb_digest" not in run_cols:
+        conn.execute("ALTER TABLE runs ADD COLUMN chip_kb_digest TEXT NOT NULL DEFAULT ''")
 
 
 def export_sqlite(report_or_graph: dict, db_path: str | Path, *, run_label: str = "") -> dict:
@@ -342,8 +402,9 @@ def export_sqlite(report_or_graph: dict, db_path: str | Path, *, run_label: str 
                 """INSERT INTO runs (
                     run_id, created_at, label, soc, graph_schema_version,
                     address_space_json, address_space_policy_json, coverage_json,
-                    summary_json, truncated, nodes_count, edges_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    summary_json, truncated, nodes_count, edges_count,
+                    source_identities_json, chip_kb_digest
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     run_id,
                     now,
@@ -357,6 +418,8 @@ def export_sqlite(report_or_graph: dict, db_path: str | Path, *, run_label: str 
                     1 if graph.get("truncated") else 0,
                     len(nodes),
                     len(edges),
+                    json.dumps(artifact.get("source_identities") or {}, ensure_ascii=False, allow_nan=False),
+                    safe_text(artifact.get("chip_kb_digest") or chip_kb.kb_digest(), 128),
                 ),
             )
             core_keys = {
@@ -459,6 +522,7 @@ def load_sqlite_graph(db_path: str | Path, *, run_id: str = "") -> dict:
     conn = sqlite3.connect(str(src), timeout=10.0)
     conn.row_factory = sqlite3.Row
     try:
+        _ensure_sqlite_schema(conn)
         if run_id:
             run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
         else:
@@ -535,7 +599,7 @@ def load_sqlite_graph(db_path: str | Path, *, run_id: str = "") -> dict:
         audits = [
             dict(r)
             for r in conn.execute(
-                "SELECT evidence_id, old_status, new_status, actor, note, updated_at FROM verification_audit WHERE run_id = ? ORDER BY id ASC",
+                "SELECT evidence_id, old_status, new_status, actor, note, updated_at, prev_hash, entry_hash FROM verification_audit WHERE run_id = ? ORDER BY id ASC",
                 (rid,),
             )
         ]
@@ -555,11 +619,16 @@ def load_sqlite_graph(db_path: str | Path, *, run_id: str = "") -> dict:
             "edges": edges,
             "truncated": bool(run_row["truncated"]),
         }
+        src_ids_raw = run_row["source_identities_json"] if "source_identities_json" in run_row.keys() else "{}"
+        kb_dig = run_row["chip_kb_digest"] if "chip_kb_digest" in run_row.keys() else ""
         return {
             "artifact_kind": ARTIFACT_KIND,
             "schema_version": GRAPH_SCHEMA_VERSION,
+            "schema_negotiation": schema_negotiation(),
             "run_id": rid,
             "generated_at": run_row["created_at"],
+            "chip_kb_digest": kb_dig,
+            "source_identities": json.loads(src_ids_raw or "{}"),
             "summary": summary,
             "address_space": aspace,
             "coverage": cov,
@@ -569,6 +638,196 @@ def load_sqlite_graph(db_path: str | Path, *, run_id: str = "") -> dict:
         }
     finally:
         conn.close()
+
+
+def _last_audit_hash(conn: sqlite3.Connection, run_id: str) -> str:
+    row = conn.execute(
+        "SELECT entry_hash FROM verification_audit WHERE run_id = ? ORDER BY id DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    return str(row[0] or "") if row else ""
+
+
+def _audit_row_with_hash(conn: sqlite3.Connection, run_id: str, evidence_id: str,
+                         old_status: str, new_status: str, actor: str,
+                         note: str, updated_at: str) -> tuple:
+    prev_hash = _last_audit_hash(conn, run_id)
+    material = json.dumps({
+        "run_id": run_id,
+        "evidence_id": evidence_id,
+        "old_status": old_status,
+        "new_status": new_status,
+        "actor": actor,
+        "note": note,
+        "updated_at": updated_at,
+        "prev_hash": prev_hash,
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    entry_hash = hashlib.sha256((prev_hash + "|" + material).encode("utf-8")).hexdigest()
+    return (run_id, evidence_id, old_status, new_status, actor, note, updated_at, prev_hash, entry_hash)
+
+
+def verify_audit_chain(db_path: str | Path, *, run_id: str = "") -> dict:
+    """Verify the append-only verification audit hash chain."""
+    src = Path(db_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"SQLite 证据库不存在: {src}")
+    conn = sqlite3.connect(str(src), timeout=10.0)
+    try:
+        _ensure_sqlite_schema(conn)
+        if not run_id:
+            row = conn.execute("SELECT run_id FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()
+            run_id = row[0] if row else ""
+        rows = conn.execute(
+            "SELECT run_id, evidence_id, old_status, new_status, actor, note, updated_at, prev_hash, entry_hash "
+            "FROM verification_audit WHERE run_id = ? ORDER BY id ASC", (run_id,),
+        ).fetchall()
+        previous = ""
+        legacy = 0
+        for row in rows:
+            if not row[8]:
+                legacy += 1
+                previous = row[8] or previous
+                continue
+            if row[7] != previous:
+                return {"run_id": run_id, "valid": False, "entries": len(rows), "legacy_entries": legacy,
+                        "error": "审计链前置哈希不匹配"}
+            material = json.dumps({
+                "run_id": row[0], "evidence_id": row[1], "old_status": row[2],
+                "new_status": row[3], "actor": row[4], "note": row[5],
+                "updated_at": row[6], "prev_hash": row[7],
+            }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            expected = hashlib.sha256((row[7] + "|" + material).encode("utf-8")).hexdigest()
+            if expected != row[8]:
+                return {"run_id": run_id, "valid": False, "entries": len(rows), "legacy_entries": legacy,
+                        "error": "审计链条目哈希不匹配"}
+            previous = row[8]
+        return {"run_id": run_id, "valid": not legacy, "entries": len(rows),
+                "legacy_entries": legacy, "head": previous}
+    finally:
+        conn.close()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(256 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def build_forensic_manifest(
+    artifact_path: str | Path,
+    *,
+    out_path: str | Path | None = None,
+    sign_private_key_pem: bytes | None = None,
+) -> dict:
+    """Create a tamper-evident forensic manifest for an exported JSON or SQLite evidence artifact."""
+    src = Path(artifact_path).expanduser().resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"证据产物不存在: {src}")
+    file_hash = _sha256_file(src)
+    audit_head = ""
+    audit_entries = 0
+    src_ids = {}
+    kb_dig = chip_kb.kb_digest()
+    is_sqlite = src.suffix.lower() in {".sqlite", ".sqlite3", ".db"}
+    if is_sqlite:
+        chain = verify_audit_chain(src)
+        audit_head = str(chain.get("head") or "")
+        audit_entries = int(chain.get("entries") or 0)
+        loaded = load_sqlite_graph(src)
+        src_ids = loaded.get("source_identities") or {}
+        kb_dig = loaded.get("chip_kb_digest") or kb_dig
+    else:
+        try:
+            doc = json.loads(src.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                src_ids = doc.get("source_identities") or {}
+                kb_dig = doc.get("chip_kb_digest") or kb_dig
+        except Exception:
+            pass
+
+    body = {
+        "manifest_kind": "takeapart.forensic_manifest",
+        "manifest_version": "1.0",
+        "schema_version": GRAPH_SCHEMA_VERSION,
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "artifact_name": src.name,
+        "artifact_size": src.stat().st_size,
+        "artifact_sha256": file_hash,
+        "chip_kb_digest": kb_dig,
+        "source_identities": src_ids,
+        "audit_chain_head": audit_head,
+        "audit_chain_entries": audit_entries,
+    }
+    canonical = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    manifest = dict(body)
+    manifest["manifest_sha256"] = hashlib.sha256(canonical).hexdigest()
+    manifest["signature_alg"] = "sha256_integrity"
+    manifest["signature"] = ""
+    if sign_private_key_pem:
+        from cryptography.hazmat.primitives import serialization
+        key = serialization.load_pem_private_key(sign_private_key_pem, password=None)
+        manifest["signature_alg"] = "ed25519"
+        manifest["signature"] = key.sign(canonical).hex()
+    if out_path is not None:
+        dest = Path(out_path).expanduser().resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest
+
+
+def verify_forensic_manifest(
+    manifest: dict | str | Path,
+    artifact_path: str | Path,
+    *,
+    public_key_pem: bytes | None = None,
+) -> dict:
+    """Verify a forensic manifest against an exported evidence artifact without running TakeApart."""
+    if isinstance(manifest, (str, Path)):
+        manifest = json.loads(Path(manifest).expanduser().resolve().read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("manifest_kind") != "takeapart.forensic_manifest":
+        return {"valid": False, "error": "无效的取证 manifest"}
+    src = Path(artifact_path).expanduser().resolve()
+    if not src.is_file():
+        return {"valid": False, "error": f"目标产物不存在: {src}"}
+
+    body_keys = (
+        "manifest_kind", "manifest_version", "schema_version", "generated_at",
+        "artifact_name", "artifact_size", "artifact_sha256", "chip_kb_digest",
+        "source_identities", "audit_chain_head", "audit_chain_entries",
+    )
+    body = {k: manifest.get(k) for k in body_keys}
+    canonical = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    expected_mhash = hashlib.sha256(canonical).hexdigest()
+    if manifest.get("manifest_sha256") != expected_mhash:
+        return {"valid": False, "error": "manifest 自身完整性哈希不匹配（可能被篡改）"}
+
+    actual_hash = _sha256_file(src)
+    if actual_hash != manifest.get("artifact_sha256"):
+        return {"valid": False, "error": "目标产物 SHA-256 与 manifest 不匹配（产物已被修改）"}
+
+    if src.suffix.lower() in {".sqlite", ".sqlite3", ".db"}:
+        chain = verify_audit_chain(src)
+        if not chain.get("valid"):
+            return {"valid": False, "error": f"SQLite 审计链校验失败: {chain.get('error')}"}
+        if str(chain.get("head") or "") != str(manifest.get("audit_chain_head") or ""):
+            return {"valid": False, "error": "SQLite 审计链头哈希与 manifest 不一致"}
+
+    if manifest.get("signature_alg") == "ed25519":
+        if not public_key_pem:
+            return {"valid": False, "error": "manifest 使用 Ed25519 签名，需提供公钥以验签"}
+        try:
+            from cryptography.hazmat.primitives import serialization
+            pub = serialization.load_pem_public_key(public_key_pem)
+            pub.verify(bytes.fromhex(str(manifest.get("signature") or "")), canonical)
+        except Exception as exc:
+            return {"valid": False, "error": f"Ed25519 签名验证失败: {exc}"}
+
+    return {"valid": True, "artifact_sha256": actual_hash, "signature_alg": manifest.get("signature_alg")}
 
 
 def update_sqlite_verification(
@@ -593,6 +852,7 @@ def update_sqlite_verification(
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     conn = sqlite3.connect(str(src), timeout=10.0)
     try:
+        _ensure_sqlite_schema(conn)
         if not run_id:
             row = conn.execute("SELECT run_id FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()
             if row is None:
@@ -613,9 +873,13 @@ def update_sqlite_verification(
             )
             conn.execute(
                 """INSERT INTO verification_audit (
-                    run_id, evidence_id, old_status, new_status, actor, note, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (run_id, eid, old_status, status, safe_text(actor, 64), safe_text(note, 240), now),
+                    run_id, evidence_id, old_status, new_status, actor, note,
+                    updated_at, prev_hash, entry_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                _audit_row_with_hash(
+                    conn, run_id, eid, old_status, status,
+                    safe_text(actor, 64), safe_text(note, 240), now,
+                ),
             )
         return {
             "run_id": run_id,
@@ -623,6 +887,7 @@ def update_sqlite_verification(
             "old_status": old_status,
             "new_status": status,
             "updated_at": now,
+            "entry_hash": _last_audit_hash(conn, run_id),
         }
     finally:
         conn.close()

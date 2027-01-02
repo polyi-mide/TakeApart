@@ -101,6 +101,38 @@ def main():
     assert malformed["image"]["valid"] is False
     assert malformed["stats"]["functions"] == 0
 
+    jvm = bytes.fromhex("cafebabe00000034000201000141") + bytes(14)
+    assert native_core.native_header(jvm)["format"] == "Java class"
+    assert native_core.analyze_image(jvm)["image"]["class_major"] == 52
+    pe = bytearray(512)
+    pe[:2] = b"MZ"
+    struct.pack_into("<I", pe, 60, 64)
+    struct.pack_into("<4sH", pe, 64, b"PE\0\0", 0x8664)
+    struct.pack_into("<H", pe, 84, 240)
+    struct.pack_into("<H", pe, 88, 0x20b)
+    for subsystem in (2, 3, 10):
+        struct.pack_into("<H", pe, 156, subsystem)
+        assert native_core.native_header(pe)["subsystem"] == subsystem
+        assert native_core.load_image(pe)["subsystem"] == subsystem
+
+    # Read a real three-level resource tree rather than matching a stray
+    # VS_VERSION_INFO string elsewhere in the image.
+    pe.extend(bytes(512))
+    struct.pack_into("<H", pe, 70, 1)
+    struct.pack_into("<I", pe, 196, 16)
+    struct.pack_into("<II", pe, 216, 0x1000, 512)
+    struct.pack_into("<III", pe, 340, 0x1000, 512, 512)
+    for off, key, target in ((0, 16, 0x80000018), (24, 1, 0x80000030), (48, 1033, 72)):
+        struct.pack_into("<HII", pe, 512 + off + 14, 1, key, target)
+    struct.pack_into("<II", pe, 584, 0x1080, 92)
+    struct.pack_into("<HHH", pe, 640, 92, 52, 0)
+    pe[646:678] = "VS_VERSION_INFO\0".encode("utf-16le")
+    struct.pack_into("<IIII", pe, 680, 0xfeef04bd, 0x10000, 0x10002, 0x30004)
+    assert native_core.native_header(pe)["file_version"] == "1.2.3.4"
+    assert native_core.load_image(pe)["resources"]["type_ids"] == [16]
+    struct.pack_into("<I", pe, 532, 0x80001000)
+    assert "file_version" not in native_core.native_header(pe)
+
     # A universal Mach-O table whose slice points beyond EOF is still a
     # truncated container.  It must not be marked valid merely because the
     # fat header itself fits the bounded prefix.
@@ -341,6 +373,25 @@ def main():
     zres = native_core.analyze_image(zboot, name="loong.bin")
     assert zres["evidence_source"].startswith("sha256:"), zres
     assert zres["image"]["arch"] == "loongarch64", zres["image"]
+
+    # ELF64 dynamic binary exposes PT_INTERP and linking mode in both header and analyze paths.
+    dyn_elf = bytearray(0x200)
+    dyn_elf[:4] = b"\x7fELF"
+    dyn_elf[4:7] = b"\x02\x01\x01"
+    struct.pack_into("<HH", dyn_elf, 16, 3, 243)  # ET_DYN, EM_RISCV
+    struct.pack_into("<Q", dyn_elf, 24, 0x1000)
+    struct.pack_into("<Q", dyn_elf, 32, 64)
+    struct.pack_into("<HH", dyn_elf, 54, 56, 2)
+    interp_bytes = b"/lib/ld-linux-riscv64-lp64d.so.1\0"
+    dyn_elf[0x120:0x120 + len(interp_bytes)] = interp_bytes
+    struct.pack_into("<IIQQQQQQ", dyn_elf, 64, 3, 4, 0x120, 0x120, 0x120, len(interp_bytes), len(interp_bytes), 1)
+    struct.pack_into("<IIQQQQQQ", dyn_elf, 120, 2, 6, 0x180, 0x180, 0x180, 16, 16, 8)
+    eh = native_core.native_header(bytes(dyn_elf))
+    assert eh["elf_type"] == "ET_DYN" and eh["linking"] == "dynamic", eh
+    assert eh["interpreter"] == "/lib/ld-linux-riscv64-lp64d.so.1", eh
+    ea = native_core.analyze_image(bytes(dyn_elf), name="dyn.elf")
+    assert ea["elf_type"] == "ET_DYN" and ea["linking"] == "dynamic", ea
+    assert ea["interpreter"] == "/lib/ld-linux-riscv64-lp64d.so.1", ea
     print("NATIVE CORE SMOKE: PASS")
 
 

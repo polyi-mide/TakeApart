@@ -30,10 +30,17 @@ def pick_port(preferred: int) -> int:
 
 
 def main():
-    # Support headless CLI commands (`python run.py pipeline ...` / `diff` / `verify` / `chipkb`)
+    # Support headless CLI commands (`python run.py pipeline ...` / `diff` / `verify` / `verify-chain` / `chipkb` / `capabilities`)
     # without launching Uvicorn or opening a browser window.
-    if len(sys.argv) >= 2 and sys.argv[1] in ("pipeline", "diff", "verify", "chipkb"):
+    if len(sys.argv) >= 2 and sys.argv[1] in ("pipeline", "diff", "verify", "verify-chain", "chipkb", "capabilities"):
         from takeapart import headless
+        # headless.main forces UTF-8; do it here too so early argparse errors stay decodable.
+        for _s in (sys.stdout, sys.stderr):
+            if _s is not None:
+                try:
+                    _s.reconfigure(encoding="utf-8", errors="replace")
+                except (AttributeError, OSError, ValueError):
+                    pass
         raise SystemExit(headless.main(sys.argv[1:]))
 
     ap = argparse.ArgumentParser(description="TakeApart · 逆向工作台")

@@ -19,7 +19,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import chip_kb, evidence_graph, evidence_store, pipeline
+from . import capabilities, chip_kb, evidence_graph, evidence_store, pipeline
 
 
 def _load_graph_file(path_str: str) -> dict:
@@ -46,6 +46,7 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
         rootfs_path=args.rootfs or "",
         model_paths=args.model or [],
         address_space_override=as_override,
+        user_reg_table_path=getattr(args, "reg_table", "") or "",
     )
     outputs = {}
     if args.out_json:
@@ -54,6 +55,16 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
     if args.out_sqlite:
         sq = evidence_store.export_sqlite(report, args.out_sqlite, run_label=args.label or "")
         outputs["sqlite"] = sq
+    if getattr(args, "out_manifest", ""):
+        target_art = args.out_sqlite or args.out_json
+        if not target_art:
+            raise SystemExit("--out-manifest 需要配合 --out-sqlite 或 --out-json 使用")
+        mf = evidence_store.build_forensic_manifest(target_art, out_path=args.out_manifest)
+        outputs["manifest"] = {
+            "path": str(Path(args.out_manifest).expanduser().resolve()),
+            "manifest_sha256": mf["manifest_sha256"],
+            "artifact_sha256": mf["artifact_sha256"],
+        }
     if args.out_sarif:
         sarif = pipeline.to_sarif(report)
         dest = Path(args.out_sarif).expanduser().resolve()
@@ -120,6 +131,22 @@ def _cmd_chipkb(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_verify_chain(args: argparse.Namespace) -> int:
+    if args.manifest:
+        res = evidence_store.verify_forensic_manifest(args.manifest, args.db)
+    else:
+        res = evidence_store.verify_audit_chain(args.db, run_id=args.run_id or "")
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("valid") else 2
+
+
+def _cmd_capabilities(args: argparse.Namespace) -> int:
+    out = capabilities.get_capability_matrix()
+    out["schema_negotiation"] = evidence_store.schema_negotiation()
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="takeapart.headless", description="TakeApart 无头证据图流水线与资产工具")
     sub = ap.add_subparsers(dest="command", required=True)
@@ -130,6 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pipe.add_argument("--firmware", default="", help="固件镜像或 ELF/裸机二进制路径")
     p_pipe.add_argument("--rootfs", default="", help="解包后的根文件系统目录路径")
     p_pipe.add_argument("--model", action="append", default=[], help="端侧 AI 模型路径（可重复）")
+    p_pipe.add_argument("--reg-table", default="", help="用户自定义寄存器表（JSON/CSV，无 SVD 芯片用）")
     p_pipe.add_argument("--load-base", default="", help="显式静态加载基址（如 0x08000000）")
     p_pipe.add_argument("--runtime-base", default="", help="运行时基址（如 0x20000000）")
     p_pipe.add_argument("--bus", default="", help="地址空间总线类型（如 cpu-physical）")
@@ -140,6 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pipe.add_argument("--label", default="", help="本次运行标签（写入 SQLite runs.label）")
     p_pipe.add_argument("--out-json", default="", help="导出版本化证据图 JSON 路径")
     p_pipe.add_argument("--out-sqlite", default="", help="导出 SQLite 证据库路径")
+    p_pipe.add_argument("--out-manifest", default="", help="导出防篡改取证 Manifest JSON 路径")
     p_pipe.add_argument("--out-sarif", default="", help="导出 SARIF v2.1.0 路径")
     p_pipe.add_argument("--out-md", default="", help="导出 Markdown 报告路径")
     p_pipe.add_argument("--diff-with", default="", help="与历史 JSON/SQLite 证据图对比")
@@ -165,10 +194,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_kb.add_argument("--reload", action="store_true", help="重新扫描知识包目录")
     p_kb.set_defaults(func=_cmd_chipkb)
 
+    p_vc = sub.add_parser("verify-chain", help="校验 SQLite 证据库审计哈希链或取证 Manifest 完整性")
+    p_vc.add_argument("db", help="SQLite 证据库或导出产物路径")
+    p_vc.add_argument("--run-id", default="", help="指定 run_id（默认最新一次）")
+    p_vc.add_argument("--manifest", default="", help="可选：同时核验取证 manifest JSON")
+    p_vc.set_defaults(func=_cmd_verify_chain)
+
+    p_cap = sub.add_parser("capabilities", help="查询能力成熟度矩阵与证据图 Schema 版本协商信息")
+    p_cap.set_defaults(func=_cmd_capabilities)
+
     return ap
 
 
+def _force_utf8_stdio() -> None:
+    """Windows console defaults to GBK; CLI JSON contains Chinese and must stay UTF-8."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except (AttributeError, OSError, ValueError):
+            try:
+                if hasattr(stream, "buffer"):
+                    stream.encoding = "utf-8"  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _force_utf8_stdio()
     ap = build_parser()
     args = ap.parse_args(argv)
     return int(args.func(args))

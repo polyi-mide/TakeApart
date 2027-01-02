@@ -26,6 +26,108 @@ def profile_for(family_or_proc: str, lang_id: str = "", base: int = 0):
     return chip_kb.mmio_profile_for(family_or_proc, lang_id, base)
 
 
+def infer_ip_template_profile(addresses: list[int], *, arch: str = "") -> dict | None:
+    """Infer an explicitly-degraded MMIO catalog by matching offset clusters to ChipKB IP templates.
+
+    Used when neither SVD nor DTS nor a concrete ChipKB MCU profile exists
+    (e.g. domestic RISC-V bare-metal firmware).  Requires >=2 distinct register
+    offsets matching the same IP template within one 4 KiB peripheral block so
+    random constants do not fabricate peripheral matches.  Every emitted
+    register carries ``catalog_source="ip_template_inferred"``.
+    """
+    valid = sorted({int(a) for a in (addresses or ()) if isinstance(a, int) and a >= 0x10000000})
+    if len(valid) < 2:
+        return None
+    templates = chip_kb.all_ip_templates()
+    if not templates:
+        return None
+
+    # Group observed addresses into 1 KiB candidate peripheral blocks.
+    blocks: dict[int, set[int]] = {}
+    for addr in valid[:512]:
+        blk = addr & ~0x3FF
+        blocks.setdefault(blk, set()).add(addr - blk)
+
+    reg_details: list[dict] = []
+    matched_templates: list[dict] = []
+    seen_addrs: set[int] = set()
+    block_idx = 0
+    for blk, obs_offs in sorted(blocks.items()):
+        if len(obs_offs) < 2:
+            continue
+        best_key = ""
+        best_rows: list[dict] = []
+        best_score = (0, 0.0)
+        for tkey, trows in sorted(templates.items()):
+            toffs = {int(r["offset"]) for r in trows if isinstance(r.get("offset"), int)}
+            overlap = obs_offs & toffs
+            if len(overlap) < 2:
+                continue
+            # Prefer more matched offsets, then tighter template ratio.
+            ratio = len(overlap) / max(1, len(toffs))
+            score = (len(overlap), round(ratio, 4))
+            if score > best_score:
+                best_score = score
+                best_key = tkey
+                best_rows = trows
+        if not best_key:
+            continue
+        block_idx += 1
+        cat = "uart" if "uart" in best_key else (
+            "gpio" if "gpio" in best_key else (
+                "watchdog" if "wdt" in best_key else (
+                    "spi" if "spi" in best_key or "sfc" in best_key else (
+                        "i2c" if "i2c" in best_key else "periph"
+                    )
+                )
+            )
+        )
+        pname = f"{best_key.upper()}_0x{blk:08x}"
+        matched_templates.append({
+            "peripheral": pname,
+            "template": best_key,
+            "base_hex": f"0x{blk:08x}",
+            "matched_offsets": sorted(f"0x{o:x}" for o in (obs_offs & {r["offset"] for r in best_rows})),
+        })
+        for r in best_rows:
+            raddr = blk + int(r["offset"])
+            if raddr in seen_addrs:
+                continue
+            seen_addrs.add(raddr)
+            reg_details.append({
+                "addr": raddr,
+                "name": f"{pname}_{r['name']}",
+                "peripheral": pname,
+                "category": cat,
+                "desc": (r.get("desc") or "") + f" [由 ChipKB IP 模板 {best_key} 偏移聚类推断，非厂商 SVD]",
+                "read_sensitive": bool(r.get("read_sensitive")),
+                "read_action": r.get("read_action") or "",
+                "read_side_effect": r.get("read_side_effect") or "",
+                "catalog_source": "ip_template_inferred",
+                "template_key": best_key,
+            })
+        if len(matched_templates) >= 16:
+            break
+
+    if not reg_details:
+        return None
+    return {
+        "id": "ip_template_inferred",
+        "family": f"ip-template-inferred ({arch or 'generic'})",
+        "pack_id": "chip-kb-templates",
+        "pack_version": chip_kb.SCHEMA_VERSION,
+        "catalog_source": "ip_template_inferred",
+        "inferred_only": True,
+        "matched_templates": matched_templates,
+        "regions": tuple(),
+        "regs": tuple(
+            (r["addr"], r["name"], r["peripheral"], r["category"], r["desc"])
+            for r in reg_details
+        ),
+        "reg_details": reg_details,
+    }
+
+
 def pin_to_gpio_periph(pin_name: str):
     """把原理图引脚名（如 PA9、PB5/TIM3_CH2、P0.13、GPIO12）映射为外设组与引脚号。"""
     s = str(pin_name or "").strip().upper()
@@ -131,9 +233,79 @@ def scan_raw_mmio(data: bytes, family_or_proc: str = "", base: int | None = None
         if inferred_base:
             base = inferred_base
             base_source = "vector_inferred"
-        prof = profile_for("RP2040" if inferred_base == 0x10000000 else "STM32F1", "", base)
+            # Only claim a concrete family when the vector window supports it.
+            # A reset vector in the generic 0x00000000 alias window is common
+            # on vendor Cortex-M parts and must remain an unknown candidate,
+            # rather than being mislabeled STM32F1.
+            prof = profile_for("RP2040" if inferred_base == 0x10000000 else "STM32F1", "", base)
+        elif base_source == "unspecified":
+            base_source = "vector_alias"
     if prof is None:
-        return None
+        # Keep a raw Cortex-M image useful even when the chip family is absent
+        # from ChipKB.  Previously this branch returned ``None`` after the
+        # vector table had already proved that the input was a plausible
+        # firmware image.  The caller consequently lost both the vector-table
+        # evidence and every literal MMIO candidate.  Candidates are deliberately
+        # unnamed and low-confidence.  They are evidence for follow-up, never a
+        # fabricated SVD match.
+        if not cortex_vec:
+            return None
+        limit = min(len(data) - 3, 2 * 1024 * 1024)
+        generic_hits = []
+        seen_values = set()
+        periph_counts = {}
+        for off in range(0, limit, 2):
+            val = struct.unpack_from("<I", data, off)[0]
+            in_mmio_window = (
+                0x40000000 <= val < 0x60000000
+                or 0xE0000000 <= val < 0xE0100000
+                or 0x10000000 <= val < 0x20000000
+            )
+            if not in_mmio_window or (val & 0x3):
+                continue
+            block = val & 0xFFFFFC00
+            if val in seen_values:
+                continue
+            seen_values.add(val)
+            pname = f"MMIO_0x{block:08x}"
+            if periph_counts.get(pname, 0) >= 4:
+                continue
+            periph_counts[pname] = periph_counts.get(pname, 0) + 1
+            generic_hits.append({
+                "offset": off,
+                "ea": int(base or 0) + off,
+                "mmio": val,
+                "register": f"{pname}+0x{val - block:x}",
+                "peripheral": pname,
+                "category": "unknown_mmio",
+                "desc": "未匹配 ChipKB/SVD 的裸机 MMIO 候选，需芯片资料或运行时确认",
+                "read_sensitive": False,
+                "read_action": "",
+                "read_side_effect": "",
+                "svd_defined": False,
+                "provenance": "inferred",
+                "confidence": 0.32,
+            })
+            if len(generic_hits) >= 64:
+                break
+        vec_info = {
+            "initial_sp": "0x%08x" % sp,
+            "reset_handler": "0x%08x" % (reset & ~1),
+            "inferred_base": "0x%08x" % ((reset & 0xFF000000) if (reset & 0xFF000000) else 0),
+            "base": "0x%08x" % int(base or 0),
+            "base_source": base_source,
+        }
+        return {
+            "family": "unknown-cortex-m",
+            "kb_pack": "",
+            "profile_defined": False,
+            "base": "0x%08x" % int(base or 0),
+            "base_source": base_source,
+            "vector_table": vec_info,
+            "iwdg_magic": False,
+            "hits": generic_hits,
+            "inference_note": "仅根据向量表和地址窗口提取 MMIO 候选，未声称具体芯片或寄存器语义",
+        }
 
     # 建立按 1KB 外设块对齐的快速查找表 + 精确寄存器表（附带 read_sensitive 元数据）
     exact = {}
@@ -214,6 +386,7 @@ def scan_raw_mmio(data: bytes, family_or_proc: str = "", base: int | None = None
     return {
         "family": prof["family"],
         "kb_pack": f"{prof.get('pack_id', '')}@{prof.get('pack_version', '')}" if prof.get("pack_id") else "",
+        "profile_defined": True,
         "base": "0x%08x" % int(base or 0),
         "base_source": base_source,
         "vector_table": vec_info,

@@ -113,15 +113,30 @@ def descendants(root_pid):
     children = {}
     for p in list_procs():
         children.setdefault(p["ppid"], []).append(p)
+    # Guard against Windows PID reuse: a real descendant cannot have been
+    # created before its parent. Fail closed on protected OS processes (such
+    # as wininit/lsass whose boot-time smss.exe PPID may be recycled).
+    created_cache = {}
+
+    def created_of(pid):
+        if pid not in created_cache:
+            created_cache[pid] = lifecycle.process_creation_token(pid)
+        return created_cache[pid]
+
+    root_created = created_of(root_pid)
     out, seen = [], {root_pid}
-    stack = list(children.get(root_pid, []))
+    stack = [(root_pid, root_created, p) for p in children.get(root_pid, [])]
     while stack:
-        p = stack.pop()
-        if p["pid"] in seen:
+        _ppid, p_created, p = stack.pop()
+        pid = p["pid"]
+        if pid in seen:
             continue
-        seen.add(p["pid"])
+        c_created = created_of(pid)
+        if p_created is not None and (c_created is None or c_created < p_created):
+            continue
+        seen.add(pid)
         out.append(p)
-        stack.extend(children.get(p["pid"], []))
+        stack.extend((pid, c_created, ch) for ch in children.get(pid, []))
     return out
 
 
@@ -209,7 +224,8 @@ def describe_children(proc_pid, debuggee_pid):
     names = [k["name"].lower() for k in kids]
     gdb = next((k for k in kids if k["name"].lower() in ("gdb.exe", "gdb")), None)
     dbg = next((k for k in kids if k["pid"] == debuggee_pid), None)
-    worker = next((k for k in kids if k["name"].lower().startswith("python")), None)
+    py_kids = [k for k in kids if k["name"].lower().startswith("python") and k["pid"] != os.getpid()]
+    worker = next((k for k in py_kids if k["ppid"] == proc_pid), py_kids[0] if py_kids else None)
     assert gdb is not None, f"gdb child not found among {names}"
     assert dbg is not None, f"debuggee pid {debuggee_pid} not among {names}"
     assert worker is not None, f"Ghidra worker child not found among {names}"

@@ -1147,7 +1147,7 @@
       <div class="row">
         <input id="nativePath" class="grow" spellcheck="false" placeholder="可执行文件或裸固件路径（ELF / PE / Mach-O / .bin，留空默认使用当前静态目标）">
         <button id="btnNativeBrowse" class="ghost small" type="button">浏览</button>
-        <button id="btnNativeHeader" class="ghost small" type="button" title="仅读前 64KB 头部识别格式/架构/入口（零延迟，不启 Ghidra）">快读头部</button>
+        <button id="btnNativeHeader" class="ghost small" type="button" title="读取文件头与必要的资源信息（不启动 Ghidra）">快读头部</button>
         <button id="btnNativeAnalyze" class="primary small" type="button" title="运行 TakeApart 自研原生加载器与有界 CFG 函数发现（不依赖 Ghidra）">原生分析</button>
         <button id="btnNativeCompare" class="ghost small" type="button" title="将原生函数发现结果与当前已打开的 Ghidra 函数表做交叉一致性比对">与 Ghidra 比对</button>
       </div>
