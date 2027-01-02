@@ -679,6 +679,7 @@ def child_pids(parent_pid=None, names=None):
         snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
         if not snap or snap == wintypes.HANDLE(-1).value:
             return []
+        parent_created = process_creation_token(target_ppid)
         out = []
         entry = PROCESSENTRY32W()
         entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
@@ -689,6 +690,14 @@ def child_pids(parent_pid=None, names=None):
                 ppid = int(entry.th32ParentProcessID)
                 if ppid == target_ppid and pid != os.getpid():
                     if want is None or str(entry.szExeFile or "").lower() in want:
+                        # Guard against Windows PID reuse: a real child cannot
+                        # predate its parent. Fail closed when protected OS
+                        # processes deny creation-time queries (e.g. wininit).
+                        if parent_created is not None:
+                            child_created = process_creation_token(pid)
+                            if child_created is None or child_created < parent_created:
+                                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+                                continue
                         out.append(pid)
                 ok = k32.Process32NextW(snap, ctypes.byref(entry))
         finally:

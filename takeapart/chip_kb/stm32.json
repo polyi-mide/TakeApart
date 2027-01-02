@@ -78,7 +78,7 @@
       "id": "stm32f1",
       "family": "STM32F1/Cortex-M",
       "priority": 100,
-      "match_tokens": ["STM32", "GD32", "AT32", "APM32", "MM32", "HC32", "CH32F", "CORTEX", "ARMV7-M", "ARMV7M"],
+      "match_tokens": ["STM32", "GD32", "AT32", "APM32", "MM32", "HC32", "CH32F"],
       "default_base": "0x08000000",
       "include_scs": true,
       "regions": [

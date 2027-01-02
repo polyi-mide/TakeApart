@@ -20,6 +20,7 @@ from collections import deque
 from pathlib import Path
 
 from . import cfg_core, reverse_core
+from .binary_metadata import elf_metadata, java_header, pe_metadata
 from .safe_text import safe_text as _bounded_safe_text, safe_int as _safe_int_value
 
 MAX_IMAGE_BYTES = 16 * 1024 * 1024
@@ -669,6 +670,7 @@ def _parse_elf(raw, name, load_base):
         image["diagnostics"].append("没有可用的 PT_LOAD 段")
     if segment_budget_hit:
         image["diagnostics"].append("PT_LOAD 总大小达到分析预算，后续段已截断")
+    image.update(elf_metadata(raw))
     _parse_elf_sections(image, raw, bits, order, shoff, shentsize, shnum, shstrndx)
     return image
 
@@ -885,7 +887,7 @@ def _parse_pe(raw, name, load_base, *, header_only=False):
             return {"format": "PE", "valid": False, "reason": "PE 入口地址溢出"}
         return {"format": "PE", "valid": True, "reason": "", "machine": machine,
                 "arch": _pe_arch(machine), "bits": bits, "endianness": "little",
-                "entry": entry, "runtime_entry": entry + base}
+                "entry": entry, "runtime_entry": entry + base, **pe_metadata(raw, opt, bits)}
     section_table = opt + opt_size
     segments = []
     segment_budget = MAX_IMAGE_BYTES
@@ -923,6 +925,7 @@ def _parse_pe(raw, name, load_base, *, header_only=False):
             "diagnostics": [] if segments else ["没有可用的 PE 节"]}
     if segment_budget_hit:
         image["diagnostics"].append("PE 节总大小达到分析预算，后续节已截断")
+    image.update(pe_metadata(raw, opt, bits))
     _parse_pe_exports(image, raw, opt, bits)
     return image
 
@@ -933,6 +936,10 @@ def native_header(raw, *, base=0, max_bytes=65536, total_size=None):
     result = cfg_core.discover_entry_points(raw, base=base, max_bytes=cap)
     if isinstance(raw, (bytes, bytearray, memoryview)):
         prefix = bytes(memoryview(raw)[:cap])
+        java = java_header(prefix)
+        if java:
+            result.update(java)
+            return result
         zboot = _parse_zboot_header(prefix, base=base)
         macho = _parse_macho_header(prefix, base=base, total_size=total_size)
         if zboot:
@@ -947,6 +954,8 @@ def native_header(raw, *, base=0, max_bytes=65536, total_size=None):
         elif prefix[:2] == b"MZ":
             result.update(_parse_pe(prefix, "", base, header_only=True)
                           or {"format": "PE", "valid": False, "reason": "PE 头部不完整"})
+        elif result.get("format") == "ELF" and result.get("valid"):
+            result.update(elf_metadata(prefix))
     return result
 
 
@@ -954,7 +963,7 @@ def native_header_path(path, *, base=0, max_bytes=65536):
     """Read bounded header metadata from a local file without full-file reads.
 
     Passes the actual file length to universal Mach-O bounds checks and seeks
-    at most once (bounded by ``max_bytes``) to inspect the preferred thin slice
+    into bounded PE resource tables or the preferred Mach-O thin slice
     header when it starts past the initial prefix window.
     """
     cap = _safe_int(max_bytes, 65536, 64, MAX_IMAGE_BYTES)
@@ -962,6 +971,10 @@ def native_header_path(path, *, base=0, max_bytes=65536):
     with open(path, "rb") as fh:
         raw = fh.read(cap + 1)
         result = native_header(raw, base=base, max_bytes=cap, total_size=file_size)
+        if result.get("format") == "PE" and result.get("valid") and cap >= 65536:
+            result.update(pe_metadata(raw, _u(raw, 60, 4, "little") + 24, result["bits"], fh))
+        elif result.get("format") == "ELF" and result.get("valid") and cap >= 65536:
+            result.update(elf_metadata(raw, fh))
         if result.get("format") == "Mach-O universal" and result.get("valid"):
             sel = result.get("selected_slice")
             if isinstance(sel, dict) and result.get("arch") == "universal":
@@ -1050,6 +1063,11 @@ def load_image(data, *, name="blob", arch="", base=0, entry=None):
             segments=[], symbols=[], sections=[], raw_size=len(raw),
             sha256=_sha(raw), truncated=False, diagnostics=[diag],
         )
+    java = java_header(raw)
+    if java:
+        return dict(java, name=_safe_text(name, 256), type="bytecode", segments=[], symbols=[],
+                    sections=[], load_base=0, raw_size=len(raw), sha256=_sha(raw), truncated=truncated,
+                    diagnostics=["JVM 字节码，原生指令分析不适用"])
     macho = None if zboot else _parse_macho(raw, name, base)
     kernel = bool(zboot or cfg_core.is_arm64_image(raw))
     image = zboot or macho or (None if kernel else (_parse_elf(raw, name, base) or _parse_pe(raw, name, base)))
@@ -1354,6 +1372,53 @@ def analyze_image(data, *, name="blob", arch="", base=0, entry=None,
     strings = _strings(image, evidence_source)
     _index_pointer_xrefs(image, strings)
     hardware_hints = _hardware_hints(strings, evidence_source)
+    if image.get("format") == "ELF" and image.get("type") == 1:
+        # Relocatable objects have no runtime mapping. Keep file offsets out
+        # of pointer and instruction analysis while surfacing .modinfo and
+        # bounded .rodata strings for kernel modules and object files.
+        modinfo = {}
+        ro_budget = 1024 * 1024
+        ro_added = 0
+        for section in image["sections"]:
+            sec_name = section.get("name") or ""
+            if section.get("type") != 1:
+                continue
+            start, size = section["offset"], section["size"]
+            if sec_name == ".modinfo":
+                if size > 1024 * 1024 or start + size > len(data):
+                    image["diagnostics"].append(".modinfo 超出文件或读取预算")
+                    continue
+                blob = bytes(data[start:start + size])
+                for item in re.finditer(rb"[^\x00]+(?=\x00)", blob):
+                    if len(strings) >= MAX_STRINGS:
+                        image["truncated"] = True
+                        break
+                    text = item.group()[:MAX_STRING_LEN].decode("utf8", "replace")
+                    off = start + item.start()
+                    strings.append(dict(address=None, file_offset=off, segment=".modinfo", text=text,
+                                        evidence_id=reverse_core.stable_function_id(evidence_source, off, "modinfo")))
+                    if "=" in text:
+                        mk, mv = text.split("=", 1)
+                        if mk in ("vermagic", "license", "depends", "description", "author", "name", "srcversion"):
+                            modinfo[mk] = mv
+                            if mk == "vermagic":
+                                image["vermagic"] = mv
+            elif (sec_name == ".rodata" or sec_name.startswith(".rodata.")) and ro_budget > 0 and ro_added < 128:
+                if start < 0 or start >= len(data) or size <= 0:
+                    continue
+                take = min(size, ro_budget, len(data) - start)
+                ro_budget -= take
+                blob = bytes(data[start:start + take])
+                for item in re.finditer(rb"[\x20-\x7e]{5,}", blob):
+                    if len(strings) >= MAX_STRINGS or ro_added >= 128:
+                        break
+                    text = item.group()[:MAX_STRING_LEN].decode("ascii", "replace")
+                    off = start + item.start()
+                    strings.append(dict(address=None, file_offset=off, segment=sec_name, text=text,
+                                        evidence_id=reverse_core.stable_function_id(evidence_source, off, "rodata")))
+                    ro_added += 1
+        if modinfo:
+            image["modinfo"] = modinfo
     seed_rows = _symbol_functions(image)
     if image.get("entry") is not None and _segment_for(image, image["entry"], True) is not None:
         existing = next((r for r in seed_rows if r["address"] == image["entry"]), None)
@@ -1518,6 +1583,16 @@ def analyze_image(data, *, name="blob", arch="", base=0, entry=None,
     graph["coverage"] = {"status": coverage_status, "discovery": True,
                           "limited_directions": ["indirect_calls", "unmapped_data_refs"],
                           "limitations": limitations, "diagnostics": image.get("diagnostics") or []}
+    # Hoist triage metadata so API/UI/E2E consumers can read PE subsystem,
+    # file version, Java class, vermagic etc. without digging into image{}.
+    flat_keys = (
+        "format", "type", "elf_type", "linking", "interpreter", "name", "valid", "reason",
+        "arch", "bits", "endianness", "entry", "runtime_entry", "machine", "universal", "slices",
+        "subsystem", "subsystem_name", "file_version", "fixed_file_version",
+        "product_version", "file_description", "original_filename", "company_name", "resources",
+        "vermagic", "modinfo", "class_major", "class_minor",
+    )
+    flat = {key: image.get(key) for key in flat_keys if key in image}
     return {"version": 1, "image": {key: value for key, value in image.items() if key != "segments"},
             "segments": [{key: value for key, value in segment.items() if key != "data"}
                          for segment in image.get("segments") or ()],
@@ -1529,7 +1604,8 @@ def analyze_image(data, *, name="blob", arch="", base=0, entry=None,
                 "functions": len(functions), "symbols": len(image.get("symbols") or []),
                 "strings": len(strings), "relations": len(relations),
                 "segments": len(image.get("segments") or []),
-            }}
+            },
+            **flat}
 
 
 def analyze_path(path, *, arch="", base=0, entry=None, max_bytes=MAX_IMAGE_BYTES,
@@ -1555,6 +1631,16 @@ def analyze_path(path, *, arch="", base=0, entry=None, max_bytes=MAX_IMAGE_BYTES
         raise RuntimeError(f"无法读取原生目标: {exc}") from exc
     result = analyze_image(raw[:cap], name=_safe_text(p, 4096), arch=arch, base=base, entry=entry,
                            max_functions=max_functions, source_truncated=size > cap)
+    if size > cap and result.get("format") == "PE" and result.get("valid"):
+        pe_off = _u(raw, 60, 4, "little")
+        if pe_off is not None and pe_off + 24 < len(raw):
+            try:
+                with p.open("rb") as fh:
+                    extra = pe_metadata(raw[:cap], pe_off + 24, result.get("bits") or 0, fh)
+                result["image"].update(extra)
+                result.update(extra)
+            except OSError:
+                pass
     result["image"]["file_size"] = size
     result["image"]["truncated"] = bool(size > cap or result["image"].get("truncated"))
     if size > cap and "文件超过本地分析窗口" not in result["coverage"]["limitations"]:

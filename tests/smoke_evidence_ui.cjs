@@ -102,4 +102,29 @@ const childPos = treeHtml.indexOf("kernel");
 const childEnd = treeHtml.indexOf("</div>", childPos);
 assert.equal(treeHtml.slice(childPos, childEnd).includes('data-act="extract"'), false,
   "synthetic child must not expose unsupported extraction");
-console.log("EVIDENCE UI SMOKE: PASS");
+async function testResume(detail, accept, expected) {
+  const calls = [];
+  const errors = [];
+  const context = {
+    S: {hw: {}}, hwRenderCross() {},
+    toast(msg, kind) { if (kind === "error") errors.push(msg); },
+    confirm(msg) { calls.push(msg); return accept; },
+    async api(url, opts) {
+      if (!opts.body.allow_changed_inputs) throw {status: 409, payload: {detail}};
+      return {restored: true};
+    },
+  };
+  const src = app.slice(app.indexOf("async function hwResumeSession("), app.indexOf("async function hwLoadExtensions("));
+  await vm.runInNewContext(src + "\nhwResumeSession('case')", context);
+  assert.deepEqual(errors, []);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], expected);
+  assert.equal(Boolean(context.S.hw.pipeline?.restored), accept);
+}
+(async () => {
+  for (const accept of [false, true]) {
+    await testResume({changed_inputs: [], sampled_inputs: ["large.img"]}, accept, /抽样.*large\.img/);
+    await testResume({changed_inputs: ["small.bin"], sampled_inputs: []}, accept, /变化.*small\.bin/);
+  }
+  console.log("EVIDENCE UI SMOKE: PASS");
+})().catch(error => { console.error(error); process.exitCode = 1; });

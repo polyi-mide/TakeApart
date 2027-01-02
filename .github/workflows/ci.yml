@@ -84,9 +84,25 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/smoke_popup_tasks.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_write_side_effect_guard.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_mmio_unknown.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_degraded_join.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_semantic_diff.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_security_ast.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_chip_kb_regression.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/smoke_evidence_audit_chain.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/smoke_error_and_session.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/smoke_golden_loop.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python examples/golden_demo/run_demo.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tests/smoke_evidence_loop_hardening.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

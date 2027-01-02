@@ -218,16 +218,24 @@ def test_cache_and_heap_trim(td):
 
 def test_chunked_firmware_scan(td):
     """固件快速扫描按 8MB 分块读取：跨块边界的签名也能命中，峰值内存不再随窗口线性增长。"""
+    import io
+    import zipfile
     from takeapart import firmware
     p = Path(td) / "chunked.bin"
     pos = firmware._SCAN_CHUNK - 4
+    # Real ZIP local header (name_len>0) so F-22 structural validation accepts it.
+    # A bare PK\\x03\\x04 + zeros is correctly rejected as a non-archive.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("boundary.txt", b"x" * 48)
+    blob = buf.getvalue()
     with open(p, "wb") as f:
-        f.truncate(pos + 64)
+        f.truncate(pos + len(blob))
         f.seek(pos)
-        f.write(b"PK\x03\x04" + b"\x00" * 60)
+        f.write(blob)
     res = firmware.scan_firmware(str(p))
     assert any(h["kind"] == "zip" and h["offset"] == pos for h in res["hits"]), res["hits"]
-    assert res["scanned"] == pos + 64 and not res["truncated"], (res["scanned"], res["truncated"])
+    assert res["scanned"] == pos + len(blob) and not res["truncated"], (res["scanned"], res["truncated"])
     print(f"[4c] chunked firmware scan: boundary hit @ {hex(pos)}, entropy {res['entropy']}")
 
 

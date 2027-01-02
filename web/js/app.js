@@ -4608,10 +4608,15 @@ async function hwResumeSession(sessionId) {
         method: "POST", body: { allow_changed_inputs: false },
       });
     } catch (first) {
-      let detail = null;
-      try { detail = JSON.parse(first.message); } catch (e) { /* keep generic error */ }
-      const changed = detail && (detail.changed_inputs || detail.sampled_inputs);
-      if (!changed || !changed.length || !confirm("会话输入已变化或只有采样身份，仍要显式允许重新分析吗？")) throw first;
+      if (resumeSeq !== S.hw.resumeSeq || first.status !== 409) throw first;
+      const detail = first.payload?.detail;
+      const changed = Array.isArray(detail?.changed_inputs) ? detail.changed_inputs : [];
+      const sampled = Array.isArray(detail?.sampled_inputs) ? detail.sampled_inputs : [];
+      if (!changed.length && !sampled.length) throw first;
+      const reasons = [];
+      if (changed.length) reasons.push("检测到输入变化：" + changed.join("\n"));
+      if (sampled.length) reasons.push("以下输入仅做了抽样校验，无法确认完整内容：" + sampled.join("\n"));
+      if (!confirm(reasons.join("\n") + "\n仍要重新分析吗？")) return;
       report = await api(`/api/pipeline/sessions/${encodeURIComponent(sessionId)}/resume`, {
         method: "POST", body: { allow_changed_inputs: true },
       });
@@ -5737,7 +5742,7 @@ function fwHitActions(h, i, displaySize = Number(h.size) || 0) {
   const tag = h.src === "binwalk" ? `<span class="fwtag" title="binwalk 魔数库命中">BW</span>` : "";
   const validation = fwHitValidation(h);
   const validationTag = `<span class="fwtag fw-validation-${validation.kind}" title="${esc(validation.title)}">${esc(validation.label)}</span>`;
-  const extractButton = h.synthetic ? "" : `<button class="ghost small" data-fw="${i}" data-act="extract">提取</button>`;
+  const extractButton = h.synthetic ? "" : `<button class="ghost small" data-fw="${i}" data-act="extract">${h.kind === "rar" ? "切片" : "提取"}</button>`;
   return `<span class="mono" title="原始偏移">${hx(h.offset)}</span>
       <span title="${esc(h.title || "")}">${tag}${validationTag}${esc(h.label)}</span>
       <span class="dim">${displaySize ? fmtSize(displaySize) : "-"}</span>
@@ -5982,6 +5987,7 @@ async function fwExtract(h, source = S.fwPath) {
       : `已提取 ${fmtSize(r.size)}`;
     const extra = r.note ? `（${r.note}）` : "";
     if (r.truncated) fwSetText(r.note + "\n" + r.path, "提取不完整");
+    else if (r.kind === "rar") fwSetText(r.note + "\n" + r.path, "RAR 原始切片 · 未解包");
     toast(`${r.truncated ? "提取不完整" : what}${extra} → ${r.path}`, r.truncated ? "error" : "ok", 8000);
     if (r.inner_kind === "tar") {
       fwSetText(r.path, "已识别内层 TAR 归档");

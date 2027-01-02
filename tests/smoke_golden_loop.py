@@ -234,6 +234,8 @@ def main():
         gpiob_bsrr = next(r for r in by_p["GPIOB"]["registers"] if r["register"] == "GPIOB->BSRR")
         assert "write" in gpiob_bsrr["access_types"], gpiob_bsrr
         assert any(3 in (fn.get("gpio_bits") or []) for fn in gpiob_bsrr["functions"]), gpiob_bsrr
+        assert any("PB3_DEBUG_EN" in n for n in by_p["GPIOB"].get("board_nets") or []), by_p["GPIOB"]
+        assert any("UART1_TX" in n for n in by_p["USART1"].get("board_nets") or []), by_p["USART1"]
 
         # Verify by_function projection has Reset_Handler accessing both USART1 & GPIOB
         by_f = {f["function_name"]: f for f in pidx["by_function"]}
@@ -285,7 +287,7 @@ def main():
                 "--out-sarif", str(out_sarif),
                 "--out-md", str(out_md),
             ],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
         )
         assert proc.returncode == 0, f"headless pipeline failed: {proc.stderr}\n{proc.stdout}"
         cli_summary = json.loads(proc.stdout)
@@ -313,7 +315,7 @@ def main():
                 "--actor", "openocd-probe",
                 "--note", "observed on live SWD target",
             ],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
         )
         assert proc_ver.returncode == 0, proc_ver.stderr
         loaded_after = evidence_store.load_sqlite_graph(out_db)
@@ -325,7 +327,7 @@ def main():
         # Headless diff between JSON (before verify) and SQLite (after verify)
         proc_diff = subprocess.run(
             [sys.executable, "-B", str(ROOT / "run.py"), "diff", str(out_json), str(out_db)],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
         )
         assert proc_diff.returncode == 0, proc_diff.stderr
         diff_out = json.loads(proc_diff.stdout)
@@ -334,7 +336,7 @@ def main():
         # Headless chipkb manifest command
         proc_kb = subprocess.run(
             [sys.executable, "-B", str(ROOT / "run.py"), "chipkb"],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
         )
         assert proc_kb.returncode == 0, proc_kb.stderr
         kb_info = json.loads(proc_kb.stdout)

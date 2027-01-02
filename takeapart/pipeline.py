@@ -736,6 +736,11 @@ def _collect_native_firmware_cfg(fw_p: Path | None, *, hwmap_data=None, family_h
         "base": load_base,
         "base_source": raw_scan.get("base_source") or "vector_inferred",
         "entry": reset_ea,
+        # Preserve the bounded raw scan for the evidence/index stages.  This
+        # includes low-confidence candidates when the chip is absent from
+        # ChipKB, so a no-DTS/no-SVD image is reported as an explicit degraded
+        # analysis instead of silently disappearing from the join.
+        "raw_mmio_scan": raw_scan,
     }
     if not (load_base <= reset_ea < load_base + len(raw_bin)):
         return meta, [], [], []
@@ -1132,6 +1137,7 @@ def run_full_pipeline(
     rootfs_path: str = "",
     model_paths: list[str] | None = None,
     address_space_override: dict | None = None,
+    user_reg_table_path: str = "",
 ) -> dict:
     """执行四层全链路因果分析：物理硬件 → 设备树/BSP → 固件/二进制 → 端侧模型。"""
     t0 = time.monotonic()
@@ -1225,7 +1231,9 @@ def run_full_pipeline(
         board_corr = svd_dtb.correlate_with_board(hwmap_data, hw_model, hw_dbg) if (hwmap_data and hw_model) else {
             "available": False, "items": [], "summary": {}, "console": None,
         }
-        bpins = svd_dtb.board_pins_for_hwmap(hwmap_data, hw_model) if (hwmap_data and hw_model) else {}
+        # Derive schematic peripheral -> net bindings even when DTS/SVD is absent
+        # so bare-metal IoT boards keep board-net provenance on GPIO/UART joins.
+        bpins = svd_dtb.board_pins_for_hwmap(hwmap_data, hw_model) if hw_model else {}
 
         # ---------------- Layer 3: 静态二进制 Ghidra MMIO 联动（若已打开静态目标） ----------------
         static_meta = getattr(static_engine, "meta", None) if static_engine is not None else None
@@ -1770,12 +1778,59 @@ def run_full_pipeline(
             override=address_space_override,
         ) if (static_meta or address_space_override) else None
         mmio_prof = None
-        if not hwmap_data and (effective_soc or (static_meta or {}).get("proc")):
+        reg_tbl_arg = _safe_text(user_reg_table_path, 4096, strip=True).strip('"')
+        if reg_tbl_arg and os.path.isfile(reg_tbl_arg):
+            from . import chip_kb
+            mmio_prof = chip_kb.load_user_reg_table(reg_tbl_arg)
+        raw_scan = (static_meta or {}).get("raw_mmio_scan") if isinstance(static_meta, dict) else None
+        raw_family_hint = (
+            str(raw_scan.get("family") or "")
+            if isinstance(raw_scan, dict) and raw_scan.get("profile_defined") else ""
+        )
+        if mmio_prof is None and not hwmap_data and (effective_soc or raw_family_hint or (static_meta or {}).get("proc")):
             mmio_prof = mmio_db.profile_for(
-                effective_soc or (static_meta or {}).get("proc") or "",
+                effective_soc or raw_family_hint or (static_meta or {}).get("proc") or "",
                 "",
                 _safe_int_value((static_meta or {}).get("base"), 0, minimum=0) or 0,
             )
+        # Unknown raw Cortex-M / bare-metal images retain bounded literal MMIO
+        # candidates.  First try ChipKB IP-template offset-cluster inference
+        # (explicitly labeled ``ip_template_inferred``); if no template matches,
+        # keep raw low-confidence candidates without fabricating peripheral names.
+        if mmio_prof is None and isinstance(raw_scan, dict) and not raw_scan.get("profile_defined", True):
+            cand_addrs = [
+                hit["mmio"] for hit in (raw_scan.get("hits") or [])[:128]
+                if isinstance(hit, dict) and isinstance(hit.get("mmio"), int)
+            ]
+            mmio_prof = mmio_db.infer_ip_template_profile(
+                cand_addrs,
+                arch=str((static_meta or {}).get("proc") or raw_scan.get("family") or ""),
+            )
+            if mmio_prof is None:
+                raw_rows = []
+                for hit in (raw_scan.get("hits") or [])[:128]:
+                    if not isinstance(hit, dict) or not isinstance(hit.get("mmio"), int):
+                        continue
+                    raw_rows.append({
+                        "addr": hit["mmio"],
+                        "name": hit.get("register") or f"MMIO_0x{hit['mmio']:08x}",
+                        "peripheral": hit.get("peripheral") or "MMIO",
+                        "category": hit.get("category") or "unknown_mmio",
+                        "desc": hit.get("desc") or "raw MMIO candidate",
+                        "read_sensitive": False,
+                        "read_action": "",
+                        "catalog_source": "raw_candidate",
+                    })
+                if raw_rows:
+                    mmio_prof = {
+                        "family": "unknown-cortex-m",
+                        "pack_id": "",
+                        "pack_version": "",
+                        "catalog_source": "raw_candidate",
+                        "reg_details": raw_rows,
+                        "regs": tuple(),
+                        "inferred_only": True,
+                    }
         peripheral_index = mmio_index.build_mmio_index(
             hwmap=hwmap_data,
             mmio_profile=mmio_prof,
@@ -1784,6 +1839,29 @@ def run_full_pipeline(
             cfg_functions=cfg_functions_for_index,
             address_space=address_space,
         )
+        # Step 5 handshake: if Ghidra static engine is active and bounded CFG
+        # emitted pending ``base_unresolved`` functions, escalate ONLY those
+        # functions to Ghidra PCode and merge back into the same index.
+        pending_fn_eas = sorted({
+            int(u["function_ea"]) for u in (peripheral_index.get("unresolved_accesses") or [])
+            if isinstance(u, dict) and u.get("status") == "pending"
+            and u.get("next_provider") == "ghidra_pcode"
+            and isinstance(u.get("function_ea"), int)
+        })[:16]
+        if (pending_fn_eas and static_meta and static_engine is not None
+                and not static_engine.busy() and getattr(static_engine, "alive", lambda: True)()):
+            try:
+                esc_res = static_engine.call("resolve_mmio_pcode", {"func_eas": pending_fn_eas})
+                esc_rows = (esc_res or {}).get("accesses") if isinstance(esc_res, dict) else None
+                if isinstance(esc_rows, list) and esc_rows:
+                    cat = mmio_index.RegisterCatalog(
+                        hwmap=hwmap_data, mmio_profile=mmio_prof, board_pins=bpins,
+                    )
+                    peripheral_index = mmio_index.merge_escalated_accesses(
+                        peripheral_index, esc_rows, catalog=cat, address_space=address_space,
+                    )
+            except Exception:
+                pass
         cfg_coverage = _cfg_coverage(
             static_mmio,
             cfg_anchors,
@@ -1885,6 +1963,14 @@ def run_full_pipeline(
                 "cfg_anchors": cfg_anchors,
                 "cfg_coverage": cfg_coverage,
                 "address_space": address_space,
+                "raw_mmio_scan": ({
+                    "family": _safe_text(raw_scan.get("family"), 80),
+                    "profile_defined": bool(raw_scan.get("profile_defined", True)),
+                    "base": _safe_text(raw_scan.get("base"), 32),
+                    "base_source": _safe_text(raw_scan.get("base_source"), 48),
+                    "candidate_count": len(raw_scan.get("hits") or []),
+                    "inference_note": _safe_text(raw_scan.get("inference_note"), 240),
+                } if isinstance(raw_scan, dict) else None),
                 "peripheral_index": peripheral_index,
                 "container_format": firmware_partitions.get("format") or "",
                 "partitions": [

@@ -26,6 +26,7 @@ import struct
 import sys
 import tempfile
 import time
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -33,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from takeapart import cfg_core, firmware, flashfs, fwcontainers, modelfmt, native_core, svd_dtb, ubi
+from takeapart import cfg_core, firmware, flashfs, fwcontainers, kicad, modelfmt, native_core, svd_dtb, ubi
 
 # Exceptions that are strictly disallowed from escaping a parser on malformed input.
 FORBIDDEN_EXCEPTIONS = (
@@ -142,6 +143,44 @@ def _seed_ubifs() -> bytes:
     return bytes(sb)
 
 
+def _seed_onnx() -> bytes:
+    # Minimal valid ONNX protobuf: ir_version=8, producer="test", graph={name="g"}
+    g_name = b"\x12\x01g"  # field 2 (name) = "g"
+    node = b"\x22\x04Relu"  # field 4 (op_type) = "Relu"
+    graph = b"\x0a" + bytes([len(node)]) + node + g_name
+    return b"\x08\x08\x12\x04test\x3a" + bytes([len(graph)]) + graph
+
+
+def _seed_npz() -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        hdr = b"{'descr': '<f4', 'fortran_order': False, 'shape': (2,), }   \n"
+        npy = b"\x93NUMPY\x01\x00" + struct.pack("<H", len(hdr)) + hdr + b"\x00" * 8
+        zf.writestr("w.npy", npy)
+    return buf.getvalue()
+
+
+def _seed_tflite() -> bytes:
+    # Minimal TFL3 FlatBuffer header so the FlatBuffer parser executes past magic check.
+    return struct.pack("<I4sIIII", 16, b"TFL3", 0, 0, 8, 0) + b"\x00" * 32
+
+
+def _seed_dts() -> bytes:
+    return (
+        b'/dts-v1/;\n/ { model = "fuzz-board"; soc {\n'
+        b'  uart0: serial@40013800 { compatible = "st,stm32-usart"; reg = <0x40013800 0x400>; status = "okay"; };\n'
+        b'}; };\n'
+    )
+
+
+def _seed_kicad() -> bytes:
+    return (
+        b'(kicad_sch (version 20231120) (generator "fuzz")\n'
+        b'  (wire (pts (xy 10 10) (xy 20 10)))\n'
+        b'  (label "UART1_TX" (at 15 10 0))\n)\n'
+    )
+
+
 def mutate_structured(seed: bytes, rng: random.Random) -> bytes:
     """Apply format-aware header/length/count/offset mutations to a binary seed."""
     if not seed:
@@ -234,6 +273,26 @@ def _run_target(name: str, data: bytes, tmpdir: Path):
         fp = tmpdir / "fuzz.bin"
         fp.write_bytes(data)
         firmware.scan_firmware(str(fp))
+    elif name == "onnx":
+        fp = tmpdir / "fuzz.onnx"
+        fp.write_bytes(data)
+        modelfmt.analyze(str(fp))
+    elif name == "npz":
+        fp = tmpdir / "fuzz.npz"
+        fp.write_bytes(data)
+        modelfmt.analyze(str(fp))
+    elif name == "tflite":
+        fp = tmpdir / "fuzz.tflite"
+        fp.write_bytes(data)
+        modelfmt.analyze(str(fp))
+    elif name == "dts":
+        fp = tmpdir / "fuzz.dts"
+        fp.write_bytes(data)
+        svd_dtb.load_hw_map(str(fp))
+    elif name == "kicad":
+        fp = tmpdir / "fuzz.kicad_sch"
+        fp.write_bytes(data)
+        kicad.parse(data, fp)
 
 
 SEEDS = {
@@ -241,9 +300,14 @@ SEEDS = {
     "sparse": _seed_sparse(),
     "fdt": _seed_fdt(),
     "svd": _seed_svd(),
+    "dts": _seed_dts(),
+    "kicad": _seed_kicad(),
     "pickle": _seed_pickle(),
     "gguf": _seed_gguf(),
     "safetensors": _seed_safetensors(),
+    "onnx": _seed_onnx(),
+    "npz": _seed_npz(),
+    "tflite": _seed_tflite(),
     "elf": _seed_elf64(),
     "macho": _seed_fat_macho(),
     "cfg": b"\x48\x89\xe5\x00\xbf\x70\x47\x13\x00\x00\x00\xc3" * 8,
@@ -318,9 +382,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--iters", type=int, default=35, help="Mutations per parser target")
     ap.add_argument("--seed", type=int, default=20270101, help="PRNG seed for reproducibility")
     ap.add_argument("--save-crashes", default="", help="Optional directory to archive crashing inputs")
+    ap.add_argument("--coverage", action="store_true", help="Report parser coverage via coverage.py when available")
     args = ap.parse_args(argv)
 
+    cov = None
+    if args.coverage:
+        try:
+            import coverage as _cov  # type: ignore
+            cov = _cov.Coverage(source=["takeapart"], branch=True)
+            cov.start()
+        except ImportError:
+            cov = None
+
     res = run_fuzz(iterations_per_target=args.iters, seed=args.seed, save_crashes=args.save_crashes)
+    if cov is not None:
+        cov.stop()
+        print("--- PARSER FUZZ COVERAGE ---")
+        cov.report(include=[
+            "*firmware.py", "*fwcontainers.py", "*flashfs.py", "*ubi.py",
+            "*modelfmt.py", "*svd_dtb.py", "*native_core.py", "*cfg_core.py", "*kicad.py",
+        ])
     print(f"FUZZ PARSERS: targets={res['targets']} runs={res['total_runs']} "
           f"crashes={len(res['crashes'])} slow={len(res['slow_cases'])} elapsed={res['elapsed_s']}s")
     if res["crashes"]:

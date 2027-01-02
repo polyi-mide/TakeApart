@@ -213,7 +213,17 @@ function Ensure-Python {
     $site = Join-Path $pyDir "Lib\site-packages"
     New-Item -ItemType Directory -Force -Path $site | Out-Null
 
-    $probe = "import fastapi, uvicorn, capstone, pydantic, webview, clr_loader, pythonnet; from pypdf import PdfReader, __version__; assert __version__ == '7.2.0'"
+    $req = Join-Path $Root "requirements.txt"
+    $pypdfPinned = ""
+    if (Test-Path -LiteralPath $req) {
+        $m = Select-String -LiteralPath $req -Pattern '^\s*pypdf==([^\s#]+)' | Select-Object -First 1
+        if ($m) { $pypdfPinned = $m.Matches[0].Groups[1].Value.Trim() }
+    }
+    if ($pypdfPinned) {
+        $probe = "import fastapi, uvicorn, capstone, pydantic, webview, clr_loader, pythonnet; from pypdf import PdfReader, __version__; assert __version__ == '$pypdfPinned'"
+    } else {
+        $probe = "import fastapi, uvicorn, capstone, pydantic, webview, clr_loader, pythonnet; from pypdf import PdfReader"
+    }
     $ready = ((Run-Native $py @("-c", $probe) -Quiet) -eq 0)
     if ($ready -and -not $Force) {
         Say "Python 依赖已就绪"

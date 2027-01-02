@@ -203,6 +203,7 @@ class Worker:
         self.lang_id = ""
         self.requested_proc = ""
         self.format = ""
+        self.pe_info = {}
         self.entry_hint = 0
         self.seq = 0
         self._decomp = None
@@ -373,7 +374,7 @@ class Worker:
     def _is_raw(path):
         try:
             with open(path, "rb") as f:
-                head = f.read(4)
+                head = f.read(16)
         except OSError:
             return True
         if head[:4] == b"\x7fELF":
@@ -389,7 +390,10 @@ class Worker:
             b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
             b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
         ):
+            from takeapart.binary_metadata import java_header
             from takeapart.native_core import select_macho_fat_slice
+            if java_header(head):
+                return False
             try:
                 if select_macho_fat_slice(path) is not None:
                     return False
@@ -632,6 +636,23 @@ class Worker:
 
         self.open_path = path
         self.source_path = src
+        self.pe_info = {}
+        if (header[:2] == b"MZ" or header[:4] == b"\x7fELF") and not kernel:
+            from takeapart.native_core import native_header_path
+            try:
+                hdr = native_header_path(src)
+                if hdr.get("format") == "PE" and hdr.get("valid"):
+                    self.pe_info = {key: hdr[key] for key in (
+                        "subsystem", "subsystem_name", "file_version", "fixed_file_version",
+                        "product_version", "file_description", "original_filename", "company_name",
+                        "resources",
+                    ) if key in hdr}
+                elif hdr.get("format") == "ELF" and hdr.get("valid"):
+                    self.pe_info = {key: hdr[key] for key in (
+                        "elf_type", "linking", "interpreter",
+                    ) if key in hdr}
+            except OSError:
+                pass  # The original may have been moved during analysis.
         self.slice_offset = int(fat_slice["offset"]) if fat_slice is not None else 0
         self.slice_size = int(fat_slice["size"]) if fat_slice is not None else 0
         self.universal_slice = fat_slice
@@ -738,6 +759,7 @@ class Worker:
             "text_end": 0,
             "func_count": 0,
             "func_truncated": False,
+            **self.pe_info,
         }
         try:
             meta["bits"] = int(program.getDefaultPointerSize()) * 8
@@ -797,6 +819,7 @@ class Worker:
         self._close_program()
         self.open_path = None
         self.source_path = None
+        self.pe_info = {}
         return {"closed": True}
 
     def cmd_save(self, args):
@@ -2453,6 +2476,117 @@ class Worker:
             result.update(confidence="low", note="未确认芯片型号，仅查询 Cortex-M 通用系统寄存器候选引用，请加载匹配的 SVD 核实")
         return result
 
+    def cmd_resolve_mmio_pcode(self, args):
+        """Per-function Ghidra SSA PCode escalation for MMIO addresses unresolved by bounded CFG."""
+        self._require()
+        program = self.program
+        fm = program.getFunctionManager()
+        raw_eas = args.get("func_eas") or []
+        if not isinstance(raw_eas, (list, tuple)):
+            return {"supported": False, "accesses": [], "error": "func_eas 必须是地址列表"}
+        eas = []
+        for item in raw_eas[:16]:
+            try:
+                ea = int(item, 0) if isinstance(item, str) else int(item)
+            except (TypeError, ValueError):
+                continue
+            if ea >= 0 and ea not in eas:
+                eas.append(ea)
+        if not eas:
+            return {"supported": True, "accesses": [], "escalated_functions": 0}
+
+        decomp = self._decompiler()
+        if decomp is None:
+            return {"supported": False, "accesses": [], "error": "Ghidra 反编译器不可用"}
+
+        from ghidra.util.task import TaskMonitor
+        from ghidra.program.model.pcode import PcodeOp
+
+        def _eval_varnode(vn, depth=0):
+            if vn is None or depth > 4:
+                return None
+            if vn.isConstant():
+                return int(vn.getOffset())
+            if vn.isAddress() and not vn.isRegister():
+                return int(vn.getAddress().getOffset())
+            def_op = vn.getDef()
+            if def_op is None:
+                return None
+            opc = def_op.getOpcode()
+            if opc in (PcodeOp.COPY, PcodeOp.CAST, PcodeOp.INT_ZEXT, PcodeOp.INT_SEXT, PcodeOp.SUBPIECE):
+                return _eval_varnode(def_op.getInput(0), depth + 1)
+            if opc in (PcodeOp.INT_ADD, PcodeOp.PTRSUB):
+                a = _eval_varnode(def_op.getInput(0), depth + 1)
+                b = _eval_varnode(def_op.getInput(1), depth + 1)
+                if a is not None and b is not None:
+                    return (a + b) & 0xFFFFFFFFFFFFFFFF
+            if opc == PcodeOp.INT_SUB:
+                a = _eval_varnode(def_op.getInput(0), depth + 1)
+                b = _eval_varnode(def_op.getInput(1), depth + 1)
+                if a is not None and b is not None:
+                    return (a - b) & 0xFFFFFFFFFFFFFFFF
+            if opc == PcodeOp.PTRADD and def_op.getNumInputs() >= 3:
+                base_v = _eval_varnode(def_op.getInput(0), depth + 1)
+                idx_v = _eval_varnode(def_op.getInput(1), depth + 1)
+                sz_v = _eval_varnode(def_op.getInput(2), depth + 1)
+                if base_v is not None and idx_v is not None and sz_v is not None:
+                    return (base_v + idx_v * sz_v) & 0xFFFFFFFFFFFFFFFF
+            return None
+
+        accesses = []
+        seen = set()
+        escalated = 0
+        for ea in eas:
+            fn = fm.getFunctionContaining(self._addr(ea))
+            if fn is None:
+                continue
+            escalated += 1
+            fn_ea = int(fn.getEntryPoint().getOffset())
+            fn_name = str(fn.getName() or f"FUN_{fn_ea:x}")[:160]
+            try:
+                res = decomp.decompileFunction(fn, 10, TaskMonitor.DUMMY)
+                if res is None or not res.decompileCompleted():
+                    continue
+                hf = res.getHighFunction()
+                if hf is None:
+                    continue
+                it = hf.getPcodeOps()
+                steps = 0
+                while it.hasNext() and steps < 8000 and len(accesses) < 256:
+                    op = it.next()
+                    steps += 1
+                    opc = op.getOpcode()
+                    if opc not in (PcodeOp.LOAD, PcodeOp.STORE):
+                        continue
+                    if op.getNumInputs() < 2:
+                        continue
+                    target = _eval_varnode(op.getInput(1))
+                    if target is None:
+                        continue
+                    atype = "write" if opc == PcodeOp.STORE else "read"
+                    wval = _eval_varnode(op.getInput(2)) if (opc == PcodeOp.STORE and op.getNumInputs() >= 3) else None
+                    seq = op.getSeqnum()
+                    insn_ea = int(seq.getTarget().getOffset()) if seq and seq.getTarget() else fn_ea
+                    key = (fn_ea, insn_ea, target, atype)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    accesses.append({
+                        "function_ea": fn_ea,
+                        "function_name": fn_name,
+                        "insn_ea": insn_ea,
+                        "mmio_addr": target,
+                        "access_type": atype,
+                        "written_value": wval,
+                    })
+            except Exception:
+                continue
+        return {
+            "supported": True,
+            "escalated_functions": escalated,
+            "accesses": accesses,
+        }
+
     def cmd_quit(self, args):
         self._close_program(save=False)
         return {"bye": True}
@@ -2550,6 +2684,7 @@ def main():
         "func_rel": worker.cmd_func_rel,
         "patch": worker.cmd_patch,
         "mmio": worker.cmd_mmio,
+        "resolve_mmio_pcode": worker.cmd_resolve_mmio_pcode,
         "apply_hwmap": worker.cmd_apply_hwmap,
         "quit": worker.cmd_quit,
     })
