@@ -94,7 +94,15 @@ class Policy:
 
 def main():
     import argparse
+    import sys
     from .firmware import extract_firmware, purge_firmware_outputs
+
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None:
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError, ValueError):
+                pass
 
     cli = argparse.ArgumentParser(description="本地只读提取 fscrypt v2 UBIFS；明文默认在命令结束时清理")
     cli.add_argument("image", type=Path, help="裸 UBIFS 镜像")

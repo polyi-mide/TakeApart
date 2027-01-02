@@ -140,6 +140,28 @@ def _identity_token(value):
     return text[:180] if re.fullmatch(r"[a-z0-9_.:-]{8,180}", text) else ""
 
 
+def _semantic_key(layer: str, label: str, extra: dict | None = None) -> str:
+    """Compute an address- and file-hash-independent semantic alignment key for cross-version diff."""
+    lay = _safe_text(layer, 64).strip().lower() or "evidence"
+    ex = extra if isinstance(extra, dict) else {}
+    periph = _safe_text(ex.get("peripheral"), 80).strip().upper()
+    reg = _safe_text(ex.get("register"), 120).strip().upper()
+    if reg:
+        return f"{lay}::reg::{reg}"
+    if periph and lay in ("hwmap", "hardware", "firmware"):
+        net = _safe_text(ex.get("net"), 120).strip().upper()
+        if net:
+            return f"{lay}::pin::{periph}::{net}"
+        return f"{lay}::periph::{periph}"
+    # Strip raw hex addresses, offsets, and versioned file stems so a 2-byte NOP shift
+    # does not trigger 100% false-positive node churn.
+    norm_lbl = _safe_text(label, 240).strip().lower()
+    norm_lbl = re.sub(r"@\s*0x[0-9a-f]+", "@<addr>", norm_lbl)
+    norm_lbl = re.sub(r"\b0x[0-9a-f]+\b", "<addr>", norm_lbl)
+    norm_lbl = re.sub(r"\s+", " ", norm_lbl).strip()
+    return f"{lay}::lbl::{norm_lbl[:180]}"
+
+
 def _node_id(layer: str, path: str, label: str, source_identity="") -> str:
     identity = _identity_token(source_identity)
     source_key = f"identity:{identity}" if identity else f"path:{_norm_path(path)}"
@@ -275,6 +297,7 @@ def build(report: dict) -> dict:
             } else "unverified"
             nodes[eid] = {
                 "evidence_id": eid,
+                "semantic_key": _semantic_key(layer, label, extra_map),
                 "layer": layer,
                 "source_path": path,
                 "source_name": os.path.basename(path.replace("\\", "/")) if path else "",
@@ -303,7 +326,7 @@ def build(report: dict) -> dict:
                     "next_scan_offset", "next_scan_size", "verification_status",
                     "confidence_capped", "confidence_cap_reason",
                     "read_sensitive", "read_action", "access_type",
-                    "insn_ea", "svd_defined", "unknown_reason",
+                    "insn_ea", "svd_defined", "catalog_source", "unknown_reason",
                     "verified_by", "verified_at", "verification_note",
                 ):
                     if key not in extra or extra[key] in (None, ""):
@@ -1079,6 +1102,40 @@ def diff(left, right, *, max_items=256):
         "edges_added": len(result["edges"]["added"]),
         "edges_removed": len(result["edges"]["removed"]),
         "edges_changed": len(result["edges"]["changed"]),
+    }
+
+    # Semantic (address- and file-hash-independent) diff so relinking / NOP shifts
+    # do not drown genuine peripheral / hardware / security changes in noise.
+    def _row_sem(row):
+        sk = _safe_text(row.get("semantic_key"), 240)
+        if sk:
+            return sk
+        return _semantic_key(row.get("layer") or "", row.get("label") or "", row)
+
+    l_sem = _index_diff_rows(left_graph, "nodes", _row_sem, MAX_NODES)
+    r_sem = _index_diff_rows(right_graph, "nodes", _row_sem, MAX_NODES)
+    sem_fields = ("layer", "peripheral", "register", "access_type", "read_sensitive",
+                  "verification_status", "provenance", "catalog_source")
+    sem_added = [_diff_record(r_sem[k], ("semantic_key",) + sem_fields) for k in sorted(set(r_sem) - set(l_sem))[:cap]]
+    sem_removed = [_diff_record(l_sem[k], ("semantic_key",) + sem_fields) for k in sorted(set(l_sem) - set(r_sem))[:cap]]
+    sem_changed = []
+    for k in sorted(set(l_sem) & set(r_sem)):
+        b_rec, a_rec, chg = compare_rows(l_sem[k], r_sem[k], sem_fields)
+        if chg and len(sem_changed) < cap:
+            sem_changed.append({"semantic_key": k, "fields": chg, "before": b_rec, "after": a_rec})
+    result["semantic_diff"] = {
+        "nodes": {"added": sem_added, "removed": sem_removed, "changed": sem_changed},
+        "summary": {
+            "nodes_added": len(sem_added),
+            "nodes_removed": len(sem_removed),
+            "nodes_changed": len(sem_changed),
+            "peripheral_nodes_changed": sum(
+                1 for x in sem_added + sem_removed if x.get("peripheral") or x.get("register")
+            ) + sum(
+                1 for x in sem_changed
+                if (x.get("before") or {}).get("peripheral") or (x.get("before") or {}).get("register")
+            ),
+        },
     }
     return result
 

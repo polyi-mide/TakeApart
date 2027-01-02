@@ -338,7 +338,7 @@ class DebuggerTests(unittest.TestCase):
             target = Path(folder)/"board.elf"
             target.write_bytes(arm_elf(0x08000100))
             peer = subprocess.Popen([sys.executable, str(ROOT/"tests/smoke_probe.py"), "--serve", str(port)],
-                                    stdout=subprocess.PIPE, text=True)
+                                    stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
             try:
                 self.assertEqual(peer.stdout.readline().strip(), "listening")
                 session.start(str(ROOT/"vendor/gdb/multiarch/gdb-multiarch.exe"))

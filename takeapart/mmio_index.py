@@ -24,8 +24,35 @@ from .safe_text import safe_text, safe_int, safe_float
 
 SCHEMA_VERSION = "1.0"
 MAX_ACCESSES = 1024
+MAX_UNRESOLVED = 256
 MAX_PROP_ITERS = 8
 MAX_REG_VALS = 4
+
+# Stack/frame/zero registers excluded from ``base_unresolved`` escalation noise.
+_STACK_OR_ZERO_REGS = frozenset({
+    "sp", "fp", "lr", "pc", "rsp", "rbp", "esp", "ebp", "rip",
+    "x29", "x30", "x31", "w29", "w30", "xzr", "wzr",
+    "zero", "x0_zero", "s0", "ra", "tp",
+})
+_PARAM_REGS = frozenset({
+    "r0", "r1", "r2", "r3",
+    "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+    "w0", "w1", "w2", "w3",
+    "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
+    "rdi", "rsi", "rdx", "rcx", "r8", "r9", "edi", "esi", "edx", "ecx",
+})
+_GOT_REGS = frozenset({"gp", "r9", "sb", "ebx", "rbx", "r12"})
+
+
+def _is_plausible_mmio_addr(addr: int) -> bool:
+    if not isinstance(addr, int) or addr < 0:
+        return False
+    return (
+        0x40000000 <= addr < 0x70000000
+        or 0xE0000000 <= addr < 0xE0100000
+        or 0xF0000000 <= addr <= 0xFFFFFFFF
+        or 0x10000000 <= addr < 0x18000000
+    )
 
 # Confidence caps enforced by address-space verification status.
 CAP_CONFIRMED_RUNTIME = 1.0
@@ -175,6 +202,7 @@ class RegisterCatalog:
                     "category": cat,
                     "desc": safe_text(r.get("desc"), 200, strip=True),
                     "svd_defined": is_svd,
+                    "catalog_source": "vendor_svd" if is_svd else "dts_template",
                     "read_sensitive": rsens,
                     "read_action": ract,
                     "read_side_effect": rse,
@@ -182,6 +210,9 @@ class RegisterCatalog:
                 }
 
     def _load_profile(self, prof: dict):
+        prof_source = safe_text(prof.get("catalog_source"), 48, strip=True)
+        if not prof_source:
+            prof_source = "raw_candidate" if prof.get("inferred_only") else "chip_kb_profile"
         reg_rows = prof.get("reg_details")
         if not reg_rows:
             reg_rows = [
@@ -241,6 +272,7 @@ class RegisterCatalog:
                     "category": cat,
                     "desc": safe_text(r.get("desc"), 200, strip=True),
                     "svd_defined": False,
+                    "catalog_source": safe_text(r.get("catalog_source"), 48, strip=True) or prof_source,
                     "read_sensitive": rsens,
                     "read_action": ract,
                     "read_side_effect": rse,
@@ -270,6 +302,7 @@ class RegisterCatalog:
                     "category": p["category"],
                     "desc": "",
                     "svd_defined": False,
+                    "catalog_source": "vendor_svd" if p.get("svd_defined") else "dts_template",
                     "read_sensitive": False,
                     "read_action": "",
                     "read_side_effect": "",
@@ -484,13 +517,31 @@ def _step_insn_env(insn: dict, env: dict[str, set[int]], *, raw_bytes: bytes, ra
                 "written_value": written_val,
             })
         elif base_reg:
-            for bval in sorted(_get_vals(base_reg)):
-                taddr = (bval + disp) & 0xFFFFFFFFFFFFFFFF
+            bvals = sorted(_get_vals(base_reg))
+            if bvals:
+                for bval in bvals:
+                    taddr = (bval + disp) & 0xFFFFFFFFFFFFFFFF
+                    mem_ops.append({
+                        "target_addr": taddr,
+                        "access_type": "write" if is_store else "read",
+                        "base_register": base_reg,
+                        "disp": disp,
+                        "written_value": written_val,
+                    })
+            elif base_reg not in _STACK_OR_ZERO_REGS:
+                reason = (
+                    "param_base" if base_reg in _PARAM_REGS else (
+                        "got_indirect" if base_reg in _GOT_REGS else "base_unresolved"
+                    )
+                )
+                expr = f"[{base_reg} + 0x{disp:x}]" if disp >= 0 else f"[{base_reg} - 0x{-disp:x}]"
                 mem_ops.append({
-                    "target_addr": taddr,
+                    "unresolved": True,
                     "access_type": "write" if is_store else "read",
                     "base_register": base_reg,
                     "disp": disp,
+                    "expression": expr,
+                    "reason": reason,
                     "written_value": written_val,
                 })
 
@@ -522,6 +573,20 @@ def _step_insn_env(insn: dict, env: dict[str, set[int]], *, raw_bytes: bytes, ra
             _set_vals(reg, {((hi & 0xFFFF) << 16) | (pv & 0xFFFF) for pv in prev})
             return mem_ops
 
+    if mn in {"movk"} and len(ops) >= 2:
+        reg = ops[0].strip().lower()
+        imm = _parse_int_tok(ops[1])
+        shift = 0
+        if len(ops) >= 3:
+            m_sh = re.search(r"lsl\s+#?(\d+)", ops[2], re.IGNORECASE)
+            if m_sh:
+                shift = int(m_sh.group(1))
+        prev = _get_vals(reg)
+        if imm is not None and prev and shift in (0, 16, 32, 48):
+            mask = ~(0xFFFF << shift) & 0xFFFFFFFFFFFFFFFF
+            _set_vals(reg, {(pv & mask) | ((imm & 0xFFFF) << shift) for pv in prev})
+            return mem_ops
+
     if mn in {"movw", "movw.w", "mov", "movs", "movz", "li", "lui", "adrp", "adr"} and len(ops) >= 2:
         dst = ops[0].strip().lower()
         imm = _parse_int_tok(ops[1])
@@ -529,7 +594,16 @@ def _step_insn_env(insn: dict, env: dict[str, set[int]], *, raw_bytes: bytes, ra
             if mn == "lui" and is_riscv and imm < 0x100000:
                 imm = (imm << 12) & 0xFFFFFFFF
             elif mn == "adrp" and is_arm64:
-                imm = imm & ~0xFFF
+                # Capstone formats resolved ADRP target as an absolute page address
+                # when base is set, or as a small page-aligned relative delta when
+                # base is 0; synthesize against the instruction's PC page if relative.
+                if (imm & 0xFFF) == 0 and imm >= 0x1000:
+                    imm = imm & ~0xFFF
+                else:
+                    imm = ((addr & ~0xFFF) + (imm << 12)) & 0xFFFFFFFFFFFFFFFF
+            elif mn == "adr" and is_arm64:
+                if abs(imm) < 0x100000 and addr >= 0x100000:
+                    imm = (addr + imm) & 0xFFFFFFFFFFFFFFFF
             _set_vals(dst, {imm})
             return mem_ops
         src_r = ops[1].strip().lower()
@@ -547,12 +621,13 @@ def _step_insn_env(insn: dict, env: dict[str, set[int]], *, raw_bytes: bytes, ra
         dst = ops[0].strip().lower() if ops else ""
         if len(ops) == 3:
             src_r = ops[1].strip().lower()
-            imm = _parse_int_tok(ops[2])
+            rhs_tok = ops[2].strip()
         elif len(ops) == 2:
             src_r = dst
-            imm = _parse_int_tok(ops[1])
+            rhs_tok = ops[1].strip()
         else:
-            src_r, imm = "", None
+            src_r, rhs_tok = "", ""
+        imm = _parse_int_tok(rhs_tok)
         if _RE_REG.match(dst) and _RE_REG.match(src_r) and imm is not None:
             svals = _get_vals(src_r)
             if svals:
@@ -562,6 +637,22 @@ def _step_insn_env(insn: dict, env: dict[str, set[int]], *, raw_bytes: bytes, ra
                     _set_vals(dst, {(v | imm) & 0xFFFFFFFFFFFFFFFF for v in svals})
                 else:
                     _set_vals(dst, {(v + imm) & 0xFFFFFFFFFFFFFFFF for v in svals})
+                return mem_ops
+        elif _RE_REG.match(dst) and _RE_REG.match(src_r) and _RE_REG.match(rhs_tok):
+            # Support known-constant reg + reg / reg - reg / reg | reg (e.g. ``adds r0, r0, r1``).
+            svals = _get_vals(src_r)
+            rvals = _get_vals(rhs_tok.lower())
+            if svals and rvals:
+                combined = set()
+                for v1 in svals:
+                    for v2 in rvals:
+                        if is_sub:
+                            combined.add((v1 - v2) & 0xFFFFFFFFFFFFFFFF)
+                        elif is_or:
+                            combined.add((v1 | v2) & 0xFFFFFFFFFFFFFFFF)
+                        else:
+                            combined.add((v1 + v2) & 0xFFFFFFFFFFFFFFFF)
+                _set_vals(dst, combined)
                 return mem_ops
 
     if mn in {"lsl", "lsls", "slli", "shl"} and len(ops) >= 2:
@@ -593,6 +684,7 @@ def analyze_cfg_mmio_accesses(
     raw_base: int | None = None,
     address_space: dict | None = None,
     endian: str = "little",
+    unresolved_out: list[dict] | None = None,
 ) -> list[dict]:
     """Recover normalized peripheral/register accesses from one ``cfg_core`` graph."""
     if not isinstance(cfg_graph, dict) or not cfg_graph.get("decoder_available"):
@@ -648,9 +740,13 @@ def analyze_cfg_mmio_accesses(
         if not changed:
             break
 
-    # Final pass: collect normalized MMIO register accesses with instruction addresses.
+    # Final pass: collect normalized MMIO register accesses AND explicit unresolved
+    # base/catalog candidates so nothing is silently dropped on optimized/bare-metal code.
     hits: list[dict] = []
     seen: set[tuple[int, int, str]] = set()
+    seen_unresolved: set[tuple[int, str, str]] = set()
+    fn_disp = safe_text(function_name, 160, strip=True) or "subroutine"
+    fn_hex = f"0x{fn_ea:x}" if fn_ea is not None else ""
     for blk in blocks:
         bid = blk.get("evidence_id")
         env = {k: set(v) for k, v in in_env.get(bid, {}).items()}
@@ -661,27 +757,85 @@ def analyze_cfg_mmio_accesses(
             insn_ea = safe_int(insn.get("address"), 0, minimum=0) or 0
             events = _step_insn_env(insn, env, raw_bytes=raw_bytes, raw_base=rbase, arch=arch, endian=endian)
             for ev in events:
+                if ev.get("unresolved"):
+                    if unresolved_out is not None and len(unresolved_out) < MAX_UNRESOLVED:
+                        ukey = (insn_ea, str(ev.get("base_register") or ""), str(ev.get("reason") or ""))
+                        if ukey not in seen_unresolved:
+                            seen_unresolved.add(ukey)
+                            unresolved_out.append({
+                                "function_name": fn_disp,
+                                "function_ea": fn_ea,
+                                "function_ea_hex": fn_hex,
+                                "insn_ea": insn_ea,
+                                "insn_ea_hex": f"0x{insn_ea:x}",
+                                "insn_text": safe_text(insn.get("text"), 160, strip=True),
+                                "access_type": ev.get("access_type") or "read",
+                                "base_register": ev.get("base_register") or "",
+                                "disp": int(ev.get("disp") or 0),
+                                "expression": ev.get("expression") or "",
+                                "candidate_mmio": "",
+                                "reason": ev.get("reason") or "base_unresolved",
+                                "decoder": "bounded_cfg",
+                                "next_provider": "ghidra_pcode",
+                                "status": "pending",
+                                "provenance": "unknown",
+                            })
+                    continue
                 taddr = ev["target_addr"]
                 resolved = catalog.resolve(taddr)
                 if not resolved:
+                    if (unresolved_out is not None and len(unresolved_out) < MAX_UNRESOLVED
+                            and ev.get("access_type") in ("read", "write")
+                            and _is_plausible_mmio_addr(taddr)):
+                        ukey = (insn_ea, f"0x{taddr:08x}", "catalog_unmapped")
+                        if ukey not in seen_unresolved:
+                            seen_unresolved.add(ukey)
+                            unresolved_out.append({
+                                "function_name": fn_disp,
+                                "function_ea": fn_ea,
+                                "function_ea_hex": fn_hex,
+                                "insn_ea": insn_ea,
+                                "insn_ea_hex": f"0x{insn_ea:x}",
+                                "insn_text": safe_text(insn.get("text"), 160, strip=True),
+                                "access_type": ev.get("access_type") or "read",
+                                "base_register": ev.get("base_register") or "",
+                                "disp": int(ev.get("disp") or 0),
+                                "expression": f"0x{taddr:08x}",
+                                "candidate_mmio": f"0x{taddr:08x}",
+                                "reason": "catalog_unmapped",
+                                "decoder": "bounded_cfg",
+                                "next_provider": "chip_kb_or_user_reg_table",
+                                "status": "pending",
+                                "provenance": "inferred",
+                            })
                     continue
                 atype = ev["access_type"]
                 key = (insn_ea, taddr, atype)
                 if key in seen:
                     continue
                 seen.add(key)
-                raw_conf = 0.86 if (resolved["svd_defined"] and atype in ("read", "write")) else (
-                    0.76 if atype in ("read", "write") else 0.62
+                cat_src = safe_text(resolved.get("catalog_source"), 48, strip=True) or (
+                    "vendor_svd" if resolved["svd_defined"] else "chip_kb_profile"
                 )
+                if cat_src == "raw_candidate":
+                    raw_conf = 0.36
+                elif cat_src == "ip_template_inferred":
+                    raw_conf = 0.54
+                elif resolved["svd_defined"] and atype in ("read", "write"):
+                    raw_conf = 0.86
+                elif cat_src == "user_reg_table" and atype in ("read", "write"):
+                    raw_conf = 0.80
+                else:
+                    raw_conf = 0.76 if atype in ("read", "write") else 0.62
                 eff_conf, capped, cap_reason, as_status = cap_confidence(raw_conf, address_space)
                 gpio_bits = _decode_gpio_bits(resolved["field_name"], ev.get("written_value"), resolved["peripheral"])
                 ver_status = "unverified"
                 if as_status == "refuted":
                     ver_status = "refuted"
                 hits.append({
-                    "function_name": safe_text(function_name, 160, strip=True) or "subroutine",
+                    "function_name": fn_disp,
                     "function_ea": fn_ea,
-                    "function_ea_hex": f"0x{fn_ea:x}" if fn_ea is not None else "",
+                    "function_ea_hex": fn_hex,
                     "insn_ea": insn_ea,
                     "insn_ea_hex": f"0x{insn_ea:x}",
                     "insn_text": safe_text(insn.get("text"), 160, strip=True),
@@ -700,6 +854,7 @@ def analyze_cfg_mmio_accesses(
                     "gpio_bits": gpio_bits,
                     "category": resolved["category"],
                     "svd_defined": bool(resolved["svd_defined"]),
+                    "catalog_source": cat_src,
                     "read_sensitive": bool(resolved["read_sensitive"]),
                     "read_action": resolved["read_action"],
                     "read_side_effect": resolved["read_side_effect"],
@@ -718,131 +873,9 @@ def analyze_cfg_mmio_accesses(
     return hits
 
 
-def build_mmio_index(
-    *,
-    hwmap: dict | None = None,
-    mmio_profile: dict | None = None,
-    board_pins: dict | None = None,
-    static_mmio: dict | None = None,
-    cfg_functions: list[dict] | None = None,
-    address_space: dict | None = None,
-) -> dict:
-    """Build the bidirectional Function <-> Peripheral/Register access fingerprint index."""
-    catalog = RegisterCatalog(hwmap=hwmap, mmio_profile=mmio_profile, board_pins=board_pins)
-    cap, cap_reason, as_status = address_space_confidence_cap(address_space)
-    accesses: list[dict] = []
-    truncated = False
-    sources_used: set[str] = set()
-
-    # 1. Native CFG + reaching-definition normalized base+offset accesses.
-    for fn_item in (cfg_functions or ()):
-        if not isinstance(fn_item, dict):
-            continue
-        graph = fn_item.get("graph")
-        if not isinstance(graph, dict):
-            continue
-        fn_hits = analyze_cfg_mmio_accesses(
-            graph,
-            catalog=catalog,
-            function_name=fn_item.get("function_name") or "subroutine",
-            function_ea=fn_item.get("function_ea"),
-            raw_bytes=fn_item.get("raw_bytes") or b"",
-            raw_base=fn_item.get("raw_base"),
-            address_space=address_space,
-            endian=fn_item.get("endian") or "little",
-        )
-        for h in fn_hits:
-            if len(accesses) >= MAX_ACCESSES:
-                truncated = True
-                break
-            accesses.append(h)
-            sources_used.add("cfg_reaching_def")
-
-    # 2. Merge Ghidra / static_mmio provider xrefs (avoiding duplicate (fn_ea, mmio_addr, access_type)).
-    existing_keys = {
-        (a.get("function_ea"), a.get("mmio_addr"))
-        for a in accesses if a.get("access_type") in ("read", "write")
-    }
-    if isinstance(static_mmio, dict):
-        for item in (static_mmio.get("items") or ()):
-            if not isinstance(item, dict):
-                continue
-            mmio_addr = safe_int(item.get("mmio"), None, minimum=0)
-            if mmio_addr is None:
-                hex_str = safe_text(item.get("mmio_hex"), 64, strip=True)
-                try:
-                    mmio_addr = int(hex_str, 0) if hex_str else None
-                except ValueError:
-                    mmio_addr = None
-            resolved = catalog.resolve(mmio_addr) if mmio_addr is not None else None
-            pname = safe_text(
-                (resolved or {}).get("peripheral") or item.get("peripheral"), 128, strip=True
-            ) or safe_text(item.get("register"), 128, strip=True).split("_", 1)[0]
-            reg_sym = safe_text(
-                (resolved or {}).get("register_symbol") or item.get("register"), 160, strip=True
-            )
-            reg_disp = safe_text(
-                (resolved or {}).get("register") or (f"{pname}->{reg_sym}" if pname and reg_sym else reg_sym),
-                160, strip=True,
-            )
-            cat = safe_text((resolved or {}).get("category") or item.get("category"), 48, strip=True) or "periph"
-            rsens = bool((resolved or {}).get("read_sensitive"))
-            ract = safe_text((resolved or {}).get("read_action"), 48, strip=True)
-            rse = safe_text((resolved or {}).get("read_side_effect"), 240, strip=True)
-            if not rsens and reg_sym:
-                se = chip_kb.classify_read_sensitive(reg_sym, category=cat, desc=safe_text(item.get("desc"), 240))
-                rsens, ract, rse = se["read_sensitive"], se["read_action"], se["read_side_effect"]
-            bnets = list(item.get("board_nets") or []) or catalog.nets_for(pname)
-            for fn in (item.get("functions") or ())[:16]:
-                if not isinstance(fn, dict):
-                    continue
-                fn_ea = safe_int(fn.get("ea"), None, minimum=0)
-                if fn_ea is not None and mmio_addr is not None and (fn_ea, mmio_addr) in existing_keys:
-                    continue
-                if len(accesses) >= MAX_ACCESSES:
-                    truncated = True
-                    break
-                raw_conf = 0.88 if (resolved and resolved.get("svd_defined")) else 0.80
-                eff_conf, capped, c_reason, cur_as = cap_confidence(raw_conf, address_space)
-                ver_status = "refuted" if cur_as == "refuted" else "unverified"
-                accesses.append({
-                    "function_name": safe_text(fn.get("name"), 160, strip=True) or "subroutine",
-                    "function_ea": fn_ea,
-                    "function_ea_hex": f"0x{fn_ea:x}" if fn_ea is not None else "",
-                    "insn_ea": fn_ea,
-                    "insn_ea_hex": f"0x{fn_ea:x}" if fn_ea is not None else "",
-                    "insn_text": "",
-                    "peripheral": pname,
-                    "peripheral_base_hex": (resolved or {}).get("peripheral_base_hex") or "",
-                    "register": reg_disp,
-                    "register_symbol": reg_sym,
-                    "field_name": (resolved or {}).get("field_name") or reg_sym,
-                    "offset": (resolved or {}).get("offset", 0),
-                    "offset_hex": f"0x{(resolved or {}).get('offset', 0):x}",
-                    "mmio_addr": mmio_addr,
-                    "mmio_hex": f"0x{mmio_addr:08x}" if mmio_addr is not None else safe_text(item.get("mmio_hex"), 64),
-                    "access_type": "xref",
-                    "base_register": "",
-                    "written_value": "",
-                    "gpio_bits": [],
-                    "category": cat,
-                    "svd_defined": bool((resolved or {}).get("svd_defined")),
-                    "read_sensitive": rsens,
-                    "read_action": ract,
-                    "read_side_effect": rse,
-                    "board_nets": bnets[:8],
-                    "source": "ghidra_xref",
-                    "provenance": "provider",
-                    "confidence": eff_conf,
-                    "raw_confidence": raw_conf,
-                    "confidence_capped": capped,
-                    "confidence_cap_reason": c_reason,
-                    "verification_status": ver_status,
-                    "address_space_status": cur_as,
-                })
-                sources_used.add("ghidra_xref")
-
-    # 3. Build bidirectional projections: by_function and by_peripheral.
+def _project_bidirectional(accesses: list[dict], unresolved: list[dict], *,
+                           as_status: str, cap: float, cap_reason: str,
+                           sources_used: set[str], truncated: bool) -> dict:
     fn_map: dict[str, dict] = {}
     periph_map: dict[str, dict] = {}
 
@@ -890,6 +923,7 @@ def build_mmio_index(
             "offset_hex": acc["offset_hex"],
             "mmio_hex": acc["mmio_hex"],
             "svd_defined": acc["svd_defined"],
+            "catalog_source": acc.get("catalog_source") or "",
             "read_sensitive": acc["read_sensitive"],
             "read_action": acc["read_action"],
             "read_side_effect": acc["read_side_effect"],
@@ -908,6 +942,7 @@ def build_mmio_index(
             "written_value": acc["written_value"],
             "gpio_bits": acc["gpio_bits"],
             "source": acc["source"],
+            "catalog_source": acc.get("catalog_source") or "",
             "provenance": acc["provenance"],
             "confidence": acc["confidence"],
             "confidence_capped": acc["confidence_capped"],
@@ -933,6 +968,7 @@ def build_mmio_index(
         })
 
     reg_keys = {(a["peripheral"], a["register"]) for a in accesses}
+    cat_sources = sorted({str(a.get("catalog_source") or "") for a in accesses if a.get("catalog_source")})
     return {
         "schema_version": SCHEMA_VERSION,
         "address_space_status": as_status,
@@ -945,10 +981,270 @@ def build_mmio_index(
             "registers_total": len(reg_keys),
             "read_sensitive_hits": sum(1 for a in accesses if a["read_sensitive"]),
             "svd_defined_hits": sum(1 for a in accesses if a["svd_defined"]),
+            "unresolved_total": len(unresolved),
+            "pending_escalation_functions": len({
+                u.get("function_ea_hex") or u.get("function_name")
+                for u in unresolved if u.get("status") == "pending" and u.get("next_provider") == "ghidra_pcode"
+            }),
             "sources": sorted(sources_used),
+            "catalog_sources": cat_sources,
         },
         "by_function": by_function,
         "by_peripheral": by_peripheral,
         "accesses": accesses,
+        "unresolved_accesses": unresolved[:MAX_UNRESOLVED],
         "truncated": truncated,
     }
+
+
+def build_mmio_index(
+    *,
+    hwmap: dict | None = None,
+    mmio_profile: dict | None = None,
+    board_pins: dict | None = None,
+    static_mmio: dict | None = None,
+    cfg_functions: list[dict] | None = None,
+    address_space: dict | None = None,
+    escalated_pcode: list[dict] | None = None,
+) -> dict:
+    """Build the bidirectional Function <-> Peripheral/Register access fingerprint index."""
+    catalog = RegisterCatalog(hwmap=hwmap, mmio_profile=mmio_profile, board_pins=board_pins)
+    cap, cap_reason, as_status = address_space_confidence_cap(address_space)
+    accesses: list[dict] = []
+    unresolved: list[dict] = []
+    truncated = False
+    sources_used: set[str] = set()
+
+    # 1. Native CFG + reaching-definition normalized base+offset accesses.
+    for fn_item in (cfg_functions or ()):
+        if not isinstance(fn_item, dict):
+            continue
+        graph = fn_item.get("graph")
+        if not isinstance(graph, dict):
+            continue
+        fn_hits = analyze_cfg_mmio_accesses(
+            graph,
+            catalog=catalog,
+            function_name=fn_item.get("function_name") or "subroutine",
+            function_ea=fn_item.get("function_ea"),
+            raw_bytes=fn_item.get("raw_bytes") or b"",
+            raw_base=fn_item.get("raw_base"),
+            address_space=address_space,
+            endian=fn_item.get("endian") or "little",
+            unresolved_out=unresolved,
+        )
+        for h in fn_hits:
+            if len(accesses) >= MAX_ACCESSES:
+                truncated = True
+                break
+            accesses.append(h)
+            sources_used.add("cfg_reaching_def")
+
+    # 2. Merge Ghidra / static_mmio provider xrefs (avoiding duplicate (fn_ea, mmio_addr)).
+    existing_keys = {
+        (a.get("function_ea"), a.get("mmio_addr"))
+        for a in accesses if a.get("access_type") in ("read", "write")
+    }
+    if isinstance(static_mmio, dict):
+        for item in (static_mmio.get("items") or ()):
+            if not isinstance(item, dict):
+                continue
+            mmio_addr = safe_int(item.get("mmio"), None, minimum=0)
+            if mmio_addr is None:
+                hex_str = safe_text(item.get("mmio_hex"), 64, strip=True)
+                try:
+                    mmio_addr = int(hex_str, 0) if hex_str else None
+                except ValueError:
+                    mmio_addr = None
+            resolved = catalog.resolve(mmio_addr) if mmio_addr is not None else None
+            pname = safe_text(
+                (resolved or {}).get("peripheral") or item.get("peripheral"), 128, strip=True
+            ) or safe_text(item.get("register"), 128, strip=True).split("_", 1)[0]
+            reg_sym = safe_text(
+                (resolved or {}).get("register_symbol") or item.get("register"), 160, strip=True
+            )
+            reg_disp = safe_text(
+                (resolved or {}).get("register") or (f"{pname}->{reg_sym}" if pname and reg_sym else reg_sym),
+                160, strip=True,
+            )
+            cat = safe_text((resolved or {}).get("category") or item.get("category"), 48, strip=True) or "periph"
+            rsens = bool((resolved or {}).get("read_sensitive"))
+            ract = safe_text((resolved or {}).get("read_action"), 48, strip=True)
+            rse = safe_text((resolved or {}).get("read_side_effect"), 240, strip=True)
+            if not rsens and reg_sym:
+                se = chip_kb.classify_read_sensitive(reg_sym, category=cat, desc=safe_text(item.get("desc"), 240))
+                rsens, ract, rse = se["read_sensitive"], se["read_action"], se["read_side_effect"]
+            bnets = list(item.get("board_nets") or []) or catalog.nets_for(pname)
+            cat_src = (resolved or {}).get("catalog_source") or (
+                "vendor_svd" if (resolved or {}).get("svd_defined") else "chip_kb_profile"
+            )
+            for fn in (item.get("functions") or ())[:16]:
+                if not isinstance(fn, dict):
+                    continue
+                fn_ea = safe_int(fn.get("ea"), None, minimum=0)
+                if fn_ea is not None and mmio_addr is not None and (fn_ea, mmio_addr) in existing_keys:
+                    continue
+                if len(accesses) >= MAX_ACCESSES:
+                    truncated = True
+                    break
+                raw_conf = 0.88 if (resolved and resolved.get("svd_defined")) else 0.80
+                eff_conf, capped, c_reason, cur_as = cap_confidence(raw_conf, address_space)
+                ver_status = "refuted" if cur_as == "refuted" else "unverified"
+                accesses.append({
+                    "function_name": safe_text(fn.get("name"), 160, strip=True) or "subroutine",
+                    "function_ea": fn_ea,
+                    "function_ea_hex": f"0x{fn_ea:x}" if fn_ea is not None else "",
+                    "insn_ea": fn_ea,
+                    "insn_ea_hex": f"0x{fn_ea:x}" if fn_ea is not None else "",
+                    "insn_text": "",
+                    "peripheral": pname,
+                    "peripheral_base_hex": (resolved or {}).get("peripheral_base_hex") or "",
+                    "register": reg_disp,
+                    "register_symbol": reg_sym,
+                    "field_name": (resolved or {}).get("field_name") or reg_sym,
+                    "offset": (resolved or {}).get("offset", 0),
+                    "offset_hex": f"0x{(resolved or {}).get('offset', 0):x}",
+                    "mmio_addr": mmio_addr,
+                    "mmio_hex": f"0x{mmio_addr:08x}" if mmio_addr is not None else safe_text(item.get("mmio_hex"), 64),
+                    "access_type": "xref",
+                    "base_register": "",
+                    "written_value": "",
+                    "gpio_bits": [],
+                    "category": cat,
+                    "svd_defined": bool((resolved or {}).get("svd_defined")),
+                    "catalog_source": cat_src,
+                    "read_sensitive": rsens,
+                    "read_action": ract,
+                    "read_side_effect": rse,
+                    "board_nets": bnets[:8],
+                    "source": "ghidra_xref",
+                    "provenance": "provider",
+                    "confidence": eff_conf,
+                    "raw_confidence": raw_conf,
+                    "confidence_capped": capped,
+                    "confidence_cap_reason": c_reason,
+                    "verification_status": ver_status,
+                    "address_space_status": cur_as,
+                })
+                sources_used.add("ghidra_xref")
+
+    index = _project_bidirectional(
+        accesses, unresolved,
+        as_status=as_status, cap=cap, cap_reason=cap_reason,
+        sources_used=sources_used, truncated=truncated,
+    )
+    if escalated_pcode:
+        index = merge_escalated_accesses(
+            index, escalated_pcode, catalog=catalog, address_space=address_space,
+        )
+    return index
+
+
+def merge_escalated_accesses(
+    index: dict,
+    escalated_rows: list[dict],
+    *,
+    catalog: RegisterCatalog,
+    address_space: dict | None = None,
+) -> dict:
+    """Merge per-function Ghidra PCode escalation results back into ``index``."""
+    if not isinstance(index, dict) or not escalated_rows:
+        return index
+    cap, cap_reason, as_status = address_space_confidence_cap(address_space)
+    accesses = list(index.get("accesses") or [])
+    unresolved = [dict(u) for u in (index.get("unresolved_accesses") or [])]
+    sources_used = set((index.get("summary") or {}).get("sources") or [])
+    truncated = bool(index.get("truncated"))
+    existing = {
+        (a.get("function_ea"), a.get("insn_ea"), a.get("mmio_addr"), a.get("access_type"))
+        for a in accesses
+    }
+    resolved_fn_eas: set[int] = set()
+    resolved_insn_eas: set[int] = set()
+
+    for row in escalated_rows:
+        if not isinstance(row, dict):
+            continue
+        taddr = safe_int(row.get("mmio_addr"), None, minimum=0)
+        if taddr is None:
+            continue
+        resolved = catalog.resolve(taddr)
+        if not resolved:
+            continue
+        fn_ea = safe_int(row.get("function_ea"), None, minimum=0)
+        insn_ea = safe_int(row.get("insn_ea"), fn_ea, minimum=0)
+        atype = safe_text(row.get("access_type"), 24, strip=True) or "read"
+        key = (fn_ea, insn_ea, taddr, atype)
+        if key in existing:
+            if fn_ea is not None:
+                resolved_fn_eas.add(fn_ea)
+            if insn_ea is not None:
+                resolved_insn_eas.add(insn_ea)
+            continue
+        if len(accesses) >= MAX_ACCESSES:
+            truncated = True
+            break
+        existing.add(key)
+        if fn_ea is not None:
+            resolved_fn_eas.add(fn_ea)
+        if insn_ea is not None:
+            resolved_insn_eas.add(insn_ea)
+        cat_src = safe_text(resolved.get("catalog_source"), 48, strip=True) or (
+            "vendor_svd" if resolved["svd_defined"] else "chip_kb_profile"
+        )
+        raw_conf = 0.90 if resolved["svd_defined"] else 0.82
+        eff_conf, capped, c_reason, cur_as = cap_confidence(raw_conf, address_space)
+        wval = safe_int(row.get("written_value"), None, minimum=0)
+        gpio_bits = _decode_gpio_bits(resolved["field_name"], wval, resolved["peripheral"])
+        accesses.append({
+            "function_name": safe_text(row.get("function_name"), 160, strip=True) or "subroutine",
+            "function_ea": fn_ea,
+            "function_ea_hex": f"0x{fn_ea:x}" if fn_ea is not None else "",
+            "insn_ea": insn_ea,
+            "insn_ea_hex": f"0x{insn_ea:x}" if insn_ea is not None else "",
+            "insn_text": safe_text(row.get("insn_text"), 160, strip=True),
+            "peripheral": resolved["peripheral"],
+            "peripheral_base_hex": resolved["peripheral_base_hex"],
+            "register": resolved["register"],
+            "register_symbol": resolved["register_symbol"],
+            "field_name": resolved["field_name"],
+            "offset": resolved["offset"],
+            "offset_hex": f"0x{resolved['offset']:x}",
+            "mmio_addr": taddr,
+            "mmio_hex": f"0x{taddr:08x}",
+            "access_type": atype,
+            "base_register": safe_text(row.get("base_register"), 32, strip=True),
+            "written_value": f"0x{wval:x}" if wval is not None else "",
+            "gpio_bits": gpio_bits,
+            "category": resolved["category"],
+            "svd_defined": bool(resolved["svd_defined"]),
+            "catalog_source": cat_src,
+            "read_sensitive": bool(resolved["read_sensitive"]),
+            "read_action": resolved["read_action"],
+            "read_side_effect": resolved["read_side_effect"],
+            "board_nets": catalog.nets_for(resolved["peripheral"], gpio_bits),
+            "source": "ghidra_pcode_escalated",
+            "provenance": "provider",
+            "confidence": eff_conf,
+            "raw_confidence": raw_conf,
+            "confidence_capped": capped,
+            "confidence_cap_reason": c_reason,
+            "verification_status": "refuted" if cur_as == "refuted" else "unverified",
+            "address_space_status": cur_as,
+        })
+        sources_used.add("ghidra_pcode_escalated")
+
+    escalated_fn_set = {safe_int(r.get("function_ea"), None, minimum=0) for r in escalated_rows if isinstance(r, dict)}
+    for u in unresolved:
+        if u.get("status") != "pending":
+            continue
+        if u.get("insn_ea") in resolved_insn_eas or u.get("function_ea") in resolved_fn_eas:
+            u["status"] = "resolved_by_ghidra"
+        elif u.get("function_ea") in escalated_fn_set:
+            u["status"] = "unresolved_after_escalation"
+
+    return _project_bidirectional(
+        accesses, unresolved,
+        as_status=as_status, cap=cap, cap_reason=cap_reason,
+        sources_used=sources_used, truncated=truncated,
+    )

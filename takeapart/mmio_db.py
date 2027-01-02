@@ -26,6 +26,108 @@ def profile_for(family_or_proc: str, lang_id: str = "", base: int = 0):
     return chip_kb.mmio_profile_for(family_or_proc, lang_id, base)
 
 
+def infer_ip_template_profile(addresses: list[int], *, arch: str = "") -> dict | None:
+    """Infer an explicitly-degraded MMIO catalog by matching offset clusters to ChipKB IP templates.
+
+    Used when neither SVD nor DTS nor a concrete ChipKB MCU profile exists
+    (e.g. domestic RISC-V bare-metal firmware).  Requires >=2 distinct register
+    offsets matching the same IP template within one 4 KiB peripheral block so
+    random constants do not fabricate peripheral matches.  Every emitted
+    register carries ``catalog_source="ip_template_inferred"``.
+    """
+    valid = sorted({int(a) for a in (addresses or ()) if isinstance(a, int) and a >= 0x10000000})
+    if len(valid) < 2:
+        return None
+    templates = chip_kb.all_ip_templates()
+    if not templates:
+        return None
+
+    # Group observed addresses into 1 KiB candidate peripheral blocks.
+    blocks: dict[int, set[int]] = {}
+    for addr in valid[:512]:
+        blk = addr & ~0x3FF
+        blocks.setdefault(blk, set()).add(addr - blk)
+
+    reg_details: list[dict] = []
+    matched_templates: list[dict] = []
+    seen_addrs: set[int] = set()
+    block_idx = 0
+    for blk, obs_offs in sorted(blocks.items()):
+        if len(obs_offs) < 2:
+            continue
+        best_key = ""
+        best_rows: list[dict] = []
+        best_score = (0, 0.0)
+        for tkey, trows in sorted(templates.items()):
+            toffs = {int(r["offset"]) for r in trows if isinstance(r.get("offset"), int)}
+            overlap = obs_offs & toffs
+            if len(overlap) < 2:
+                continue
+            # Prefer more matched offsets, then tighter template ratio.
+            ratio = len(overlap) / max(1, len(toffs))
+            score = (len(overlap), round(ratio, 4))
+            if score > best_score:
+                best_score = score
+                best_key = tkey
+                best_rows = trows
+        if not best_key:
+            continue
+        block_idx += 1
+        cat = "uart" if "uart" in best_key else (
+            "gpio" if "gpio" in best_key else (
+                "watchdog" if "wdt" in best_key else (
+                    "spi" if "spi" in best_key or "sfc" in best_key else (
+                        "i2c" if "i2c" in best_key else "periph"
+                    )
+                )
+            )
+        )
+        pname = f"{best_key.upper()}_0x{blk:08x}"
+        matched_templates.append({
+            "peripheral": pname,
+            "template": best_key,
+            "base_hex": f"0x{blk:08x}",
+            "matched_offsets": sorted(f"0x{o:x}" for o in (obs_offs & {r["offset"] for r in best_rows})),
+        })
+        for r in best_rows:
+            raddr = blk + int(r["offset"])
+            if raddr in seen_addrs:
+                continue
+            seen_addrs.add(raddr)
+            reg_details.append({
+                "addr": raddr,
+                "name": f"{pname}_{r['name']}",
+                "peripheral": pname,
+                "category": cat,
+                "desc": (r.get("desc") or "") + f" [由 ChipKB IP 模板 {best_key} 偏移聚类推断，非厂商 SVD]",
+                "read_sensitive": bool(r.get("read_sensitive")),
+                "read_action": r.get("read_action") or "",
+                "read_side_effect": r.get("read_side_effect") or "",
+                "catalog_source": "ip_template_inferred",
+                "template_key": best_key,
+            })
+        if len(matched_templates) >= 16:
+            break
+
+    if not reg_details:
+        return None
+    return {
+        "id": "ip_template_inferred",
+        "family": f"ip-template-inferred ({arch or 'generic'})",
+        "pack_id": "chip-kb-templates",
+        "pack_version": chip_kb.SCHEMA_VERSION,
+        "catalog_source": "ip_template_inferred",
+        "inferred_only": True,
+        "matched_templates": matched_templates,
+        "regions": tuple(),
+        "regs": tuple(
+            (r["addr"], r["name"], r["peripheral"], r["category"], r["desc"])
+            for r in reg_details
+        ),
+        "reg_details": reg_details,
+    }
+
+
 def pin_to_gpio_periph(pin_name: str):
     """把原理图引脚名（如 PA9、PB5/TIM3_CH2、P0.13、GPIO12）映射为外设组与引脚号。"""
     s = str(pin_name or "").strip().upper()

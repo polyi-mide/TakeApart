@@ -17,6 +17,7 @@ import os
 import pickletools
 import re
 import struct
+import time
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -32,7 +33,41 @@ MAX_ZIP_CENTRAL_BYTES = 64 * 1024 * 1024
 MAX_EXT_OPS = 50
 MAX_GGUF_HEADERS = 20_000
 MAX_GGUF_ARRAY_ITEMS = 200_000
+MAX_GGUF_TOTAL_ITEMS = 500_000
+MAX_GGUF_TOTAL_STR_BYTES = 128 * 1024 * 1024
+MAX_ONNX_PB_FIELDS = 500_000
+MAX_TFLITE_TABLE_STEPS = 400_000
+MAX_ZIP_RATIO = 120.0
+MAX_ZIP_TOTAL_UNCOMPRESSED = 8 * 1024 ** 3
+MAX_PARSE_BUDGET_SECONDS = 30.0
 MAX_SAFETENSORS_HEADER_BYTES = 32 * 1024 * 1024
+
+
+class ModelParseBudget:
+    """Unified resource budget (steps, decoded bytes, wall time) for untrusted model parsers."""
+
+    __slots__ = ("max_steps", "max_bytes", "deadline", "steps", "decoded_bytes", "label")
+
+    def __init__(self, label: str, *, max_steps: int = 500_000,
+                 max_bytes: int = 128 * 1024 * 1024,
+                 max_seconds: float = MAX_PARSE_BUDGET_SECONDS):
+        self.label = label
+        self.max_steps = int(max_steps)
+        self.max_bytes = int(max_bytes)
+        self.deadline = time.monotonic() + float(max_seconds)
+        self.steps = 0
+        self.decoded_bytes = 0
+
+    def tick(self, steps: int = 1, nbytes: int = 0):
+        self.steps += int(steps)
+        if self.steps > self.max_steps:
+            raise ValueError(f"{self.label} 结构条目/遍历步数超过安全预算上限 ({self.max_steps:,})")
+        if nbytes:
+            self.decoded_bytes += int(nbytes)
+            if self.decoded_bytes > self.max_bytes:
+                raise ValueError(f"{self.label} 元数据解码体积超过安全预算上限")
+        if (self.steps & 4095) == 0 and time.monotonic() > self.deadline:
+            raise ValueError(f"{self.label} 解析超过安全时间预算，已中止")
 # Shape metadata is untrusted.  Saturating parameter counts prevents a small
 # header containing enormous dimensions from forcing huge Python integers or
 # expensive decimal formatting.
@@ -254,7 +289,7 @@ def _read_head(path, n=65536):
         return f.read(n)
 
 
-def _preflight_zip(path, max_members=MAX_ZIP_MEMBERS):
+def _preflight_zip(path, max_members=MAX_ZIP_MEMBERS, *, check_ratios=False):
     size = Path(path).stat().st_size
     tail_len = min(size, 65_557)
     with open(path, "rb") as f:
@@ -272,6 +307,19 @@ def _preflight_zip(path, max_members=MAX_ZIP_MEMBERS):
         raise ValueError("ZIP 中央目录超过安全上限")
     if central_offset + central_size > size:
         raise ValueError("ZIP 中央目录越界")
+    if check_ratios:
+        total_uncompressed = 0
+        with zipfile.ZipFile(path) as zf:
+            for info in zf.infolist():
+                usize = int(info.file_size or 0)
+                csize = max(1, int(info.compress_size or 0))
+                total_uncompressed += usize
+                if total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED:
+                    raise ValueError("ZIP/NPZ 解压后总大小超过安全上限（疑似压缩炸弹）")
+                if usize > 1024 * 1024 and (usize / csize) > MAX_ZIP_RATIO:
+                    raise ValueError(
+                        f"ZIP/NPZ 成员 {info.filename[:80]} 压缩比异常 ({usize // csize}x > {int(MAX_ZIP_RATIO)}x)，已拒绝"
+                    )
 
 
 def _zip_kind(p):
@@ -519,9 +567,14 @@ class _Cur:
         return self.read(n).decode("utf-8", "replace")
 
 
-def _gguf_read_value(cur, vtype, depth=0):
+def _gguf_read_value(cur, vtype, depth=0, budget=None):
+    if budget is not None:
+        budget.tick(1)
     if vtype == 8:
-        return cur.s()
+        s = cur.s()
+        if budget is not None:
+            budget.tick(0, len(s))
+        return s
     if vtype == 9:
         if depth > 0:
             raise ValueError("不支持嵌套数组")
@@ -529,9 +582,12 @@ def _gguf_read_value(cur, vtype, depth=0):
         count = cur.u64()
         if count > MAX_GGUF_ARRAY_ITEMS:
             raise ValueError(f"数组长度异常: {count}")
+        if budget is not None and count:
+            # Reserve array-item budget up front so 20,000 x 200,000 KV bombs fail immediately.
+            budget.tick(count)
         samples = []
         for i in range(count):
-            v = _gguf_read_value(cur, etype, depth + 1)
+            v = _gguf_read_value(cur, etype, depth + 1, budget=budget)
             if i < 8:
                 samples.append(_clip(v if isinstance(v, str) else str(v), 90))
         return _GGUFArray(GGUF_META_TYPES.get(etype, f"TYPE_{etype}"), count, samples)
@@ -574,10 +630,14 @@ def _analyze_gguf(p: Path):
         kv_count = cur.u64()
         if kv_count > MAX_GGUF_HEADERS or tensor_count > MAX_GGUF_HEADERS:
             raise ValueError("头部的 KV / 张量数量异常")
+        budget = ModelParseBudget(
+            "GGUF", max_steps=MAX_GGUF_TOTAL_ITEMS, max_bytes=MAX_GGUF_TOTAL_STR_BYTES,
+        )
         for _ in range(kv_count):
             key = cur.s(1 * 1024 * 1024)
+            budget.tick(1, len(key))
             vtype = cur.u32()
-            value = _gguf_read_value(cur, vtype)
+            value = _gguf_read_value(cur, vtype, budget=budget)
             if isinstance(value, (str, int, float, bool)) and not isinstance(value, _GGUFArray):
                 if not isinstance(value, str) or len(value) <= 1024:
                     meta_map[key] = value
@@ -780,9 +840,11 @@ def _pb_varint(buf, pos, end):
     raise _PBError("varint 越界")
 
 
-def _pb_fields(buf, start, end):
+def _pb_fields(buf, start, end, *, budget=None):
     pos = start
     while pos < end:
+        if budget is not None:
+            budget.tick(1)
         key_pos = pos
         key, pos = _pb_varint(buf, pos, end)
         fn = key >> 3
@@ -937,7 +999,8 @@ def _analyze_onnx(p: Path, size: int):
             domain = ""
             graph = None
             opsets = []
-            for fn, wt, val, _ in _pb_fields(mm, 0, size):
+            budget = ModelParseBudget("ONNX", max_steps=MAX_ONNX_PB_FIELDS)
+            for fn, wt, val, _ in _pb_fields(mm, 0, size, budget=budget):
                 if fn == 1 and wt == 0:
                     ir = val
                 elif fn == 2 and wt == 2:
@@ -950,7 +1013,7 @@ def _analyze_onnx(p: Path, size: int):
                     graph = val
                 elif fn == 8 and wt == 2 and len(opsets) < 16:
                     od, ov = "", 0
-                    for f2, w2, v2, _ in _pb_fields(mm, val[0], val[1]):
+                    for f2, w2, v2, _ in _pb_fields(mm, val[0], val[1], budget=budget):
                         if f2 == 1 and w2 == 2:
                             od = _pb_text(mm, v2, 200)
                         elif f2 == 2 and w2 == 0:
@@ -969,12 +1032,12 @@ def _analyze_onnx(p: Path, size: int):
             external = 0
             inputs = []
             outputs = []
-            for fn, wt, val, _ in _pb_fields(mm, graph[0], graph[1]):
+            for fn, wt, val, _ in _pb_fields(mm, graph[0], graph[1], budget=budget):
                 if fn == 1 and wt == 2:
                     nodes += 1
                     op = ""
                     ndomain = ""
-                    for f2, w2, v2, _ in _pb_fields(mm, val[0], val[1]):
+                    for f2, w2, v2, _ in _pb_fields(mm, val[0], val[1], budget=budget):
                         if f2 == 4 and w2 == 2:
                             op = _pb_text(mm, v2, 200)
                         elif f2 == 7 and w2 == 2:
@@ -1485,7 +1548,10 @@ def _fb_vec_len(mm, pos, size):
 
 
 def _tflite_graph(mm, root, size, counts):
+    budget = ModelParseBudget("TFLite", max_steps=MAX_TFLITE_TABLE_STEPS)
+
     def field(obj, idx):
+        budget.tick(1)
         return _fb_field(mm, obj, idx, size)
 
     def scalar(obj, idx, byte=False):
@@ -1512,6 +1578,7 @@ def _tflite_graph(mm, root, size, counts):
             if not notes:
                 notes.append(f"张量或算子超过 {MAX_TENSOR_ROWS} 行，展示已截断")
             n = limit
+        budget.tick(max(1, n))
         if tables:
             return [at + _fb_u32(mm, at, size) for at in range(start+4, start+4+n*4, 4)]
         return list(struct.unpack_from(f"<{n}i", mm, start+4))
@@ -1926,7 +1993,7 @@ def _npy_header_from_bytes(blob):
 def _analyze_npz(p: Path, size: int):
     rows = []
     findings = []
-    _preflight_zip(p)
+    _preflight_zip(p, check_ratios=True)
     with zipfile.ZipFile(p) as zf:
         infos = [i for i in zf.infolist() if i.filename.lower().endswith(".npy")]
         for i in infos[:MAX_TENSOR_ROWS]:

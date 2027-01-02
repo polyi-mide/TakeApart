@@ -110,7 +110,7 @@
       "id": "ch32v",
       "family": "CH32V/RV32",
       "priority": 140,
-      "match_tokens": ["CH32V", "GD32VF", "RISCV:LE:32"],
+      "match_tokens": ["CH32V", "GD32VF"],
       "default_base": "0x08000000",
       "include_scs": false,
       "inherit_registers_from": "stm32f1",
@@ -120,8 +120,56 @@
         {"name": "PFIC_SCS", "base": "0xE000E000", "size": "0x00010000", "r": true, "w": true, "x": false, "volatile": true}
       ],
       "registers": []
+    },
+    {
+      "id": "esp32c3",
+      "family": "ESP32-C3/RV32",
+      "priority": 165,
+      "match_tokens": ["ESP32C3", "ESP32-C3"],
+      "default_base": "0x42000000",
+      "include_scs": false,
+      "regions": [
+        {"name": "SRAM", "base": "0x3FC80000", "size": "0x00060000", "r": true, "w": true, "x": false, "volatile": false},
+        {"name": "PERIPH", "base": "0x60000000", "size": "0x00100000", "r": true, "w": true, "x": false, "volatile": true}
+      ],
+      "registers": [
+        {"addr": "0x60000000", "name": "UART0_FIFO", "peripheral": "UART0", "category": "uart", "desc": "ESP32-C3 UART0 FIFO 数据寄存器", "read_sensitive": true, "read_action": "modifyExternal", "read_side_effect": "读取 UART0_FIFO 会弹出接收 FIFO 字节"},
+        {"addr": "0x60000004", "name": "UART0_INT_RAW", "peripheral": "UART0", "category": "uart", "desc": "UART0 原始中断状态"},
+        {"addr": "0x60000010", "name": "UART0_INT_CLR", "peripheral": "UART0", "category": "uart", "desc": "UART0 中断清除（写有效）"},
+        {"addr": "0x6000001C", "name": "UART0_STATUS", "peripheral": "UART0", "category": "uart", "desc": "UART0 FIFO 状态"},
+        {"addr": "0x60004004", "name": "GPIO_OUT", "peripheral": "GPIO", "category": "gpio", "desc": "ESP32-C3 GPIO 输出值"},
+        {"addr": "0x60004008", "name": "GPIO_OUT_W1TS", "peripheral": "GPIO", "category": "gpio", "desc": "ESP32-C3 GPIO 置位寄存器"},
+        {"addr": "0x6000400C", "name": "GPIO_OUT_W1TC", "peripheral": "GPIO", "category": "gpio", "desc": "ESP32-C3 GPIO 清零寄存器"},
+        {"addr": "0x60004020", "name": "GPIO_ENABLE", "peripheral": "GPIO", "category": "gpio", "desc": "ESP32-C3 GPIO 输出使能"},
+        {"addr": "0x60008090", "name": "RTCCNTL_WDTCONFIG0", "peripheral": "RTCCNTL", "category": "watchdog", "desc": "RTC 看门狗配置寄存器"},
+        {"addr": "0x600080A8", "name": "RTCCNTL_WDTWPROTECT", "peripheral": "RTCCNTL", "category": "watchdog", "desc": "RTC 看门狗写保护寄存器"},
+        {"addr": "0x6001F048", "name": "TIMG0_WDTCONFIG0", "peripheral": "TIMG0", "category": "watchdog", "desc": "主看门狗配置寄存器"},
+        {"addr": "0x6001F060", "name": "TIMG0_WDTFEED", "peripheral": "TIMG0", "category": "watchdog", "desc": "主看门狗喂狗寄存器"}
+      ]
     }
   ],
+  "ip_templates": {
+    "ns16550_uart": [
+      {"offset": "0x00", "name": "RBR_THR", "size": 4, "desc": "NS16550 收发缓冲寄存器", "read_sensitive": true, "read_action": "modifyExternal", "read_side_effect": "读取 RBR 会弹出接收字节"},
+      {"offset": "0x04", "name": "IER", "size": 4, "desc": "中断使能寄存器"},
+      {"offset": "0x08", "name": "IIR_FCR", "size": 4, "desc": "中断识别 / FIFO 控制"},
+      {"offset": "0x0C", "name": "LCR", "size": 4, "desc": "线路控制寄存器"},
+      {"offset": "0x14", "name": "LSR", "size": 4, "desc": "线路状态寄存器", "read_sensitive": true, "read_action": "clear"}
+    ],
+    "esp32c3_uart": [
+      {"offset": "0x00", "name": "FIFO", "size": 4, "desc": "ESP32 UART FIFO", "read_sensitive": true, "read_action": "modifyExternal"},
+      {"offset": "0x04", "name": "INT_RAW", "size": 4, "desc": "原始中断状态"},
+      {"offset": "0x10", "name": "INT_CLR", "size": 4, "desc": "中断清除"},
+      {"offset": "0x1C", "name": "STATUS", "size": 4, "desc": "FIFO 计数状态"},
+      {"offset": "0x20", "name": "CONF0", "size": 4, "desc": "串口配置 0"}
+    ],
+    "esp32c3_gpio": [
+      {"offset": "0x04", "name": "OUT", "size": 4, "desc": "GPIO 输出"},
+      {"offset": "0x08", "name": "OUT_W1TS", "size": 4, "desc": "GPIO 置位"},
+      {"offset": "0x0C", "name": "OUT_W1TC", "size": 4, "desc": "GPIO 清零"},
+      {"offset": "0x20", "name": "ENABLE", "size": 4, "desc": "GPIO 使能"}
+    ]
+  },
   "dts_alias_rules": [
     {"chip_tokens": ["gd32", "at32", "apm32", "ch32"], "dt_pattern": "^(?:usart|uart|serial)(\\d+)$", "svd_candidates": ["USART{n}", "UART{n}", "USART{n1}", "UART{n1}"]}
   ]

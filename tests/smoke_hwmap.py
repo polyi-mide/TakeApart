@@ -668,6 +668,18 @@ def test_fragment_pair(tmp):
     assert [p["base"] for p in sibling_map["peripherals"]] == [0x4000A000], sibling_map["peripherals"]
 
 def main():
+    for left, right, expected in (("esp32c3", "esp32", "family_match"),
+                                  ("esp32", "esp32c3", "family_match"),
+                                  ("esp32c3", "esp32c6", "mismatch"),
+                                  ("esp32c3", "esp32c3", "match"),
+                                  ("stm32f030", "stm32f072", "mismatch"),
+                                  ("stm32f030", "stm32f0", "family_match"),
+                                  ("stm32f0", "stm32f072", "family_match"),
+                                  ("stm32mp151a", "stm32mp157c", "mismatch")):
+        fam = "ESP32" if left.startswith("esp32") else ("STM32MP1" if left.startswith("stm32mp1") else "STM32F0")
+        maps = (dict(kind="svd", title=fam, path=f"qa32/{left}.svd"),
+                dict(kind="dts", compatible=[f"vendor,{fam.lower()}", f"vendor,{right}"], path=f"qa32/{right}.dtsi"))
+        assert svd_dtb.correlate_svd_dt(*maps)["chip_status"] == expected, (left, right, svd_dtb.correlate_svd_dt(*maps))
     print("=== SMOKE HWMAP (DTB / DTS / SVD / Board / Ghidra) ===")
     with tempfile.TemporaryDirectory(prefix="ta_hwmap_") as td:
         tmp = Path(td)

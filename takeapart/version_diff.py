@@ -11,10 +11,11 @@ from __future__ import annotations
 import math
 
 from . import evidence_graph
+from . import func_match
 
 MAX_DOMAIN_ROWS = 512
 MAX_FIELD_TEXT = 512
-_DOMAINS = ("hardware", "hwmap", "partitions", "mmio", "cfg", "models", "binaries")
+_DOMAINS = ("hardware", "hwmap", "partitions", "mmio", "peripheral_index", "cfg", "models", "binaries")
 
 
 def _rows(value, cap=MAX_DOMAIN_ROWS):
@@ -140,6 +141,40 @@ def _domain_rows(report, domain):
                 "category": row.get("category"), "functions": functions,
             }))
         return out
+    if domain == "peripheral_index":
+        pidx = fw.get("peripheral_index") if isinstance(fw.get("peripheral_index"), dict) else {}
+        out = []
+        for periph in _rows(pidx.get("by_peripheral"), 128):
+            pname = _text(periph.get("peripheral"), 128)
+            bnets = _list(periph.get("board_nets"), 8)
+            cat = _text(periph.get("category"), 48)
+            for reg in _rows(periph.get("registers"), 128):
+                rname = _text(reg.get("register") or reg.get("register_symbol"), 160)
+                key = rname or f"{pname}@{_text(reg.get('mmio_hex'), 32)}"
+                if not key:
+                    continue
+                gpio_bits = sorted({
+                    int(b)
+                    for fn in _rows(reg.get("functions"), 32)
+                    for b in (fn.get("gpio_bits") or ())
+                    if isinstance(b, int)
+                })
+                access_types = sorted({
+                    _text(t, 24) for t in (reg.get("access_types") or ()) if _text(t, 24)
+                })
+                out.append(_record(key, {
+                    "peripheral": pname,
+                    "register": rname,
+                    "category": cat,
+                    "access_types": access_types,
+                    "gpio_bits": gpio_bits,
+                    "board_nets": bnets,
+                    "read_sensitive": bool(reg.get("read_sensitive")),
+                    "svd_defined": bool(reg.get("svd_defined")),
+                    "catalog_source": reg.get("catalog_source"),
+                    "function_count": len(list(_rows(reg.get("functions"), 64))),
+                }))
+        return out
     if domain == "cfg":
         out = []
         for row in _rows(fw.get("cfg_anchors"), 64):
@@ -219,6 +254,22 @@ def diff_reports(left, right, *, max_items=256):
         }
 
     result["evidence_graph"] = evidence_graph.diff(left, right, max_items=max(1, cap - emitted))
+    result["function_matches"] = func_match.match_functions(left, right)
+    pidx_sec = result["domains"].get("peripheral_index") or {"added": [], "removed": [], "changed": []}
+    gpio_bit_changes = [
+        row for row in pidx_sec.get("changed", [])
+        if "gpio_bits" in (row.get("fields") or [])
+    ]
+    fm_sum = result["function_matches"].get("summary") or {}
+    result["semantic_summary"] = {
+        "peripheral_added": len(pidx_sec.get("added", [])),
+        "peripheral_removed": len(pidx_sec.get("removed", [])),
+        "peripheral_changed": len(pidx_sec.get("changed", [])),
+        "gpio_bit_changes": len(gpio_bit_changes),
+        "relocated_only_functions": fm_sum.get("relocated_only", 0),
+        "semantically_changed_functions": fm_sum.get("semantically_changed", 0),
+        "unmatched_functions": fm_sum.get("unmatched_added", 0) + fm_sum.get("unmatched_removed", 0),
+    }
     result["summary"]["total"] = sum(
         sum(section.values()) for name, section in result["summary"].items() if name != "total"
     )

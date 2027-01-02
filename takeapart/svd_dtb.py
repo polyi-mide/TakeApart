@@ -2191,11 +2191,31 @@ def _extract_chip_token(text: str) -> str:
     return ""
 
 
+def board_pins_from_schematic(hw_model: dict | None,
+                              known_peripherals: list[str] | None = None) -> dict[str, list[str]]:
+    """Derive peripheral -> board-net mappings directly from schematic MCU pins & net names.
+
+    Works even when neither DTS nor CMSIS-SVD is available (bare-metal IoT
+    boards), using ``BoardConnectivityIndex`` to connect pin names such as
+    ``PB3``, ``PA9``, ``P0.13``, and ``GPIO0_B5`` to schematic nets and
+    connectors.
+    """
+    if not hw_model:
+        return {}
+    from . import board_connectivity
+    conn = board_connectivity.build_connectivity_index(hw_model)
+    return conn.board_pins_map(known_peripherals=known_peripherals)
+
+
 def board_pins_for_hwmap(hwmap: dict | None, hw_model: dict | None) -> dict[str, list[str]]:
-    """把当前打开的板图网络/引脚关联到 hwmap 各外设（如 UART2 -> ['UART2_TX_M0 (J12.3)'], GPIO0 -> ['GPIO0_B5 -> ...']）。"""
+    """把当前打开的板图网络/引脚关联到 hwmap 各外设（支持 GPIOA..K 与无 hwmap 的裸机直连）。"""
     out: dict[str, list[str]] = {}
-    if not hwmap or not hw_model:
+    if not hw_model:
         return out
+    schem_map = board_pins_from_schematic(hw_model)
+    if not hwmap:
+        return schem_map
+
     nl_nets = ((hw_model.get("sch_netlist") or {}).get("nets")) or []
     raw_nets = nl_nets or (hw_model.get("nets") or [])
     if not raw_nets and hw_model.get("kind") == "pinout":
@@ -2205,7 +2225,7 @@ def board_pins_for_hwmap(hwmap: dict | None, hw_model: dict | None) -> dict[str,
             for c in (hw_model.get("components") or [])
         ]
     if not raw_nets:
-        return out
+        return schem_map
 
     # 预建大写网络名索引
     net_entries: list[tuple[str, str, list[dict]]] = []
@@ -2215,19 +2235,27 @@ def board_pins_for_hwmap(hwmap: dict | None, hw_model: dict | None) -> dict[str,
             net_entries.append((nm, nm.upper(), n.get("pins") or []))
 
     for p in (hwmap.get("peripherals") or []):
-        if p.get("status") != "okay":
+        if p.get("status") not in ("okay", None, ""):
             continue
         pname = str(p.get("name") or "")
+        if not pname:
+            continue
         lbl = str(p.get("label") or pname).upper()
         tags: list[str] = []
-        m = re.match(r"^(UART|SERIAL|USART|I2C|SPI|PWM|CAN|GMAC|ETH|ETHERNET|PCIE|SDMMC|SDHCI|MMC|SFC|FSPI|SARADC|GPIO)_?(\d*)$", lbl)
+        m = re.match(
+            r"^(UART|SERIAL|USART|LPUART|I2C|SPI|QSPI|PWM|CAN|GMAC|ETH|ETHERNET|PCIE|SDMMC|SDHCI|MMC|SFC|FSPI|SARADC|GPIO)_?([A-K]|\d*)$",
+            lbl,
+        )
         if m:
             kind_u, idx_u = m.group(1), m.group(2)
-            if kind_u in ("SERIAL", "USART"):
+            if kind_u in ("SERIAL", "USART", "LPUART"):
                 kind_u = "UART"
             elif kind_u in ("ETHERNET", "ETH"):
                 kind_u = "GMAC"
             tags.append(f"{kind_u}{idx_u}")
+            if kind_u == "GPIO" and idx_u and len(idx_u) == 1 and idx_u.isalpha():
+                # STM32/GD32/CH32 letter ports: GPIOB -> PB0..PB15 nets / pins
+                tags.append(f"P{idx_u}")
             if kind_u == "GMAC":
                 tags.append(f"RGMII{idx_u}" if idx_u else "RGMII")
                 tags.append(f"ETH{idx_u}" if idx_u else "ETH")
@@ -2236,12 +2264,16 @@ def board_pins_for_hwmap(hwmap: dict | None, hw_model: dict | None) -> dict[str,
             if base_pin and base_pin not in tags:
                 tags.append(base_pin)
 
-        if not tags:
-            continue
-        hits: list[str] = []
+        hits: list[str] = list(schem_map.get(pname.upper()) or schem_map.get(lbl) or [])
         for nm, nm_up, pins in net_entries:
             matched_t = False
             for t in tags:
+                if len(t) == 2 and t[0] == "P" and t[1].isalpha():
+                    # Match PB3 / PB12 style pin tokens cleanly without false positives on "POWER".
+                    if re.search(rf"(?:^|[^A-Z0-9]){re.escape(t)}\d{{1,2}}(?:[^0-9]|$)", nm_up):
+                        matched_t = True
+                        break
+                    continue
                 pos = nm_up.find(t)
                 if pos >= 0:
                     after = nm_up[pos + len(t):pos + len(t) + 1]
@@ -2259,7 +2291,13 @@ def board_pins_for_hwmap(hwmap: dict | None, hw_model: dict | None) -> dict[str,
             if len(hits) >= 8:
                 break
         if hits:
-            out[pname] = hits
+            out[pname] = hits[:8]
+
+    # Preserve schematic-only peripheral bindings (e.g. GPIO ports absent from minimal DTS).
+    existing_up = {k.upper() for k in out}
+    for k, v in schem_map.items():
+        if k.upper() not in existing_up and v:
+            out[k] = v[:8]
     return out
 
 
@@ -2301,40 +2339,72 @@ def correlate_svd_dt(first, second):
         items.append({"base": base, "base_hex": f"0x{base:08x}", "dt": node["name"],
                       "svd": by_base[base][:8], "aliases": len(by_base[base]),
                       "status": node.get("status")})
+    _NON_CHIP_TOKEN_RE = re.compile(
+        r"^(?:"
+        r"cm\d+[a-z]*|cortex[a-z]?\d+[a-z]*|arm(?:v\d+[a-z]*|\d+[a-z]*)|aarch\d+|"
+        r"rv\d+[a-z]*|riscv\d*|xtensa[a-z0-9]*|lx\d+|mips\d*[a-z]*|hazard\d+|"
+        r"i2c\d*|i2s\d*|spi\d*|qspi\d*|uart\d*|usart\d*|usb\d*|can\d*|pwm\d*|adc\d*|dac\d*|dma\d*|"
+        r"sha\d+|aes\d+|rsa\d+|crc\d+|ecc\d*|"
+        r"rev\d+[a-z0-9]*|ver\d+[a-z0-9]*|v\d+[a-z0-9]*"
+        r")$"
+    )
+
     def identity_tokens(data):
         """Extract stable lower-case chip tokens from map metadata and path.
 
         Device-tree source frequently has no ``compatible`` property when a
         vendor include is absent.  The basename is still useful evidence, so
-        include it while filtering generic words such as ``device`` and
-        ``system``.  Keep several tokens because a map can name both a family
-        (``stm32f0``) and a concrete part (``stm32f072``).
+        include it while filtering generic words, CPU/ISA names, and verbose
+        SVD prose descriptions.
         """
-        fields = [data.get("title"), data.get("model"), data.get("name"), data.get("path")]
-        fields.extend(data.get("compatible") or [])
+        fields = [
+            data.get("title"),
+            data.get("model"),
+            data.get("name"),
+            re.split(r"[\\/]", str(data.get("path") or ""))[-1],
+        ]
+        for entry in (data.get("compatible") or []):
+            text = str(entry or "").strip()
+            # Genuine compatible strings are short identifiers ("st,stm32f103"),
+            # whereas SVD <description> can be a multi-sentence marketing blurb.
+            if text and len(text) <= 64 and text.count(" ") <= 4:
+                fields.append(text)
         blob = " ".join(str(v or "") for v in fields).lower()
+        blob = re.sub(r"esp32[-_ ]([cshp]\d+)", r"esp32\1", blob)
         blob = re.sub(r"[^a-z0-9]+", " ", blob)
         tokens = []
-        for token in re.findall(r"[a-z]{2,}[a-z0-9]*\d+[a-z0-9]*", blob):
-            if token in {"device", "system", "generic", "unknown", "target"}:
+        for raw_token in re.findall(r"[a-z]{2,}[a-z0-9]*\d+[a-z0-9]*", blob):
+            if raw_token in {"device", "system", "generic", "unknown", "target"}:
+                continue
+            if _NON_CHIP_TOKEN_RE.match(raw_token):
+                continue
+            # CMSIS-SVD commonly writes a wildcard part suffix (for example
+            # STM32F072x) while a DTS basename uses the concrete name.
+            token = re.sub(r"x+$", "", raw_token) or raw_token
+            if len(token) < 4 or _NON_CHIP_TOKEN_RE.match(token):
                 continue
             if token not in tokens:
                 tokens.append(token)
-            # CMSIS-SVD commonly writes a wildcard part suffix (for example
-            # STM32F072x) while a DTS basename uses the concrete family name.
-            # Keep the raw token for evidence and add its stable base form for
-            # exact matching.
-            base = re.sub(r"x+$", "", token)
-            if base and base != token and base not in tokens:
-                tokens.append(base)
         return tokens[:16]
+
+    def specific_tokens(tokens):
+        """Drop generic family prefixes subsumed by a more specific part token on the same side."""
+        uniq = list(dict.fromkeys(tokens))
+        out_spec = []
+        for tok in uniq:
+            if any(other != tok and other.startswith(tok) for other in uniq):
+                continue
+            out_spec.append(tok)
+        return out_spec
 
     svd_tokens = identity_tokens(svd)
     dt_tokens = identity_tokens(dt)
-    exact = sorted(set(svd_tokens) & set(dt_tokens))
+    svd_spec = specific_tokens(svd_tokens)
+    dt_spec = specific_tokens(dt_tokens)
+    exact = sorted(set(svd_spec) & set(dt_spec))
     family = []
-    for left in svd_tokens:
-        for right in dt_tokens:
+    for left in svd_spec:
+        for right in dt_spec:
             if left == right or min(len(left), len(right)) < 5:
                 continue
             if left.startswith(right) or right.startswith(left):

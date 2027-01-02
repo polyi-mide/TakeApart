@@ -87,6 +87,29 @@
     }
   }
 
+  function nativeMetadata(img) {
+    const resNames = img.resources?.type_names?.length ? img.resources.type_names.join(", ") : img.resources?.type_ids?.join(", ");
+    const modParts = [];
+    if (img.modinfo?.license) modParts.push("license=" + img.modinfo.license);
+    if (img.modinfo?.depends) modParts.push("depends=" + img.modinfo.depends);
+    const elfDesc = [img.elf_type, img.linking].filter(Boolean).join(" · ");
+    const fields = [
+      ["ELF 类型 / 链接", elfDesc],
+      ["动态解释器", img.interpreter],
+      ["PE 子系统", img.subsystem != null ? img.subsystem_name + " (" + img.subsystem + ")" : ""],
+      ["文件版本", img.file_version],
+      ["产品版本", img.product_version && img.product_version !== img.file_version ? img.product_version : ""],
+      ["文件描述", img.file_description],
+      ["PE 资源类型", resNames],
+      ["模块 vermagic", img.vermagic],
+      ["模块属性", modParts.join(" · ")],
+      ["Java class 版本", img.class_major != null ? img.class_major + "." + img.class_minor : ""],
+    ];
+    return fields.filter(([, value]) => value).map(([key, value]) =>
+      `<div class="wb-kv"><div class="k">${esc(key)}</div><div class="v">${esc(String(value))}</div></div>`
+    ).join("");
+  }
+
   function renderNativeTab() {
     const box = $("#nativeBody");
     if (!box) return;
@@ -138,10 +161,11 @@
           <div class="wb-kv"><div class="k">目标架构</div><div class="v">${esc(hdr.arch || "unknown")}</div></div>
           <div class="wb-kv"><div class="k">位宽 / 端序</div><div class="v">${esc((hdr.bits || "?") + " bit · " + endian)}</div></div>
           <div class="wb-kv"><div class="k">入口地址</div><div class="v">${hdr.entry != null ? esc(hx(hdr.entry)) : "-"}</div></div>
+          ${nativeMetadata(hdr)}
           <div class="wb-kv"><div class="k">运行时入口</div><div class="v">${hdr.runtime_entry != null ? esc(hx(hdr.runtime_entry)) : "-"}</div></div>
           <div class="wb-kv"><div class="k">文件体积</div><div class="v">${esc(fmtSize(hdr.size || hdr.file_size || 0))}</div></div>
         </div>
-        <div class="panehint">已完成前 64 KB 快速头部识别。点上方 <b>原生分析</b> 可进一步发现段、符号、有界 CFG 函数与硬件设备线索。</div>`;
+        <div class="panehint">已完成头部识别，PE 文件会按需读取版本资源。点上方 <b>原生分析</b> 可进一步发现段、符号、有界 CFG 函数与硬件设备线索。</div>`;
       return;
     }
 
@@ -162,6 +186,7 @@
         <div class="wb-kvgrid">
           <div class="wb-kv"><div class="k">格式 / 架构</div><div class="v">${esc((img.format || "unknown") + " · " + (img.arch || "unknown"))}</div></div>
           <div class="wb-kv"><div class="k">位宽 / 端序</div><div class="v">${esc((img.bits || "?") + " bit · " + endian)}</div></div>
+          ${nativeMetadata(img)}
           <div class="wb-kv"><div class="k">入口 / 基址</div><div class="v">${img.entry != null ? esc(hx(img.entry)) : "-"} / ${baseVal != null ? esc(hx(baseVal)) : "0x0"}</div></div>
           <div class="wb-kv"><div class="k">文件体积</div><div class="v">${esc(fmtSize(img.file_size || img.raw_size || 0))}</div></div>
           <div class="wb-kv"><div class="k">函数 / 关系</div><div class="v">${st.functions || 0} / ${st.relations || 0}</div></div>
@@ -258,7 +283,7 @@
           <div class="wb-section-head">可读字符串样本（${strs.length}）</div>
           <div class="wb-section-body">${strs.slice(0, 120).map((s) => {
             const txt = typeof s === "string" ? s : (s.text || s.value || "");
-            const addr = typeof s === "object" && s && s.address != null ? hx(s.address) : "";
+            const addr = typeof s === "object" && s && s.address != null ? hx(s.address) : (s?.file_offset != null ? "文件偏移 " + hx(s.file_offset) : "");
             const seg = typeof s === "object" && s && s.segment ? `[${s.segment}] ` : "";
             return `<div class="diff-item">${addr ? `<span class="dim mono">${esc(seg + addr)}</span> ` : ""}<code>${esc(txt)}</code></div>`;
           }).join("") || `<div class="dim small">无匹配字符串</div>`}</div>
