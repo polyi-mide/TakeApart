@@ -33,7 +33,7 @@ jobs:
           python -B tests/fuzz_parsers.py --iters "$ITERS" --save-crashes fuzz-crashes
       - name: Upload crash artifacts on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: parser-fuzz-crashes
           path: fuzz-crashes
